@@ -1,0 +1,87 @@
+# Xmake
+.xmake/*
+build/*
+
+# Visual Studio
+**/.vs/
+
+# VSCode
+**/.vscode/
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+!.vscode/*.code-snippets
+
+# Local History for Visual Studio Code
+.history/
+
+# Built Visual Studio Code Extensions
+*.vsix
+
+# Prerequisites
+*.d
+
+# Compiled Object files
+*.slo
+*.lo
+*.o
+*.obj
+*.idb
+*.res
+*.tlog
+*.log
+*.lastbuildstate
+*.cachefile
+
+# Precompiled Headers
+*.gch
+*.pch
+*.ipch
+
+# Compiled Dynamic libraries
+*.so
+*.dylib
+*.dll
+*.exp
+
+# Fortran module files
+*.mod
+*.smod
+
+# Compiled Static libraries
+*.lai
+*.la
+*.a
+*.lib
+
+# Executables
+*.exe
+*.out
+*.app
+*.asi
+
+# Visual Studio project/generated files
+*.sln
+*.vcxproj
+*.filters
+*.props
+*.items
+*.targets
+*.user
+*.aps
+
+# Debug / symbol files
+*.pdb
+*.ilk
+
+# IntelliSense / database files
+*.ncb
+*.sdf
+*.opensdf
+*.VC.db
+*.VC.opendb
+*.VC.db-shm
+*.VC.db-wal
+*.suo
+*.sln.docstates
