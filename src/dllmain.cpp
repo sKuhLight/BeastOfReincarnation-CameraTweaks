@@ -9,7 +9,43 @@
 #include "SDK/Engine_classes.hpp"
 #include "SDK/UMG_classes.hpp"
 
-#include "SDK/WBP_OverallUILayout_classes.hpp"
+#include "SDK/WBP_InGameHUD_classes.hpp"
+#include "SDK/WBP_HitDamage_classes.hpp"
+
+SDK::UWidget* FindWidgetByName(SDK::UWidget* widget, const char* name)
+{
+    if (!widget)
+        return nullptr;
+
+    if (strcmp(widget->GetName().c_str(), name) == 0)
+        return widget;
+
+    if (widget->IsA(SDK::UPanelWidget::StaticClass())) {
+        auto* panel = static_cast<SDK::UPanelWidget*>(widget);
+
+        for (int i = 0; i < panel->GetChildrenCount(); i++) {
+            if (auto* found = FindWidgetByName(panel->GetChildAt(i), name))
+                return found;
+        }
+    }
+
+    return nullptr;
+}
+
+SDK::UOverlaySlot* GetOverlaySlot(SDK::UWidget* root, const char* name, int index)
+{
+    auto* widget = FindWidgetByName(root, name);
+
+    if (!widget || !widget->IsA(SDK::UOverlay::StaticClass()))
+        return nullptr;
+
+    auto* overlay = static_cast<SDK::UOverlay*>(widget);
+
+    if (!overlay->Slots.IsValidIndex(index))
+        return nullptr;
+
+    return static_cast<SDK::UOverlaySlot*>(overlay->Slots[index]);
+}
 
 bool GetSDKOffsets()
 {
@@ -62,26 +98,28 @@ void Resolution()
 
 void HUD()
 {
-    // Fix HUD layout issues
-    MAKE_MIDHOOK(RegisterUILayer_sh, "HUD: Layers", "48 8B ?? C7 ?? ?? ?? 00 00 00 00 48 8D ?? ?? ?? ?? ?? 48 ?? ?? ?? ?? 49 ?? ?? ?? ?? ?? ?? 0F 28 ?? ?? ??", 0, [](SafetyHookContext& ctx) {
+    // Fix HUD issues
+    MAKE_MIDHOOK(ActivateWidget_sh, "HUD: Activate Widget", "48 8B ?? E8 ?? ?? ?? ?? 80 ?? ?? ?? ?? ?? 00 74 ?? 48 8B ?? E8 ?? ?? ?? ?? 48 8B ?? 48 85 ?? 0F 84 ?? ?? ?? ??", 0, [](SafetyHookContext& ctx) {
         if (!Config::FixHUD) return;
 
         auto obj = reinterpret_cast<SDK::UObject*>(ctx.rcx);
         if (!obj->Class || !obj->Class->Class) return;
-        if (!obj->IsA(SDK::UWBP_OverallUILayout_C::StaticClass())) return;
 
-        auto* layout = static_cast<SDK::UWBP_OverallUILayout_C*>(obj);
-        if (!layout->Menu_Stack) return;
-        if (!layout->Menu_Stack->Slot) return;
+        LOG_DEBUG("obj = {}", obj->GetFullName());
 
-        // Adjust menus to 16:9
-        auto* menuOverlaySlot = static_cast<SDK::UOverlaySlot*>(layout->Menu_Stack->Slot);
-        
-        if (Screen::AspectRatio > Screen::NativeAspect)
-            menuOverlaySlot->SetHorizontalAlignment(SDK::EHorizontalAlignment::HAlign_Center);
-        else 
-            menuOverlaySlot->SetVerticalAlignment(SDK::EVerticalAlignment::VAlign_Center);
+        if (obj->IsA(SDK::UWBP_InGameHUD_C::StaticClass())) {
+            auto* hud = static_cast<SDK::UWBP_InGameHUD_C*>(obj);
+
+            // Span damage vignette
+            if (hud->WBP_HitDamage && hud->WBP_HitDamage->WidgetTree && hud->WBP_HitDamage->WidgetTree->RootWidget) {
+                if (auto* slot = GetOverlaySlot(hud->WBP_HitDamage->WidgetTree->RootWidget, "Damage", 0)) {   
+                    slot->SetHorizontalAlignment(SDK::EHorizontalAlignment::HAlign_Fill);
+                    slot->SetVerticalAlignment(SDK::EVerticalAlignment::VAlign_Fill);
+                }
+            }
+        }
     });
+    
 
     // Fix stretched movies
     MAKE_MIDHOOK(VideoPlayerOpen_sh, "HUD: Movies", "48 8B ?? ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 ?? 75 ?? 48 8B ?? E8 ?? ?? ?? ?? 48 8B ?? E8 ?? ?? ?? ?? 48 8B ?? ?? ?? ?? ?? E8 ?? ?? ?? ??", 0, [](SafetyHookContext& ctx) {
