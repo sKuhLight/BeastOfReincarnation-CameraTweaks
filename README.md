@@ -1,16 +1,15 @@
 # BeastOfReincarnationFix
 [![Patreon-Button](.forgejo/images/Patreon-Button.png)](https://www.patreon.com/Wintermance) [![ko-fi](.forgejo/images/Kofi-Button.svg)](https://ko-fi.com/W7W01UAI9)
 
-**BeastOfReincarnationFix** is an ASI plugin for **Beast of Reincarnation** that can add ultrawide/narrower support, skip the intro logos and more.
+**BeastOfReincarnationFix** is an ASI plugin for **Beast of Reincarnation** that can add ultrawide/narrower support, enable the console and more.
 
 ## Features
 ### General
-- Skip intro logos.
+- Enable developer console.
 
 ### Ultrawide/Narrower
 - Support for any resolution/aspect ratio.
-- Scaled 16:9 HUD.
-- Correct FOV at <16:9.
+- Corrected FOV at any aspect ratio.
 
 ## Installation  
 - Download the latest [release](../../../releases). 

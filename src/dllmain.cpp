@@ -5,7 +5,6 @@
 #include "memory.h"
 #include "screen.h"
 
-
 #include "SDK/Basic.hpp"
 #include "SDK/Engine_classes.hpp"
 #include "SDK/UMG_classes.hpp"
@@ -33,13 +32,6 @@ bool GetSDKOffsets()
     LOG_INFO("Offsets: ProcessEvent: 0x{:x}", SDK::Offsets::ProcessEvent);
 
     return true;
-}
-
-void SkipIntro() 
-{
-    if (Config::IntroSkip) {
-        // TODO
-    }
 }
 
 void Resolution() 
@@ -177,7 +169,6 @@ DWORD __stdcall Main(void*)
 
     if (GetSDKOffsets()) {
         LOG_INFO("----------");
-        SkipIntro();
         Resolution();
         HUD();
         ConstructConsole();
