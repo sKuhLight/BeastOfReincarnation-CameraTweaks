@@ -108,8 +108,8 @@ void HUD()
 
             if (hud->WBP_HitDamage && hud->WBP_HitDamage->WidgetTree && hud->WBP_HitDamage->WidgetTree->RootWidget) {
                 auto* rootOverlay = static_cast<SDK::UOverlay*>(hud->WBP_HitDamage->WidgetTree->RootWidget);
-                if (auto* damageSlot = GetOverlaySlotByName(rootOverlay, "Damage")) {
-                    SetOverlaySlotAlignment(damageSlot, SDK::EHorizontalAlignment::HAlign_Fill, SDK::EVerticalAlignment::VAlign_Fill);
+                if (auto* imageSlot = GetOverlaySlotByName(rootOverlay, "Image")) {
+                    SetOverlaySlotAlignment(imageSlot, SDK::EHorizontalAlignment::HAlign_Fill, SDK::EVerticalAlignment::VAlign_Fill);
                     LOG_DEBUG("HUD: Activate Widget: Spanned damage vignette.");
                 }
             }
