@@ -9,6 +9,7 @@
 #include "SDK/Engine_classes.hpp"
 #include "SDK/UMG_classes.hpp"
 
+
 #include "SDK/WBP_InGameHUD_classes.hpp"
 #include "SDK/WBP_HitDamage_classes.hpp"
 
@@ -89,6 +90,13 @@ void Resolution()
         
         ctx.rcx = 0;
     }); 
+
+    // Fix DLSS being reset to FSR1 on startup
+    MAKE_MIDHOOK(StartupDLSSBug_sh, "Startup DLSS Bug", "45 33 ?? 84 ?? 0F 85 ?? ?? ?? ?? 48 8B ?? E8 ?? ?? ?? ?? 48 8B ?? E8 ?? ?? ?? ??", 0, [](SafetyHookContext& ctx) {          
+        // When DLSS is enabled -- during startup there is a capability check using UDLSSLibrary::IsDLSSSupported(). This runs before the DLSS plugin has initialised completely and thus returns false.
+        // The game then falls back to applying FSR1 as the upscaler of choice. This fix just spoofs the startup call of IsDLSSSupported() to always return true.
+        ctx.rax = 1;
+    });
 }
 
 void HUD()
