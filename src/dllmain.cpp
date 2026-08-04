@@ -195,13 +195,13 @@ DWORD WINAPI Hotkey(LPVOID)
     while (true) {
         bool now = (GetAsyncKeyState(VK_F2) & 0x8000) != 0;
         if (now && !last) {
-            Config::FixAspect = !Config::FixAspect;
-            Config::FixHUD = !Config::FixHUD;
-            LOG_DEBUG("Hotkey: Toggled activation status.");
+            Config::FixAspect = Config::FixHUD = !Config::FixHUD;
+            LOG_DEBUG("Hotkey: FixAspect/FixHUD {}.", Config::FixAspect ? "enabled" : "disabled");
         }
         last = now;
         Sleep(50);
     }
+    return 0;
 }
 
 DWORD __stdcall Main(void*)
@@ -216,6 +216,11 @@ DWORD __stdcall Main(void*)
         ConstructConsole();
         LOG_INFO("----------");
     }
+
+    #ifdef _DEBUG
+    HANDLE hotkeyHandle = CreateThread(NULL, 0, Hotkey, 0, NULL, 0);
+    if (hotkeyHandle) CloseHandle(hotkeyHandle);
+    #endif
 
     return 0;
 }
@@ -240,11 +245,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             SetThreadPriority(mainHandle, THREAD_PRIORITY_HIGHEST);
             CloseHandle(mainHandle);
         }
-
-        #ifdef _DEBUG
-        CreateThread(NULL, 0, Hotkey, 0, NULL, 0);
-        #endif
-
         break;
     }
     case DLL_THREAD_ATTACH:
