@@ -105,7 +105,7 @@ void HUD()
         auto obj = reinterpret_cast<SDK::UObject*>(ctx.rcx);
         if (!obj->Class || !obj->Class->Class) return;
 
-        LOG_DEBUG("obj = {}", obj->GetFullName());
+        LOG_DEBUG("HUD: Activate Widget: Activated {}", obj->GetFullName());
 
         if (obj->IsA(SDK::UWBP_InGameHUD_C::StaticClass())) {
             auto* hud = static_cast<SDK::UWBP_InGameHUD_C*>(obj);
@@ -115,6 +115,7 @@ void HUD()
                 if (auto* slot = GetOverlaySlot(hud->WBP_HitDamage->WidgetTree->RootWidget, "Damage", 0)) {   
                     slot->SetHorizontalAlignment(SDK::EHorizontalAlignment::HAlign_Fill);
                     slot->SetVerticalAlignment(SDK::EVerticalAlignment::VAlign_Fill);
+                    LOG_DEBUG("HUD: Activate Widget: Spanned damage vignette.");
                 }
             }
         }
@@ -143,7 +144,9 @@ void HUD()
         else {
             float height = (3840.0f / Screen::AspectRatio - 2160.0f) / 2.0f;
             vpOverlaySlot->SetPadding(SDK::FMargin(0.0f, height, 0.0f, height));
-        }     
+        }  
+        
+        LOG_DEBUG("HUD: Movies: Fixed stretched video playback.");
     });
 }
 
@@ -186,7 +189,7 @@ void ConstructConsole()
     }
 }
 
-DWORD WINAPI HotkeyThread(LPVOID)
+DWORD WINAPI Hotkey(LPVOID)
 {
     bool last = false;
     while (true) {
@@ -194,6 +197,7 @@ DWORD WINAPI HotkeyThread(LPVOID)
         if (now && !last) {
             Config::FixAspect = !Config::FixAspect;
             Config::FixHUD = !Config::FixHUD;
+            LOG_DEBUG("Hotkey: Toggled activation status.");
         }
         last = now;
         Sleep(50);
@@ -237,7 +241,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             CloseHandle(mainHandle);
         }
 
-        CreateThread(nullptr, 0, HotkeyThread, nullptr, 0, nullptr);
+        #ifdef _DEBUG
+        CreateThread(NULL, 0, Hotkey, NULL, 0);
+        #endif
 
         break;
     }
