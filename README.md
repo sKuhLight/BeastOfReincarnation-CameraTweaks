@@ -5,11 +5,12 @@
 
 ## Features
 ### General
-- Enable developer console.
+- Enable the developer console.
 
 ### Ultrawide/Narrower
 - Support for any resolution/aspect ratio.
 - Corrected FOV at any aspect ratio.
+- Fixes various HUD issues like the damage vignette.
 
 ## Installation  
 - Download the latest [release](../../../releases). 
@@ -23,9 +24,9 @@
 - Open **`BeastOfReincarnationFix.ini`** to adjust settings.
 
 ## Screenshots
-| ![BeastOfReincarnation_32by9_gameplay](.forgejo/images/BeastOfReincarnation_32by9_gameplay.jpg) |
+| ![BeastOfReincarnation_32by9_cutscene](.forgejo/images/BeastOfReincarnation_32by9_cutscene.jpg) |
 |:--------------------------:|
-| 32:9 Gameplay |
+| 32:9 Cutscene |
 
 ## Credits
 [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) for ASI loading.  
