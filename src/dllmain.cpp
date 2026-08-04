@@ -242,7 +242,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         }
 
         #ifdef _DEBUG
-        CreateThread(NULL, 0, Hotkey, NULL, 0);
+        CreateThread(NULL, 0, Hotkey, 0, NULL, 0);
         #endif
 
         break;
