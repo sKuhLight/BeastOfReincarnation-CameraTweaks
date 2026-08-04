@@ -12,39 +12,34 @@
 #include "SDK/WBP_InGameHUD_classes.hpp"
 #include "SDK/WBP_HitDamage_classes.hpp"
 
-SDK::UWidget* FindWidgetByName(SDK::UWidget* widget, const char* name)
+SDK::UWidget* FindWidgetByName(SDK::UWidget* widget, std::string_view name)
 {
-    if (!widget)
-        return nullptr;
-
-    if (strcmp(widget->GetName().c_str(), name) == 0)
-        return widget;
+    if (!widget) return nullptr;
+    if (widget->GetName() == name) return widget;
 
     if (widget->IsA(SDK::UPanelWidget::StaticClass())) {
         auto* panel = static_cast<SDK::UPanelWidget*>(widget);
-
-        for (int i = 0; i < panel->GetChildrenCount(); i++) {
+        for (int i = 0; i < panel->GetChildrenCount(); i++)
             if (auto* found = FindWidgetByName(panel->GetChildAt(i), name))
                 return found;
-        }
     }
-
     return nullptr;
 }
 
-SDK::UOverlaySlot* GetOverlaySlot(SDK::UWidget* root, const char* name, int index)
+SDK::UOverlaySlot* GetOverlaySlotByName(SDK::UWidget* root, std::string_view name)
 {
     auto* widget = FindWidgetByName(root, name);
+    if (!widget || !widget->Slot) return nullptr;
+    if (!widget->Slot->IsA(SDK::UOverlaySlot::StaticClass())) return nullptr;
 
-    if (!widget || !widget->IsA(SDK::UOverlay::StaticClass()))
-        return nullptr;
+    return static_cast<SDK::UOverlaySlot*>(widget->Slot);
+}
 
-    auto* overlay = static_cast<SDK::UOverlay*>(widget);
-
-    if (!overlay->Slots.IsValidIndex(index))
-        return nullptr;
-
-    return static_cast<SDK::UOverlaySlot*>(overlay->Slots[index]);
+void SetOverlaySlotAlignment(SDK::UOverlaySlot* slot, SDK::EHorizontalAlignment h, SDK::EVerticalAlignment v)
+{
+    if (!slot) return;
+    slot->SetHorizontalAlignment(h);
+    slot->SetVerticalAlignment(v);
 }
 
 bool GetSDKOffsets()
@@ -105,31 +100,44 @@ void HUD()
         auto obj = reinterpret_cast<SDK::UObject*>(ctx.rcx);
         if (!obj->Class || !obj->Class->Class) return;
 
-        LOG_DEBUG("HUD: Activate Widget: Activated {}", obj->GetFullName());
+        std::string objName = obj->GetName();
+        LOG_DEBUG("HUD: Activate Widget: Activated {}", objName);
 
         if (obj->IsA(SDK::UWBP_InGameHUD_C::StaticClass())) {
             auto* hud = static_cast<SDK::UWBP_InGameHUD_C*>(obj);
 
-            // Span damage vignette
             if (hud->WBP_HitDamage && hud->WBP_HitDamage->WidgetTree && hud->WBP_HitDamage->WidgetTree->RootWidget) {
-                if (auto* slot = GetOverlaySlot(hud->WBP_HitDamage->WidgetTree->RootWidget, "Damage", 0)) {   
-                    slot->SetHorizontalAlignment(SDK::EHorizontalAlignment::HAlign_Fill);
-                    slot->SetVerticalAlignment(SDK::EVerticalAlignment::VAlign_Fill);
+                auto* rootOverlay = static_cast<SDK::UOverlay*>(hud->WBP_HitDamage->WidgetTree->RootWidget);
+                if (auto* damageSlot = GetOverlaySlotByName(rootOverlay, "Damage")) {
+                    SetOverlaySlotAlignment(damageSlot, SDK::EHorizontalAlignment::HAlign_Fill, SDK::EVerticalAlignment::VAlign_Fill);
                     LOG_DEBUG("HUD: Activate Widget: Spanned damage vignette.");
                 }
             }
         }
         else if (obj->IsA(SDK::UAibouSkillTreeWidget::StaticClass())) {
             auto* skillTree = static_cast<SDK::UAibouSkillTreeWidget*>(obj);
-            
-            // Fix offset skilltree
+
             if (skillTree->WidgetTree && skillTree->WidgetTree->RootWidget) {
-                auto* root = static_cast<SDK::UOverlay*>(skillTree->WidgetTree->RootWidget);
-                if (root && root->Slots.IsValidIndex(0)) {
-                    auto* overlaySlot = static_cast<SDK::UOverlaySlot*>(root->Slots[0]);
-                    overlaySlot->SetHorizontalAlignment(SDK::EHorizontalAlignment::HAlign_Center);
-                    overlaySlot->SetVerticalAlignment(SDK::EVerticalAlignment::VAlign_Center);
+                auto* rootOverlay = static_cast<SDK::UOverlay*>(skillTree->WidgetTree->RootWidget);
+                if (auto* skillTreeSlot = GetOverlaySlotByName(rootOverlay, "TreeContainer")) {
+                    SetOverlaySlotAlignment(skillTreeSlot, SDK::EHorizontalAlignment::HAlign_Center, SDK::EVerticalAlignment::VAlign_Center);
                     LOG_DEBUG("HUD: Activate Widget: Fixed offset skilltree.");
+                }
+            }
+        }
+        else if (objName.starts_with("WBP_CampMenu_C")) {
+            auto* campMenu = static_cast<SDK::UUserWidget*>(obj);
+
+            if (campMenu->WidgetTree && campMenu->WidgetTree->RootWidget) {
+                auto* rootOverlay = static_cast<SDK::UOverlay*>(campMenu->WidgetTree->RootWidget);
+
+                if (auto* campMenuSlot = GetOverlaySlotByName(rootOverlay, "AibouOverlay_47")) {
+                    SetOverlaySlotAlignment(campMenuSlot, SDK::EHorizontalAlignment::HAlign_Fill, SDK::EVerticalAlignment::VAlign_Fill);
+                    LOG_DEBUG("HUD: Activate Widget: Spanned camp menu.");
+                }
+                if (auto* campBgSlot = GetOverlaySlotByName(rootOverlay, "BG_Pattern")) {
+                    SetOverlaySlotAlignment(campBgSlot, SDK::EHorizontalAlignment::HAlign_Fill, SDK::EVerticalAlignment::VAlign_Fill);
+                    LOG_DEBUG("HUD: Activate Widget: Spanned camp menu background.");
                 }
             }
         }
