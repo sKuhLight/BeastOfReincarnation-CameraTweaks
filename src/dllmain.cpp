@@ -125,7 +125,7 @@ void HUD()
                 }
             }
         }
-        else if (objName.starts_with("WBP_CampMenu_C")) {
+        else if (objName.starts_with("WBP_CampMenu_C")) { // Dump this class
             auto* campMenu = static_cast<SDK::UUserWidget*>(obj);
 
             if (campMenu->WidgetTree && campMenu->WidgetTree->RootWidget) {
@@ -143,7 +143,6 @@ void HUD()
         }
     });
     
-
     // Fix stretched movies
     MAKE_MIDHOOK(VideoPlayerOpen_sh, "HUD: Movies", "48 8B ?? ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 ?? 75 ?? 48 8B ?? E8 ?? ?? ?? ?? 48 8B ?? E8 ?? ?? ?? ?? 48 8B ?? ?? ?? ?? ?? E8 ?? ?? ?? ??", 0, [](SafetyHookContext& ctx) {
         if (!Config::FixHUD) return;
