@@ -119,6 +119,20 @@ void HUD()
                 }
             }
         }
+        else if (obj->IsA(SDK::UAibouSkillTreeWidget::StaticClass())) {
+            auto* skillTree = static_cast<SDK::UAibouSkillTreeWidget*>(obj);
+            
+            // Fix offset skilltree
+            if (skillTree->WidgetTree && skillTree->WidgetTree->RootWidget) {
+                auto* root = static_cast<SDK::UOverlay*>(skillTree->WidgetTree->RootWidget);
+                if (root && root->Slots.IsValidIndex(0)) {
+                    auto* overlaySlot = static_cast<SDK::UOverlaySlot*>(root->Slots[0]);
+                    overlaySlot->SetHorizontalAlignment(SDK::EHorizontalAlignment::HAlign_Center);
+                    overlaySlot->SetVerticalAlignment(SDK::EVerticalAlignment::VAlign_Center);
+                    LOG_DEBUG("HUD: Activate Widget: Fixed offset skilltree.");
+                }
+            }
+        }
     });
     
 
