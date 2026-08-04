@@ -60,7 +60,6 @@ New-Item -ItemType Directory -Path $ZipFolder | Out-Null
 Copy-Item -Path "build/windows/$Arch/release/*.asi" -Destination $ZipFolder/
 Copy-Item -Path "*.ini" -Destination $ZipFolder/
 Move-Item -Path dinput8.dll -Destination $ZipFolder/$ProxyName.dll
-New-Item -ItemType File -Path tmp/EXTRACT_TO_GAME_FOLDER | Out-Null
 
 # Create release zip
 $ZipName = "${RepoName}_${Version}.zip"
