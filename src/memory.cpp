@@ -62,6 +62,11 @@ namespace Memory
                 sig++; 
                 continue;
             }
+
+            if (res.size >= std::size(res.bytes)) {
+                res.anchorIdx = SIZE_MAX;
+                return res;
+            }
             
             if (*sig == '?') {
                 res.bytes[res.size++] = 0xFF;

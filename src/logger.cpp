@@ -5,16 +5,31 @@
 namespace Logger
 {
     static std::ofstream logFile;
+    static std::mutex logMutex;
 
-    static uint32_t GetModuleTimestamp(void* module)
+    uint32_t GetModuleTimestamp(void* module)
     {
         const auto* dosHeader = reinterpret_cast<PIMAGE_DOS_HEADER>(module);
         const auto* ntHeaders = reinterpret_cast<PIMAGE_NT_HEADERS>(reinterpret_cast<std::uint8_t*>(module) + dosHeader->e_lfanew);
         return ntHeaders->FileHeader.TimeDateStamp;
     }
 
+    std::filesystem::path GetModulePath(HMODULE module)
+    {
+        WCHAR path[MAX_PATH] = {0};
+        DWORD len = GetModuleFileNameW(module, path, MAX_PATH);
+        if (len == 0 || len == MAX_PATH) {
+            // len == MAX_PATH means possible truncation on older Windows; treat both as failure.
+            LOG_ERROR("GetModulePath: GetModuleFileNameW failed (error {})", GetLastError());
+            return {};
+        }
+        return std::filesystem::path(path);
+    }
+
     void Log(std::string_view level, std::string_view msg)
     {
+        std::lock_guard<std::mutex> lock(logMutex);
+
         if (!logFile.is_open()) return;
 
         static constexpr std::streamoff maxSize = 1 * 1024 * 1024;

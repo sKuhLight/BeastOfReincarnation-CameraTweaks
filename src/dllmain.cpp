@@ -5,8 +5,12 @@
 #include "memory.h"
 #include "screen.h"
 
+
 #include "SDK/Basic.hpp"
 #include "SDK/Engine_classes.hpp"
+#include "SDK/UMG_classes.hpp"
+
+#include "SDK/WBP_OverallUILayout_classes.hpp"
 
 bool GetSDKOffsets()
 {
@@ -48,25 +52,69 @@ void Resolution()
         Screen::CalculateAspectRatio(ResX, ResY);
     });
 
-    if (Config::FixAspect) {
-        // Adjust AspectRatioAxisConstraint
-        MAKE_MIDHOOK(AspectRatioAxisConstraint_sh, "AspectRatioAxisConstraint", "48 ?? ?? ?? ?? 00 00 4C ?? ?? 4D ?? ?? E8 ?? ?? ?? ?? 48 8B ?? ?? ?? ?? ??", 0, [](SafetyHookContext& ctx) {          
-            if (Screen::AspectRatio > Screen::NativeAspect) 
-                ctx.rdx = 0;
-        });
+    // Adjust AspectRatioAxisConstraint
+    MAKE_MIDHOOK(AspectRatioAxisConstraint_sh, "AspectRatioAxisConstraint", "48 ?? ?? ?? ?? 00 00 4C ?? ?? 4D ?? ?? E8 ?? ?? ?? ?? 48 8B ?? ?? ?? ?? ??", 0, [](SafetyHookContext& ctx) {          
+        if (!Config::FixAspect) return;
 
-        // Disable bConstrainAspectRatio
-        MAKE_MIDHOOK(ConstrainAspectRatio_sh, "ConstrainAspectRatio", "89 ?? ?? 0F B6 ?? ?? ?? ?? ?? D1 ?? 33 ?? 83 ?? 02 33 ?? 89 ?? ??", 0, [](SafetyHookContext& ctx) {          
-            ctx.rcx = 0;
-        });
-    }
+        if (Screen::AspectRatio > Screen::NativeAspect) 
+            ctx.rdx = 0;
+    });
+
+    // Disable bConstrainAspectRatio
+    MAKE_MIDHOOK(ConstrainAspectRatio_sh, "ConstrainAspectRatio", "89 ?? ?? 0F B6 ?? ?? ?? ?? ?? D1 ?? 33 ?? 83 ?? 02 33 ?? 89 ?? ??", 0, [](SafetyHookContext& ctx) {          
+        if (!Config::FixAspect) return;
+        
+        ctx.rcx = 0;
+    }); 
 }
 
 void HUD()
 {
-    if (Config::FixHUD) {
-        // TODO
-    }
+    // Fix HUD layout issues
+    MAKE_MIDHOOK(RegisterUILayer_sh, "HUD: Layers", "48 8B ?? C7 ?? ?? ?? 00 00 00 00 48 8D ?? ?? ?? ?? ?? 48 ?? ?? ?? ?? 49 ?? ?? ?? ?? ?? ?? 0F 28 ?? ?? ??", 0, [](SafetyHookContext& ctx) {
+        if (!Config::FixHUD) return;
+
+        auto obj = reinterpret_cast<SDK::UObject*>(ctx.rcx);
+        if (!obj->Class || !obj->Class->Class) return;
+        if (!obj->IsA(SDK::UWBP_OverallUILayout_C::StaticClass())) return;
+
+        auto* layout = static_cast<SDK::UWBP_OverallUILayout_C*>(obj);
+        if (!layout->Menu_Stack) return;
+        if (!layout->Menu_Stack->Slot) return;
+
+        // Adjust menus to 16:9
+        auto* menuOverlaySlot = static_cast<SDK::UOverlaySlot*>(layout->Menu_Stack->Slot);
+        
+        if (Screen::AspectRatio > Screen::NativeAspect)
+            menuOverlaySlot->SetHorizontalAlignment(SDK::EHorizontalAlignment::HAlign_Center);
+        else 
+            menuOverlaySlot->SetVerticalAlignment(SDK::EVerticalAlignment::VAlign_Center);
+    });
+
+    // Fix stretched movies
+    MAKE_MIDHOOK(VideoPlayerOpen_sh, "HUD: Movies", "48 8B ?? ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 ?? 75 ?? 48 8B ?? E8 ?? ?? ?? ?? 48 8B ?? E8 ?? ?? ?? ?? 48 8B ?? ?? ?? ?? ?? E8 ?? ?? ?? ??", 0, [](SafetyHookContext& ctx) {
+        if (!Config::FixHUD) return;
+
+        auto obj = reinterpret_cast<SDK::UObject*>(ctx.rcx);
+        if (!obj->Class || !obj->Class->Class) return;
+        if (!obj->IsA(SDK::UAibouMoviePlayerWidget::StaticClass())) return;
+
+        auto* movie = static_cast<SDK::UAibouMoviePlayerWidget*>(obj);
+        if (!movie->VideoPlayer) return;
+
+        auto* vp = static_cast<SDK::UCommonVideoPlayer*>(movie->VideoPlayer);
+        if (!vp->Slot) return;
+
+        auto* vpOverlaySlot = static_cast<SDK::UOverlaySlot*>(vp->Slot);
+        if (Screen::AspectRatio > Screen::NativeAspect) {
+            float width = (2160.0f * Screen::AspectRatio - 3840.0f) / 2.0f;
+            vpOverlaySlot->SetPadding(SDK::FMargin(width, 0.0f, width, 0.0f));
+        }
+        else {
+            float height = (3840.0f / Screen::AspectRatio - 2160.0f) / 2.0f;
+            vpOverlaySlot->SetPadding(SDK::FMargin(0.0f, height, 0.0f, height));
+        }     
+    });
 }
 
 void ConstructConsole()
@@ -87,8 +135,7 @@ void ConstructConsole()
 
         // Construct console
         auto* NewObject = SDK::UGameplayStatics::SpawnObject(Engine->ConsoleClass, Engine->GameViewport);
-        
-        if (NewObject = SDK::UGameplayStatics::SpawnObject(Engine->ConsoleClass, Engine->GameViewport)) {
+        if (!NewObject) {
             LOG_ERROR("Enable Console: Failed to construct console object.");
             return;
         }
@@ -106,6 +153,20 @@ void ConstructConsole()
         else {
             LOG_ERROR("Enable Console: Failed to retrieve default InputSettings.");
         }
+    }
+}
+
+DWORD WINAPI HotkeyThread(LPVOID)
+{
+    bool last = false;
+    while (true) {
+        bool now = (GetAsyncKeyState(VK_F2) & 0x8000) != 0;
+        if (now && !last) {
+            Config::FixAspect = !Config::FixAspect;
+            Config::FixHUD = !Config::FixHUD;
+        }
+        last = now;
+        Sleep(50);
     }
 }
 
@@ -135,12 +196,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         ThisModule = hModule;
         ExeModule = GetModuleHandle(NULL);
 
-        WCHAR path[MAX_PATH] = {0};
-        GetModuleFileNameW(ThisModule, path, MAX_PATH);
-        FixPath = std::filesystem::path(path).remove_filename();
+        FixPath = Logger::GetModulePath(ThisModule).remove_filename();
+        ExePath = Logger::GetModulePath(ExeModule);
 
-        GetModuleFileNameW(ExeModule, path, MAX_PATH);
-        ExePath = std::filesystem::path(path);
         ExeName = ExePath.filename().string();
         ExePath = ExePath.remove_filename();
 
@@ -149,6 +207,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             SetThreadPriority(mainHandle, THREAD_PRIORITY_HIGHEST);
             CloseHandle(mainHandle);
         }
+
+        CreateThread(nullptr, 0, HotkeyThread, nullptr, 0, nullptr);
+
         break;
     }
     case DLL_THREAD_ATTACH:

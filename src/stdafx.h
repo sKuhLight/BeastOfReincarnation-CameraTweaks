@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <charconv> 
 #include <optional>
+#include <mutex>
 
 #include <safetyhook.hpp>
 #include "logger.h"
