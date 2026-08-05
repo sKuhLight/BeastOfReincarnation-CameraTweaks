@@ -17,6 +17,7 @@ namespace Camera
         constexpr float MaxCameraDistance = 5000.0f;
         constexpr float MinPositionOffset = -10.0f;
         constexpr float MaxPositionOffset = 10.0f;
+        constexpr float FreezeTimeDilation = 0.0001f;
         constexpr ULONGLONG CameraSearchIntervalMs = 1000;
 
         struct Settings
@@ -70,6 +71,7 @@ namespace Camera
 
         bool F5WasDown = false;
         bool F11WasDown = false;
+        bool F12WasDown = false;
         bool F6WasDown = false;
         bool F7WasDown = false;
         bool F8WasDown = false;
@@ -79,6 +81,9 @@ namespace Camera
         bool Numpad4WasDown = false;
         bool Numpad6WasDown = false;
         bool Numpad8WasDown = false;
+        bool TimeFreezeActive = false;
+        SDK::UWorld* FrozenWorld = nullptr;
+        float TimeDilationBeforeFreeze = 1.0f;
 
         bool IsUsableObject(const SDK::UObject* object, int expectedIndex)
         {
@@ -658,11 +663,53 @@ namespace Camera
             LOG_INFO("Camera Adjustments: F11 save completed; these values are now the reset baseline.");
         }
 
+        void ToggleTimeFreeze()
+        {
+            auto* world = SDK::UWorld::GetWorld();
+            if (!world) {
+                LOG_WARN("Camera Time Freeze: No active world was found.");
+                return;
+            }
+
+            if (TimeFreezeActive) {
+                if (world == FrozenWorld) {
+                    SDK::UGameplayStatics::SetGlobalTimeDilation(world, TimeDilationBeforeFreeze);
+                    LOG_INFO(
+                        "Camera Time Freeze: Resumed with the previous time dilation {:.4f}x.",
+                        TimeDilationBeforeFreeze
+                    );
+                }
+                else {
+                    LOG_INFO("Camera Time Freeze: World changed while frozen; the new world was left unchanged.");
+                }
+
+                TimeFreezeActive = false;
+                FrozenWorld = nullptr;
+                TimeDilationBeforeFreeze = 1.0f;
+                return;
+            }
+
+            float currentTimeDilation = SDK::UGameplayStatics::GetGlobalTimeDilation(world);
+            if (!std::isfinite(currentTimeDilation) || currentTimeDilation <= 0.0f)
+                currentTimeDilation = 1.0f;
+
+            FrozenWorld = world;
+            TimeDilationBeforeFreeze = currentTimeDilation;
+            SDK::UGameplayStatics::SetGlobalTimeDilation(world, FreezeTimeDilation);
+            TimeFreezeActive = true;
+            LOG_INFO(
+                "Camera Time Freeze: Frozen at {:.4f}x (previously {:.4f}x). Press F12 to resume.",
+                FreezeTimeDilation,
+                TimeDilationBeforeFreeze
+            );
+        }
+
         void HandleConfigHotkeys()
         {
             if (!IsGameWindowForeground()) {
                 F5WasDown = false;
                 F11WasDown = false;
+                F12WasDown = false;
                 return;
             }
 
@@ -671,6 +718,9 @@ namespace Camera
 
             if (WasPressed(VK_F11, F11WasDown))
                 SaveRuntimeSettings();
+
+            if (WasPressed(VK_F12, F12WasDown))
+                ToggleTimeFreeze();
         }
 
         bool HandleHotkeys()

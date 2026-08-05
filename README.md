@@ -45,10 +45,13 @@
 | Numpad 2 / 8 | Move the subject down / up |
 | F10 | Reset runtime adjustments to the INI values |
 | F11 | Save all current runtime camera profiles to the INI |
+| F12 | Toggle near-freeze for live camera tuning |
 
 The camera keys without a modifier adjust gameplay. Hold `Ctrl` with any camera key, including F10, to adjust or reset Ku's profile; hold `Shift` for the Finisher profile. If either special profile currently inherits gameplay values, its first adjustment copies the current gameplay profile and switches it to separate runtime values.
 
-F5 reloads all runtime-safe settings and resets the current camera values to the newly read INI values. F10 resets the selected profile to those most recently loaded or saved values. F11 safely writes all current gameplay, Ku, and Finisher values—including their `UseGameplayValues` state—back to the INI while preserving its other settings and comments. MS Store/WinGDK installations automatically use an overwrite fallback when their package permissions prohibit atomic file replacement. F5 and F11 remain available when camera adjustments or their regular hotkeys are disabled. Changes to `Developer Console` still require a game restart.
+F5 reloads all runtime-safe settings and resets the current camera values to the newly read INI values. F10 resets the selected profile to those most recently loaded or saved values. F11 safely writes all current gameplay, Ku, and Finisher values—including their `UseGameplayValues` state—back to the INI while preserving its other settings and comments. MS Store/WinGDK installations automatically use an overwrite fallback when their package permissions prohibit atomic file replacement. F5, F11, and F12 remain available when camera adjustments or their regular hotkeys are disabled. Changes to `Developer Console` still require a game restart.
+
+F12 toggles a `0.0001x` global time dilation. This effectively freezes gameplay while keeping rendering, the active camera profile, camera hotkeys, and F11 saving operational. Press F12 again to restore the exact time dilation that was active before freezing, including authored combat slow motion.
 
 ### Ku attack and finisher camera adjustments
 - Ku attack cameras and finishing-move killcams have independent configuration sections.
