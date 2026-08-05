@@ -25,3 +25,4 @@
 - Fixed a startup crash introduced by the first-event radial-blur resolver in 0.0.18.
 - Added a separate `DisableConcentrationBlur` option for the ultrawide-incompatible Finisher post-process.
 - Finisher camera hotkeys now use Alt instead of Shift, because Windows remaps Shift+Numpad to navigation keys before the mod can read them.
+- Removed the Skill Tree's separate 16:9 scene-capture bars. Its render target and projection now expand Hor+ to the current ultrawide aspect ratio while the surrounding UI stays centered.
