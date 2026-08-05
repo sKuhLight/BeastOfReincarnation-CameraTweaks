@@ -11,7 +11,6 @@
 - Support for any resolution/aspect ratio.
 - Corrected FOV at any aspect ratio.
 - Fixes various HUD issues like the damage vignette.
-- Removes the Skill Tree's separate 16:9 capture bars and widens its 3D scene without stretching it.
 
 ### Camera
 - Additive gameplay FOV adjustment that preserves each camera mode's original zoom and transitions.
