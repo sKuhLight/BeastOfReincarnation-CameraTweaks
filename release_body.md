@@ -18,3 +18,4 @@
 - Press F5 to hot-reload all runtime-safe INI settings; camera values are rebuilt from the newly loaded configuration without restarting the game.
 - Hold Ctrl with the camera hotkeys to tune Ku's profile or Shift to tune the Finisher profile; F11 saves all current runtime camera profiles back to the INI.
 - Expanded horizontal and vertical position offsets from ±1 to ±10, with hotkey position steps up to 1.0.
+- Fixed F11 saving on MS Store/WinGDK installations whose package permissions deny atomic INI replacement.

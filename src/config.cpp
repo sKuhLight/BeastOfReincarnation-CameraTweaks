@@ -187,15 +187,31 @@ namespace Config
                 configPath.c_str(),
                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
             )) {
-            const auto err = GetLastError();
-            LOG_ERROR(
-                "Config Save: Could not replace {}. Reason: {}",
-                configPath.string(),
-                std::system_category().message(err)
+            const auto replaceError = GetLastError();
+
+            // Packaged MS Store / WinGDK installs can allow writing an existing
+            // INI while denying the delete/rename permission required by
+            // MoveFileEx. CopyFile overwrites the file contents without replacing
+            // the directory entry and therefore works with that ACL model.
+            if (!CopyFileW(temporaryPath.c_str(), configPath.c_str(), FALSE)) {
+                const auto copyError = GetLastError();
+                LOG_ERROR(
+                    "Config Save: Could not replace or overwrite {}. Replace reason: {}. Overwrite reason: {}",
+                    configPath.string(),
+                    std::system_category().message(replaceError),
+                    std::system_category().message(copyError)
+                );
+                std::error_code ignored;
+                std::filesystem::remove(temporaryPath, ignored);
+                return false;
+            }
+
+            LOG_WARN(
+                "Config Save: Atomic replacement was unavailable ({}); saved using the WinGDK overwrite fallback.",
+                std::system_category().message(replaceError)
             );
             std::error_code ignored;
             std::filesystem::remove(temporaryPath, ignored);
-            return false;
         }
 
         CameraFOVOffset = gameplay.FOVOffset;
