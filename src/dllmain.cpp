@@ -99,6 +99,16 @@ void Resolution()
     });
 }
 
+void FOV()
+{
+    // Gameplay FOV
+    MAKE_MIDHOOK(GameplayFOV_sh, "FOV: Gameplay", "0F 57 ?? 89 ?? ?? ?? ?? ?? 48 8B ?? ?? ?? ?? ?? F3 ?? 0F ?? ?? ?? ?? ?? ?? F3 0F ?? ?? ?? ?? ?? ??", 0, [](SafetyHookContext& ctx) {          
+        if (Config::FOVMultiplier == 1.0f) return;
+        
+        ctx.rax = std::bit_cast<uint32_t>(std::bit_cast<float>(static_cast<uint32_t>(ctx.rax)) * Config::FOVMultiplier);
+    }); 
+}
+
 void HUD()
 {
     // Fix HUD issues
@@ -241,6 +251,7 @@ DWORD __stdcall Main(void*)
     if (GetSDKOffsets()) {
         LOG_INFO("----------");
         Resolution();
+        FOV();
         HUD();
         ConstructConsole();
         LOG_INFO("----------");

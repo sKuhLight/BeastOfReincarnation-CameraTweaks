@@ -89,9 +89,10 @@ namespace Config
         }
     };
 
-    inline Item<bool> EnableConsole       { "Developer Console",        "Enabled", false };
-    inline Item<bool> FixAspect           { "Fix Aspect Ratio",         "Enabled", false };
-    inline Item<bool> FixHUD              { "Fix HUD",                  "Enabled", false };
+    inline Item<bool> EnableConsole         { "Developer Console",        "Enabled",    false };
+    inline Item<float> FOVMultiplier        { "Gameplay FOV",             "Multiplier", 1.0f, 0.01f, 5.0f};
+    inline Item<bool> FixAspect             { "Fix Aspect Ratio",         "Enabled",    false };
+    inline Item<bool> FixHUD                { "Fix HUD",                  "Enabled",    false };
 
     void Init();
 }
