@@ -24,6 +24,9 @@ namespace Camera
         constexpr int FreezeSlomoPriority = (std::numeric_limits<int>::max)();
         constexpr ULONGLONG CameraSearchIntervalMs = 1000;
         constexpr ULONGLONG EffectSearchIntervalMs = 1000;
+        // GetTickCount64 advances in ~15.6 ms steps; an 8 ms threshold accepts
+        // every step and still caps polling at the timer resolution.
+        constexpr ULONGLONG InputPollIntervalMs = 8;
 
         struct Settings
         {
@@ -64,6 +67,7 @@ namespace Camera
         int PlayerCameraManagerIndex = -1;
         int CameraModifierIndex = -1;
         ULONGLONG LastCameraSearch = 0;
+        ULONGLONG LastInputPoll = 0;
         bool Initialized = false;
         bool ModifierEventSeen = false;
         bool ModifierCreationFailed = false;
@@ -91,11 +95,14 @@ namespace Camera
         SDK::UAibouSlomoSubsystem* FreezeSlomoSubsystem = nullptr;
         int FreezeSlomoSubsystemIndex = -1;
         SDK::FAibouSlomoHandle FreezeSlomoHandle{};
-        SDK::UClass* KuRadialBlurClass = nullptr;
-        SDK::UFunction* KuRadialBlurStartFunction = nullptr;
-        SDK::UClass* FinisherConcentrationBlurClass = nullptr;
-        SDK::UFunction* FinisherConcentrationBlurStartFunction = nullptr;
-        ULONGLONG LastEffectSearch = 0;
+        // The blur effects are matched by FName in HookedProcessEvent. Unresolved
+        // names stay None and can never equal a real UFunction or UClass name.
+        SDK::FName KuRadialBlurClassName{};
+        SDK::FName KuRadialBlurStartName{};
+        SDK::FName FinisherBlurClassName{};
+        SDK::FName FinisherBlurStartName{};
+        bool EffectNamesResolved = false;
+        ULONGLONG LastEffectNameResolve = 0;
 
         bool IsUsableObject(const SDK::UObject* object, int expectedIndex)
         {
@@ -427,11 +434,17 @@ namespace Camera
                 }
             }
 
-            const float distanceOffset = std::clamp(
-                baseDistance + settings->DistanceOffset,
-                MinCameraDistance,
-                MaxCameraDistance
-            ) - baseDistance;
+            // A zero configured offset must never move the camera; without this
+            // guard the clamp would manufacture an offset (and a per-frame
+            // collision sweep) whenever the game's own arm length is outside
+            // [MinCameraDistance, MaxCameraDistance].
+            const float distanceOffset = settings->DistanceOffset == 0.0f
+                ? 0.0f
+                : std::clamp(
+                    baseDistance + settings->DistanceOffset,
+                    MinCameraDistance,
+                    MaxCameraDistance
+                ) - baseDistance;
 
             const float adjustedFOV = std::clamp(params.FOV + settings->FOVOffset, MinFOV, MaxFOV);
             const double halfViewWidth = static_cast<double>(baseDistance)
@@ -457,28 +470,27 @@ namespace Camera
         {
             using ProcessEventFn = void (*)(const SDK::UObject*, SDK::UFunction*, void*);
 
-            if (Config::DisableKuAttackRadialBlur
-                && context
-                && KuRadialBlurClass
-                && KuRadialBlurStartFunction
-                && function == KuRadialBlurStartFunction
-                && context->IsA(KuRadialBlurClass)) {
-                LOG_INFO("Ku Attack Effects: Suppressed ultrawide-incompatible radial blur {}.", context->GetName());
-                return;
-            }
+            // This runs for every ProcessEvent call in the game. The FName
+            // comparison comes first because it is the most selective check and
+            // costs only two integer compares.
+            if (context && function) {
+                if (function->Name == KuRadialBlurStartName
+                    && Config::DisableKuAttackRadialBlur
+                    && context->IsA(KuRadialBlurClassName)) {
+                    LOG_INFO("Ku Attack Effects: Suppressed ultrawide-incompatible radial blur {}.", context->GetName());
+                    return;
+                }
 
-            if (Config::DisableFinisherConcentrationBlur
-                && context
-                && FinisherConcentrationBlurClass
-                && FinisherConcentrationBlurStartFunction
-                && function == FinisherConcentrationBlurStartFunction
-                && context->IsA(FinisherConcentrationBlurClass)
-                && (LastCameraProfile == CameraProfile::Finisher || IsFinisherAbilityActive())) {
-                LOG_INFO(
-                    "Finisher Effects: Suppressed ultrawide-incompatible concentration blur {}.",
-                    context->GetName()
-                );
-                return;
+                if (function->Name == FinisherBlurStartName
+                    && Config::DisableFinisherConcentrationBlur
+                    && context->IsA(FinisherBlurClassName)
+                    && (LastCameraProfile == CameraProfile::Finisher || IsFinisherAbilityActive())) {
+                    LOG_INFO(
+                        "Finisher Effects: Suppressed ultrawide-incompatible concentration blur {}.",
+                        context->GetName()
+                    );
+                    return;
+                }
             }
 
             ProcessEventHook.original<ProcessEventFn>()(context, function, params);
@@ -505,47 +517,32 @@ namespace Camera
             return true;
         }
 
-        void ResolveCameraEffectEvents()
+        void ResolveCameraEffectNames()
         {
-            const bool kuResolved = !Config::DisableKuAttackRadialBlur
-                || (KuRadialBlurClass && KuRadialBlurStartFunction);
-            const bool finisherResolved = !Config::DisableFinisherConcentrationBlur
-                || (FinisherConcentrationBlurClass && FinisherConcentrationBlurStartFunction);
-            if (kuResolved && finisherResolved)
+            if (EffectNamesResolved)
                 return;
 
             const ULONGLONG now = GetTickCount64();
-            if (now - LastEffectSearch < EffectSearchIntervalMs)
+            if (LastEffectNameResolve != 0 && now - LastEffectNameResolve < EffectSearchIntervalMs)
                 return;
-            LastEffectSearch = now;
+            LastEffectNameResolve = now;
 
-            if (!kuResolved) {
-                KuRadialBlurClass = SDK::UFXC_ACT_Bloom_RingRadialBlur_01_C::StaticClass();
-                if (KuRadialBlurClass) {
-                    KuRadialBlurStartFunction = KuRadialBlurClass->GetFunction(
-                        "FXC_ACT_Bloom_RingRadialBlur_01_C",
-                        "EV_PER_Start_Blur"
-                    );
-                    if (KuRadialBlurStartFunction)
-                        LOG_INFO("Ku Attack Effects: Radial blur start event identified.");
-                    else
-                        LOG_WARN("Ku Attack Effects: Radial blur class loaded, but its start event was not found.");
-                }
-            }
+            // FName pool lookups through the game's own name system. Unlike the
+            // Blueprint StaticClass()/GetFunction() lookups this replaced, these
+            // never scan the object array and work before the effect assets load.
+            KuRadialBlurClassName = SDK::UFXC_ACT_Bloom_RingRadialBlur_01_C::StaticName();
+            KuRadialBlurStartName = SDK::BasicFilesImplUtils::StringToName(L"EV_PER_Start_Blur");
+            FinisherBlurClassName = SDK::UFXC_ACT_PLY001_InConcentration_01_C::StaticName();
+            FinisherBlurStartName = SDK::BasicFilesImplUtils::StringToName(L"EV_PER_Start");
 
-            if (!finisherResolved) {
-                FinisherConcentrationBlurClass = SDK::UFXC_ACT_PLY001_InConcentration_01_C::StaticClass();
-                if (FinisherConcentrationBlurClass) {
-                    FinisherConcentrationBlurStartFunction = FinisherConcentrationBlurClass->GetFunction(
-                        "FXC_ACT_PLY001_InConcentration_01_C",
-                        "EV_PER_Start"
-                    );
-                    if (FinisherConcentrationBlurStartFunction)
-                        LOG_INFO("Finisher Effects: Concentration blur start event identified.");
-                    else
-                        LOG_WARN("Finisher Effects: Concentration blur class loaded, but its start event was not found.");
-                }
-            }
+            EffectNamesResolved = !KuRadialBlurClassName.IsNone()
+                && !KuRadialBlurStartName.IsNone()
+                && !FinisherBlurClassName.IsNone()
+                && !FinisherBlurStartName.IsNone();
+            if (EffectNamesResolved)
+                LOG_INFO("Camera Effects: Blur suppression event names resolved.");
+            else
+                LOG_WARN("Camera Effects: Blur suppression event names were not resolved; retrying.");
         }
 
         bool BeginFreezeSlomo(SDK::UAibouSlomoSubsystem* subsystem, SDK::FAibouSlomoHandle& handle)
@@ -889,9 +886,9 @@ namespace Camera
             );
         }
 
-        void HandleConfigHotkeys()
+        void HandleConfigHotkeys(bool gameWindowForeground)
         {
-            if (!IsGameWindowForeground()) {
+            if (!gameWindowForeground) {
                 F5WasDown = false;
                 F11WasDown = false;
                 F12WasDown = false;
@@ -908,9 +905,9 @@ namespace Camera
                 ToggleTimeFreeze();
         }
 
-        bool HandleHotkeys()
+        bool HandleHotkeys(bool gameWindowForeground)
         {
-            if (!Config::CameraHotkeys || !IsGameWindowForeground()) {
+            if (!Config::CameraHotkeys || !gameWindowForeground) {
                 ClearHotkeyState();
                 return false;
             }
@@ -1032,7 +1029,8 @@ namespace Camera
 
             if (player == ActivePlayer && camera == PlayerCamera && manager == PlayerCameraManager)
             {
-                EnsureCameraModifier();
+                if (Config::AdjustCamera)
+                    EnsureCameraModifier();
                 return;
             }
 
@@ -1056,7 +1054,8 @@ namespace Camera
                 PlayerCameraIndex,
                 PlayerCameraManagerIndex
             );
-            EnsureCameraModifier();
+            if (Config::AdjustCamera)
+                EnsureCameraModifier();
         }
 
     }
@@ -1072,19 +1071,31 @@ namespace Camera
         if (!Initialized)
             Init();
 
-        HandleConfigHotkeys();
-
         if (Config::DisableKuAttackRadialBlur || Config::DisableFinisherConcentrationBlur) {
             EnsureProcessEventHook();
-            ResolveCameraEffectEvents();
+            ResolveCameraEffectNames();
         }
+
+        // The mid-hook driving Tick can fire more than once per frame. Input and
+        // window-focus polling never needs to run faster than the frame rate.
+        const ULONGLONG now = GetTickCount64();
+        if (now - LastInputPoll < InputPollIntervalMs)
+            return;
+        LastInputPoll = now;
+
+        const bool gameWindowForeground = IsGameWindowForeground();
+        HandleConfigHotkeys(gameWindowForeground);
 
         if (!Config::AdjustCamera) {
             ClearHotkeyState();
+            // The finisher suppression's ability check needs the active player
+            // even while camera adjustments are disabled.
+            if (Config::DisableFinisherConcentrationBlur)
+                FindActiveGameplayCamera();
             return;
         }
 
-        HandleHotkeys();
+        HandleHotkeys(gameWindowForeground);
         FindActiveGameplayCamera();
     }
 }

@@ -15,9 +15,10 @@
 #include <vector>
 #include <span>
 #include <algorithm>
-#include <charconv> 
+#include <charconv>
 #include <optional>
 #include <mutex>
+#include <atomic>
 
 #include <safetyhook.hpp>
 #include "logger.h"
