@@ -12,6 +12,11 @@
 - Corrected FOV at any aspect ratio.
 - Fixes various HUD issues like the damage vignette.
 
+### Camera
+- Additive gameplay FOV adjustment that preserves each camera mode's original zoom and transitions.
+- Additive camera distance and horizontal/vertical screen-composition controls.
+- Runtime hotkeys for tuning without affecting cutscenes.
+
 ## Installation  
 - Download the latest [release](../../../releases). 
 - Extract the contents of the release zip into the game's binaries folder. (e.g. "**<GameFolder>\Binaries\Win64**" for Steam or **<GameFolder>\Content\BeastOfReincarnation\Binaries\WinGDK** for MS Store)
@@ -22,6 +27,26 @@
 
 ## Configuration
 - Open **`BeastOfReincarnationFix.ini`** to adjust settings.
+
+### Camera adjustments
+- `FOVOffset` is added to every gameplay camera's original horizontal FOV, in degrees.
+- `CameraDistanceOffset` is added to the original spring-arm distance, in Unreal Units. Positive values move the camera farther away.
+- `HorizontalPositionOffset` moves the subject right when positive.
+- `VerticalPositionOffset` moves the subject up when positive.
+- The position values use normalized screen-layout units. All camera values default to zero, which preserves the original game behavior.
+
+| Key | Action |
+|:---|:---|
+| F6 / F7 | Decrease / increase FOV offset |
+| F8 / F9 | Move the camera nearer / farther |
+| Numpad 4 / 6 | Move the subject left / right |
+| Numpad 2 / 8 | Move the subject down / up |
+| F10 | Reset runtime adjustments to the INI values |
+
+Hotkey changes last for the current session and do not rewrite the INI file.
+
+## Compatibility
+This plugin replaces the separate `SUWSF` aspect-ratio patch and UE4SS `UltrawideUI` camera script. Remove `SUWSF.asi`, `SUWSF.ini`, and `ue4ss\Mods\UltrawideUI` before using this fix. A proxy DLL such as `winmm.dll` that was installed only for that package should also be removed; the release includes its own `dsound.dll` ASI loader.
 
 ## Screenshots
 | ![BeastOfReincarnation_32by9_cutscene](.forgejo/images/BeastOfReincarnation_32by9_cutscene.jpg) |

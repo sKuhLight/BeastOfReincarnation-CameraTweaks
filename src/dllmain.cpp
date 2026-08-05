@@ -4,6 +4,7 @@
 #include "config.h"
 #include "memory.h"
 #include "screen.h"
+#include "camera.h"
 
 #include "SDK/Basic.hpp"
 #include "SDK/Engine_classes.hpp"
@@ -77,6 +78,8 @@ void Resolution()
 
     // Adjust AspectRatioAxisConstraint
     MAKE_MIDHOOK(AspectRatioAxisConstraint_sh, "AspectRatioAxisConstraint", "48 ?? ?? ?? ?? 00 00 4C ?? ?? 4D ?? ?? E8 ?? ?? ?? ?? 48 8B ?? ?? ?? ?? ??", 0, [](SafetyHookContext& ctx) {          
+        Camera::Tick();
+
         if (!Config::FixAspect) return;
 
         if (Screen::AspectRatio > Screen::NativeAspect) 
@@ -229,6 +232,7 @@ DWORD __stdcall Main(void*)
 {
     Logger::Init();
     Config::Init();
+    Camera::Init();
 
     if (GetSDKOffsets()) {
         LOG_INFO("----------");

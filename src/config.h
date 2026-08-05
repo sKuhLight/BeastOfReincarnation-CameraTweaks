@@ -93,5 +93,15 @@ namespace Config
     inline Item<bool> FixAspect           { "Fix Aspect Ratio",         "Enabled", false };
     inline Item<bool> FixHUD              { "Fix HUD",                  "Enabled", false };
 
+    inline Item<bool>  AdjustCamera       { "Camera Adjustments",       "Enabled", true };
+    inline Item<float> CameraFOVOffset     { "Camera Adjustments",       "FOVOffset", 0.0f, -60.0f, 60.0f };
+    inline Item<float> CameraDistanceOffset { "Camera Adjustments",     "CameraDistanceOffset", 0.0f, -500.0f, 2000.0f };
+    inline Item<float> CameraHorizontalOffset { "Camera Adjustments",   "HorizontalPositionOffset", 0.0f, -1.0f, 1.0f };
+    inline Item<float> CameraVerticalOffset { "Camera Adjustments",     "VerticalPositionOffset", 0.0f, -1.0f, 1.0f };
+    inline Item<bool>  CameraHotkeys       { "Camera Adjustments",       "EnableHotkeys", true };
+    inline Item<float> CameraFOVStep       { "Camera Adjustments",       "FOVStep", 1.0f, 0.1f, 10.0f };
+    inline Item<float> CameraDistanceStep  { "Camera Adjustments",       "CameraDistanceStep", 10.0f, 1.0f, 100.0f };
+    inline Item<float> CameraPositionStep  { "Camera Adjustments",       "PositionStep", 0.01f, 0.001f, 0.1f };
+
     void Init();
 }

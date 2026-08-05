@@ -7,7 +7,7 @@
 
 #define VERSION_MAJOR 0
 #define VERSION_MINOR 0
-#define VERSION_PATCH 2
+#define VERSION_PATCH 7
 
 #define STRINGIFY_HELPER(x) #x
 #define STRINGIFY(x) STRINGIFY_HELPER(x)
@@ -26,4 +26,3 @@ inline const std::string FixName = FIX_NAME;
 #define FILE_DESCRIPTION_ASI     FIX_NAME " ASI Plugin"
 #define INTERNAL_NAME_ASI        FIX_NAME ".asi"
 #define ORIGINAL_FILENAME_ASI    FIX_NAME ".asi"
- 
