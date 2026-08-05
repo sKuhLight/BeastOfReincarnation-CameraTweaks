@@ -34,7 +34,7 @@
 - `CameraDistanceOffset` is added to the original spring-arm distance, in Unreal Units. Positive values move the camera farther away.
 - `HorizontalPositionOffset` moves the subject right when positive.
 - `VerticalPositionOffset` moves the subject up when positive.
-- The position values use normalized screen-layout units. All camera values default to zero, which preserves the original game behavior.
+- The position values use normalized screen-layout units from -10 to 10. Values beyond ±1 allow deliberately extreme framing. All camera values default to zero, which preserves the original game behavior.
 
 | Key | Action |
 |:---|:---|

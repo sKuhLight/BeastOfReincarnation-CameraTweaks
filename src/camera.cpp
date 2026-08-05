@@ -15,6 +15,8 @@ namespace Camera
         constexpr float MaxFOV = 170.0f;
         constexpr float MinCameraDistance = 50.0f;
         constexpr float MaxCameraDistance = 5000.0f;
+        constexpr float MinPositionOffset = -10.0f;
+        constexpr float MaxPositionOffset = 10.0f;
         constexpr ULONGLONG CameraSearchIntervalMs = 1000;
 
         struct Settings
@@ -746,13 +748,13 @@ namespace Camera
                 if (increaseDistance)
                     settings->DistanceOffset = std::clamp(settings->DistanceOffset + Config::CameraDistanceStep.Get(), -500.0f, 2000.0f);
                 if (decreaseHorizontal)
-                    settings->HorizontalOffset = std::clamp(settings->HorizontalOffset - Config::CameraPositionStep.Get(), -1.0f, 1.0f);
+                    settings->HorizontalOffset = std::clamp(settings->HorizontalOffset - Config::CameraPositionStep.Get(), MinPositionOffset, MaxPositionOffset);
                 if (increaseHorizontal)
-                    settings->HorizontalOffset = std::clamp(settings->HorizontalOffset + Config::CameraPositionStep.Get(), -1.0f, 1.0f);
+                    settings->HorizontalOffset = std::clamp(settings->HorizontalOffset + Config::CameraPositionStep.Get(), MinPositionOffset, MaxPositionOffset);
                 if (decreaseVertical)
-                    settings->VerticalOffset = std::clamp(settings->VerticalOffset - Config::CameraPositionStep.Get(), -1.0f, 1.0f);
+                    settings->VerticalOffset = std::clamp(settings->VerticalOffset - Config::CameraPositionStep.Get(), MinPositionOffset, MaxPositionOffset);
                 if (increaseVertical)
-                    settings->VerticalOffset = std::clamp(settings->VerticalOffset + Config::CameraPositionStep.Get(), -1.0f, 1.0f);
+                    settings->VerticalOffset = std::clamp(settings->VerticalOffset + Config::CameraPositionStep.Get(), MinPositionOffset, MaxPositionOffset);
             }
 
             const bool changed = SettingsDiffer(*settings, previousSettings)
