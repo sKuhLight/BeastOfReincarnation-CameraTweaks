@@ -4,8 +4,10 @@
 #include "screen.h"
 
 #include <cmath>
+#include <limits>
 
 #include "SDK/BeastOfReincarnation_classes.hpp"
+#include "SDK/FXC_ACT_Bloom_RingRadialBlur_01_classes.hpp"
 
 namespace Camera
 {
@@ -18,6 +20,7 @@ namespace Camera
         constexpr float MinPositionOffset = -10.0f;
         constexpr float MaxPositionOffset = 10.0f;
         constexpr float FreezeTimeDilation = 0.0001f;
+        constexpr int FreezeSlomoPriority = (std::numeric_limits<int>::max)();
         constexpr ULONGLONG CameraSearchIntervalMs = 1000;
 
         struct Settings
@@ -83,7 +86,12 @@ namespace Camera
         bool Numpad8WasDown = false;
         bool TimeFreezeActive = false;
         SDK::UWorld* FrozenWorld = nullptr;
-        float TimeDilationBeforeFreeze = 1.0f;
+        SDK::UAibouSlomoSubsystem* FreezeSlomoSubsystem = nullptr;
+        int FreezeSlomoSubsystemIndex = -1;
+        SDK::FAibouSlomoHandle FreezeSlomoHandle{};
+        SDK::UClass* KuRadialBlurClass = nullptr;
+        SDK::UFunction* KuRadialBlurStartFunction = nullptr;
+        SDK::FName KuRadialBlurClassName{};
 
         bool IsUsableObject(const SDK::UObject* object, int expectedIndex)
         {
@@ -444,6 +452,34 @@ namespace Camera
         void HookedProcessEvent(const SDK::UObject* context, SDK::UFunction* function, void* params)
         {
             using ProcessEventFn = void (*)(const SDK::UObject*, SDK::UFunction*, void*);
+
+            // The FX package can be soft-loaded immediately before its first event.
+            // Resolve from that event's class name so the first Ku attack is covered,
+            // without doing an expensive GObjects class search for every ProcessEvent.
+            if (Config::DisableKuAttackRadialBlur
+                && !KuRadialBlurStartFunction
+                && context
+                && context->Class
+                && context->Class->Name == KuRadialBlurClassName) {
+                KuRadialBlurClass = context->Class;
+                KuRadialBlurStartFunction = KuRadialBlurClass->GetFunction(
+                    "FXC_ACT_Bloom_RingRadialBlur_01_C",
+                    "EV_PER_Start_Blur"
+                );
+                if (KuRadialBlurStartFunction)
+                    LOG_INFO("Ku Attack Effects: Radial blur start event identified during FX load.");
+            }
+
+            if (Config::DisableKuAttackRadialBlur
+                && context
+                && KuRadialBlurClass
+                && KuRadialBlurStartFunction
+                && function == KuRadialBlurStartFunction
+                && context->IsA(KuRadialBlurClass)) {
+                LOG_INFO("Ku Attack Effects: Suppressed ultrawide-incompatible radial blur {}.", context->GetName());
+                return;
+            }
+
             ProcessEventHook.original<ProcessEventFn>()(context, function, params);
 
             if (context == CameraModifier && function == BlueprintModifyCameraFunction && params)
@@ -464,8 +500,83 @@ namespace Camera
                 return false;
             }
 
-            LOG_INFO("Camera Adjustments: Installed native camera modifier event hook.");
+            LOG_INFO("Camera Adjustments: Installed shared native event hook.");
             return true;
+        }
+
+        bool BeginFreezeSlomo(SDK::UAibouSlomoSubsystem* subsystem, SDK::FAibouSlomoHandle& handle)
+        {
+            struct Params
+            {
+                SDK::FAibouSlomoHandle Handle{};
+                float Rate = 0.0f;
+                int32_t Priority = 0;
+            };
+            static_assert(sizeof(Params) == 0x10);
+
+            static SDK::UFunction* function = nullptr;
+            if (!function && subsystem && subsystem->Class) {
+                function = subsystem->Class->GetFunction("AibouSlomoSubsystem", "Begin");
+            }
+            if (!function)
+                return false;
+
+            Params params{
+                .Rate = FreezeTimeDilation,
+                .Priority = FreezeSlomoPriority,
+            };
+            const auto flags = function->FunctionFlags;
+            function->FunctionFlags |= 0x400;
+            subsystem->ProcessEvent(function, &params);
+            function->FunctionFlags = flags;
+            handle = params.Handle;
+            return handle.Handle != 0;
+        }
+
+        bool EndFreezeSlomo(SDK::UAibouSlomoSubsystem* subsystem, const SDK::FAibouSlomoHandle& handle)
+        {
+            struct Params
+            {
+                SDK::FAibouSlomoHandle Handle{};
+            };
+            static_assert(sizeof(Params) == 0x8);
+
+            static SDK::UFunction* function = nullptr;
+            if (!function && subsystem && subsystem->Class) {
+                function = subsystem->Class->GetFunction("AibouSlomoSubsystem", "End");
+            }
+            if (!function)
+                return false;
+
+            Params params{.Handle = handle};
+            const auto flags = function->FunctionFlags;
+            function->FunctionFlags |= 0x400;
+            subsystem->ProcessEvent(function, &params);
+            function->FunctionFlags = flags;
+            return true;
+        }
+
+        std::optional<float> GetCurrentSlomoRate(SDK::UAibouSlomoSubsystem* subsystem)
+        {
+            struct Params
+            {
+                float ReturnValue = 0.0f;
+            };
+            static_assert(sizeof(Params) == 0x4);
+
+            static SDK::UFunction* function = nullptr;
+            if (!function && subsystem && subsystem->Class) {
+                function = subsystem->Class->GetFunction("AibouSlomoSubsystem", "GetCurrentSlomoRate");
+            }
+            if (!function)
+                return std::nullopt;
+
+            Params params{};
+            const auto flags = function->FunctionFlags;
+            function->FunctionFlags |= 0x400;
+            subsystem->ProcessEvent(function, &params);
+            function->FunctionFlags = flags;
+            return params.ReturnValue;
         }
 
         void EnsureCameraModifier()
@@ -672,35 +783,65 @@ namespace Camera
             }
 
             if (TimeFreezeActive) {
-                if (world == FrozenWorld) {
-                    SDK::UGameplayStatics::SetGlobalTimeDilation(world, TimeDilationBeforeFreeze);
-                    LOG_INFO(
-                        "Camera Time Freeze: Resumed with the previous time dilation {:.4f}x.",
-                        TimeDilationBeforeFreeze
-                    );
+                if (world == FrozenWorld
+                    && IsUsableObjectOfClass(
+                        FreezeSlomoSubsystem,
+                        FreezeSlomoSubsystemIndex,
+                        SDK::UAibouSlomoSubsystem::StaticClass()
+                    )) {
+                    if (EndFreezeSlomo(FreezeSlomoSubsystem, FreezeSlomoHandle)) {
+                        if (const auto currentRate = GetCurrentSlomoRate(FreezeSlomoSubsystem)) {
+                            LOG_INFO(
+                                "Camera Time Freeze: Removed the mod slomo layer; active game rate is now {:.4f}x.",
+                                *currentRate
+                            );
+                        }
+                        else {
+                            LOG_INFO("Camera Time Freeze: Removed the mod slomo layer.");
+                        }
+                    }
+                    else {
+                        LOG_WARN("Camera Time Freeze: Could not call the game's slomo End function.");
+                    }
                 }
                 else {
-                    LOG_INFO("Camera Time Freeze: World changed while frozen; the new world was left unchanged.");
+                    LOG_INFO("Camera Time Freeze: World or slomo subsystem changed; the stale freeze handle was discarded.");
                 }
 
                 TimeFreezeActive = false;
                 FrozenWorld = nullptr;
-                TimeDilationBeforeFreeze = 1.0f;
+                FreezeSlomoSubsystem = nullptr;
+                FreezeSlomoSubsystemIndex = -1;
+                FreezeSlomoHandle = {};
                 return;
             }
 
-            float currentTimeDilation = SDK::UGameplayStatics::GetGlobalTimeDilation(world);
-            if (!std::isfinite(currentTimeDilation) || currentTimeDilation <= 0.0f)
-                currentTimeDilation = 1.0f;
+            auto* slomoClass = SDK::UAibouSlomoSubsystem::StaticClass();
+            auto* subsystem = slomoClass
+                ? SDK::USubsystemBlueprintLibrary::GetWorldSubsystem(world, slomoClass)
+                : nullptr;
+            if (!subsystem || !subsystem->IsA(slomoClass)) {
+                LOG_WARN("Camera Time Freeze: The game's slomo subsystem was not available.");
+                return;
+            }
 
             FrozenWorld = world;
-            TimeDilationBeforeFreeze = currentTimeDilation;
-            SDK::UGameplayStatics::SetGlobalTimeDilation(world, FreezeTimeDilation);
+            FreezeSlomoSubsystem = static_cast<SDK::UAibouSlomoSubsystem*>(subsystem);
+            FreezeSlomoSubsystemIndex = FreezeSlomoSubsystem->Index;
+            FreezeSlomoHandle = {};
+            if (!BeginFreezeSlomo(FreezeSlomoSubsystem, FreezeSlomoHandle)) {
+                LOG_WARN("Camera Time Freeze: The game did not create a slomo handle.");
+                FrozenWorld = nullptr;
+                FreezeSlomoSubsystem = nullptr;
+                FreezeSlomoSubsystemIndex = -1;
+                return;
+            }
+
             TimeFreezeActive = true;
             LOG_INFO(
-                "Camera Time Freeze: Frozen at {:.4f}x (previously {:.4f}x). Press F12 to resume.",
+                "Camera Time Freeze: Added a removable {:.4f}x slomo layer (handle {}). Press F12 to resume.",
                 FreezeTimeDilation,
-                TimeDilationBeforeFreeze
+                FreezeSlomoHandle.Handle
             );
         }
 
@@ -879,6 +1020,7 @@ namespace Camera
     void Init()
     {
         LoadSettingsFromConfig("config");
+        KuRadialBlurClassName = SDK::UFXC_ACT_Bloom_RingRadialBlur_01_C::StaticName();
         Initialized = true;
     }
 
@@ -888,6 +1030,10 @@ namespace Camera
             Init();
 
         HandleConfigHotkeys();
+
+        if (Config::DisableKuAttackRadialBlur) {
+            EnsureProcessEventHook();
+        }
 
         if (!Config::AdjustCamera) {
             ClearHotkeyState();

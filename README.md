@@ -51,12 +51,13 @@ The camera keys without a modifier adjust gameplay. Hold `Ctrl` with any camera 
 
 F5 reloads all runtime-safe settings and resets the current camera values to the newly read INI values. F10 resets the selected profile to those most recently loaded or saved values. F11 safely writes all current gameplay, Ku, and Finisher values—including their `UseGameplayValues` state—back to the INI while preserving its other settings and comments. MS Store/WinGDK installations automatically use an overwrite fallback when their package permissions prohibit atomic file replacement. F5, F11, and F12 remain available when camera adjustments or their regular hotkeys are disabled. Changes to `Developer Console` still require a game restart.
 
-F12 toggles a `0.0001x` global time dilation. This effectively freezes gameplay while keeping rendering, the active camera profile, camera hotkeys, and F11 saving operational. Press F12 again to restore the exact time dilation that was active before freezing, including authored combat slow motion.
+F12 adds a removable `0.0001x` entry to the game's native slow-motion stack. This effectively freezes gameplay while keeping rendering, the active camera profile, camera hotkeys, and F11 saving operational. Press F12 again to remove only the mod's entry; menu pauses and authored combat slow motion can be added or removed in between without being captured as a new restore value.
 
 ### Ku attack and finisher camera adjustments
 - Ku attack cameras and finishing-move killcams have independent configuration sections.
 - `UseGameplayValues = true` applies the current gameplay values, including hotkey changes, to that profile.
 - Set `UseGameplayValues = false` to use the separate FOV, distance, and X/Y offsets in the relevant section.
+- `DisableRadialBlur = true` suppresses Ku's 16:9-authored radial-blur overlay, which otherwise distorts the image on ultrawide displays. It does not disable normal motion blur or other post-processing.
 - Finishers are identified by their active finisher ability and Grapple Level Sequence camera. Story and event cutscenes remain unmodified.
 
 ## Compatibility

@@ -117,6 +117,7 @@ namespace Config
     inline Item<float> KuAttackDistanceOffset { "Ku Attack Camera Adjustments", "CameraDistanceOffset", 0.0f, -500.0f, 2000.0f };
     inline Item<float> KuAttackHorizontalOffset { "Ku Attack Camera Adjustments", "HorizontalPositionOffset", 0.0f, -10.0f, 10.0f };
     inline Item<float> KuAttackVerticalOffset { "Ku Attack Camera Adjustments", "VerticalPositionOffset", 0.0f, -10.0f, 10.0f };
+    inline Item<bool>  DisableKuAttackRadialBlur { "Ku Attack Camera Adjustments", "DisableRadialBlur", true };
 
     inline Item<bool>  AdjustFinisherCamera { "Finisher Camera Adjustments", "Enabled", true };
     inline Item<bool>  FinisherUseGameplayValues { "Finisher Camera Adjustments", "UseGameplayValues", true };
