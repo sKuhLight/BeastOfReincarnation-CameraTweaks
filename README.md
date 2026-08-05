@@ -15,7 +15,7 @@
 ### Camera
 - Additive gameplay FOV adjustment that preserves each camera mode's original zoom and transitions.
 - Additive camera distance with native Spring Arm collision, plus horizontal/vertical screen-composition controls.
-- Separate or inherited adjustments for short combat cinematics such as finishers and Ku attacks.
+- Separate or inherited adjustments for Ku attack cameras and finishing-move killcams.
 - Runtime hotkeys for tuning without affecting cutscenes.
 
 ## Installation  
@@ -47,11 +47,11 @@
 
 Hotkey changes last for the current session and do not rewrite the INI file. F5 reloads all runtime-safe settings and resets the current camera values to the newly read INI values. F10 then resets to those most recently loaded values. F5 remains available when camera adjustments or their regular hotkeys are disabled. Changes to `Developer Console` still require a game restart.
 
-### Combat cinematic camera adjustments
-- Short action cameras used by finishers and Ku attacks can use a separate profile.
-- `UseGameplayValues = true` applies the current gameplay values, including hotkey changes.
-- Set `UseGameplayValues = false` to use the separate FOV, distance, and X/Y offsets in this section.
-- Full event cutscenes and CineCamera sequences remain unmodified.
+### Ku attack and finisher camera adjustments
+- Ku attack cameras and finishing-move killcams have independent configuration sections.
+- `UseGameplayValues = true` applies the current gameplay values, including hotkey changes, to that profile.
+- Set `UseGameplayValues = false` to use the separate FOV, distance, and X/Y offsets in the relevant section.
+- Finishers are identified by their active finisher ability and Grapple Level Sequence camera. Story and event cutscenes remain unmodified.
 
 ## Compatibility
 This plugin replaces the separate `SUWSF` aspect-ratio patch and UE4SS `UltrawideUI` camera script. Remove `SUWSF.asi`, `SUWSF.ini`, and `ue4ss\Mods\UltrawideUI` before using this fix. A proxy DLL such as `winmm.dll` that was installed only for that package should also be removed; the release includes its own `dsound.dll` ASI loader.

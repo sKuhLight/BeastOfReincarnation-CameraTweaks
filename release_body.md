@@ -12,7 +12,7 @@
 ## Compatibility
 - Remove any previous `SUWSF.asi`, `SUWSF.ini`, and `ue4ss\Mods\UltrawideUI` installation. Their aspect-ratio and FOV overrides conflict with the native fixes included here.
 - Camera FOV, distance, and screen-position offsets can now be configured directly in `BeastOfReincarnationFix.ini` and tuned with in-game hotkeys.
-- Finishers and Ku attack cameras support inherited gameplay values or a separate combat-cinematic camera profile.
+- Ku attack cameras and finishing-move killcams now have independent profiles with inherited or separate camera values.
 - Gameplay distance offsets retain the native Spring Arm collision and probe the added distance near walls and other objects; Numpad directions follow the physical keypad layout.
 - Corrected screen-position signs so positive X moves the subject right and positive Y moves it up, matching the INI documentation.
 - Press F5 to hot-reload all runtime-safe INI settings; camera values are rebuilt from the newly loaded configuration without restarting the game.

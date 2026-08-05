@@ -27,13 +27,15 @@ namespace Camera
 
         Settings RuntimeSettings{};
         Settings InitialSettings{};
-        Settings CombatCinematicSettings{};
+        Settings KuAttackSettings{};
+        Settings FinisherSettings{};
 
         enum class CameraProfile
         {
             None,
             Gameplay,
-            CombatCinematic,
+            KuAttack,
+            Finisher,
             Unmodified,
         };
 
@@ -51,6 +53,9 @@ namespace Camera
         bool Initialized = false;
         bool ModifierEventSeen = false;
         bool ModifierCreationFailed = false;
+        SDK::AActor* LatchedFinisherCamera = nullptr;
+        int LatchedFinisherCameraIndex = -1;
+        bool IsLatchedFinisherCamera = false;
 
         SafetyHookInline ProcessEventHook{};
         SDK::UFunction* BlueprintModifyCameraFunction = nullptr;
@@ -148,30 +153,95 @@ namespace Camera
         };
         static_assert(sizeof(BlueprintModifyCameraParams) == 0x78);
 
-        bool IsCombatCinematicTarget(const SDK::AActor* target)
+        bool IsKuAttackTarget(const SDK::AActor* target)
         {
-            const auto* battleCharacterClass = SDK::AAibouBattleCharacter::StaticClass();
+            const auto* buddyClass = SDK::AAibouAIBuddy::StaticClass();
             return target
                 && target != ActivePlayer
-                && battleCharacterClass
-                && target->IsA(battleCharacterClass);
+                && buddyClass
+                && target->IsA(buddyClass);
+        }
+
+        bool IsFinisherAbilityActive()
+        {
+            if (!IsUsableActivePlayer() || !ActivePlayer->AbilitySystemComponent)
+                return false;
+
+            const auto* finishAttackClass = SDK::UAibouPlayerAbilityFinishAttack::StaticClass();
+            const auto* buddyFinishAttackClass = SDK::UAibouPlayerAbilityBuddyFinishAttack::StaticClass();
+            if (!finishAttackClass || !buddyFinishAttackClass)
+                return false;
+
+            for (const auto& spec : ActivePlayer->AbilitySystemComponent->ActivatableAbilities.Items) {
+                if (spec.ActiveCount == 0 || !spec.Ability || !spec.Ability->Class)
+                    continue;
+
+                if (spec.Ability->IsA(finishAttackClass)
+                    || spec.Ability->IsA(buddyFinishAttackClass))
+                    return true;
+            }
+
+            return false;
+        }
+
+        bool IsFinisherCameraTarget(const SDK::AActor* target)
+        {
+            const auto* cineCameraClass = SDK::AAibouCineCameraActor::StaticClass();
+            if (!target || !cineCameraClass || !target->IsA(cineCameraClass)) {
+                LatchedFinisherCamera = nullptr;
+                LatchedFinisherCameraIndex = -1;
+                IsLatchedFinisherCamera = false;
+                return false;
+            }
+
+            if (target != LatchedFinisherCamera || target->Index != LatchedFinisherCameraIndex) {
+                LatchedFinisherCamera = const_cast<SDK::AActor*>(target);
+                LatchedFinisherCameraIndex = target->Index;
+                IsLatchedFinisherCamera = false;
+            }
+
+            if (!IsLatchedFinisherCamera) {
+                const auto* cineCamera = static_cast<const SDK::AAibouCineCameraActor*>(target);
+                const auto* grappleClass = SDK::AAibouGrappleLevelSequenceActor::StaticClass();
+                const bool isGrappleSequence = cineCamera->OLSA
+                    && cineCamera->OLSA->Class
+                    && grappleClass
+                    && cineCamera->OLSA->IsA(grappleClass);
+
+                // Finisher killcams use an Aibou CineCamera owned by a Grapple
+                // Level Sequence while one of the player's finisher abilities is active.
+                // Latch the result for the remainder of the camera blend because the
+                // ability can end slightly before the CineCamera releases its view target.
+                IsLatchedFinisherCamera = isGrappleSequence && IsFinisherAbilityActive();
+            }
+
+            return IsLatchedFinisherCamera;
         }
 
         const Settings* SelectCameraSettings(const SDK::AActor* target)
         {
             CameraProfile profile = CameraProfile::Unmodified;
             const Settings* settings = nullptr;
+            const bool isFinisherCamera = IsFinisherCameraTarget(target);
 
             if (target == ActivePlayer) {
                 profile = CameraProfile::Gameplay;
                 settings = &RuntimeSettings;
             }
-            else if (IsCombatCinematicTarget(target)) {
-                profile = CameraProfile::CombatCinematic;
-                if (Config::AdjustCombatCinematicCamera) {
-                    settings = Config::CombatCinematicUseGameplayValues
+            else if (IsKuAttackTarget(target)) {
+                profile = CameraProfile::KuAttack;
+                if (Config::AdjustKuAttackCamera) {
+                    settings = Config::KuAttackUseGameplayValues
                         ? &RuntimeSettings
-                        : &CombatCinematicSettings;
+                        : &KuAttackSettings;
+                }
+            }
+            else if (isFinisherCamera) {
+                profile = CameraProfile::Finisher;
+                if (Config::AdjustFinisherCamera) {
+                    settings = Config::FinisherUseGameplayValues
+                        ? &RuntimeSettings
+                        : &FinisherSettings;
                 }
             }
 
@@ -180,11 +250,38 @@ namespace Camera
                 if (profile == CameraProfile::Gameplay) {
                     LOG_INFO("Camera Adjustments: Activated gameplay camera profile.");
                 }
-                else if (profile == CameraProfile::CombatCinematic) {
+                else if (profile == CameraProfile::KuAttack) {
                     LOG_INFO(
-                        "Camera Adjustments: Activated combat cinematic profile for {} ({}).",
+                        "Camera Adjustments: Activated Ku attack profile for {} ({}).",
                         target->GetName(),
                         target->Class->GetName()
+                    );
+                }
+                else if (profile == CameraProfile::Finisher) {
+                    const auto* cineCamera = static_cast<const SDK::AAibouCineCameraActor*>(target);
+                    LOG_INFO(
+                        "Camera Adjustments: Activated finisher profile for {} ({}) with sequence {} ({}).",
+                        target->GetName(),
+                        target->Class->GetName(),
+                        cineCamera->OLSA ? cineCamera->OLSA->GetName() : "None",
+                        cineCamera->OLSA && cineCamera->OLSA->Class
+                            ? cineCamera->OLSA->Class->GetName()
+                            : "None"
+                    );
+                }
+                else if (target
+                    && SDK::AAibouCineCameraActor::StaticClass()
+                    && target->IsA(SDK::AAibouCineCameraActor::StaticClass())) {
+                    const auto* cineCamera = static_cast<const SDK::AAibouCineCameraActor*>(target);
+                    LOG_INFO(
+                        "Camera Adjustments: Leaving CineCamera target {} ({}) with sequence {} ({}) unmodified; finisher ability active: {}.",
+                        target->GetName(),
+                        target->Class->GetName(),
+                        cineCamera->OLSA ? cineCamera->OLSA->GetName() : "None",
+                        cineCamera->OLSA && cineCamera->OLSA->Class
+                            ? cineCamera->OLSA->Class->GetName()
+                            : "None",
+                        IsFinisherAbilityActive()
                     );
                 }
                 else if (target) {
@@ -441,11 +538,17 @@ namespace Camera
                 .VerticalOffset = Config::CameraVerticalOffset.Get(),
             };
             RuntimeSettings = InitialSettings;
-            CombatCinematicSettings = {
-                .FOVOffset = Config::CombatCinematicFOVOffset.Get(),
-                .DistanceOffset = Config::CombatCinematicDistanceOffset.Get(),
-                .HorizontalOffset = Config::CombatCinematicHorizontalOffset.Get(),
-                .VerticalOffset = Config::CombatCinematicVerticalOffset.Get(),
+            KuAttackSettings = {
+                .FOVOffset = Config::KuAttackFOVOffset.Get(),
+                .DistanceOffset = Config::KuAttackDistanceOffset.Get(),
+                .HorizontalOffset = Config::KuAttackHorizontalOffset.Get(),
+                .VerticalOffset = Config::KuAttackVerticalOffset.Get(),
+            };
+            FinisherSettings = {
+                .FOVOffset = Config::FinisherFOVOffset.Get(),
+                .DistanceOffset = Config::FinisherDistanceOffset.Get(),
+                .HorizontalOffset = Config::FinisherHorizontalOffset.Get(),
+                .VerticalOffset = Config::FinisherVerticalOffset.Get(),
             };
             LastCameraProfile = CameraProfile::None;
 
@@ -455,19 +558,35 @@ namespace Camera
             }
 
             LogSettings(reason);
-            if (!Config::AdjustCombatCinematicCamera) {
-                LOG_INFO("Combat Cinematic Camera Adjustments: Disabled.");
+            if (!Config::AdjustKuAttackCamera) {
+                LOG_INFO("Ku Attack Camera Adjustments: Disabled.");
             }
-            else if (Config::CombatCinematicUseGameplayValues) {
-                LOG_INFO("Combat Cinematic Camera Adjustments: Using current gameplay values.");
+            else if (Config::KuAttackUseGameplayValues) {
+                LOG_INFO("Ku Attack Camera Adjustments: Using current gameplay values.");
             }
             else {
                 LOG_INFO(
-                    "Combat Cinematic Camera Adjustments: FOV {:+.2f} | Distance {:+.2f} | Position X {:+.3f}, Y {:+.3f}",
-                    CombatCinematicSettings.FOVOffset,
-                    CombatCinematicSettings.DistanceOffset,
-                    CombatCinematicSettings.HorizontalOffset,
-                    CombatCinematicSettings.VerticalOffset
+                    "Ku Attack Camera Adjustments: FOV {:+.2f} | Distance {:+.2f} | Position X {:+.3f}, Y {:+.3f}",
+                    KuAttackSettings.FOVOffset,
+                    KuAttackSettings.DistanceOffset,
+                    KuAttackSettings.HorizontalOffset,
+                    KuAttackSettings.VerticalOffset
+                );
+            }
+
+            if (!Config::AdjustFinisherCamera) {
+                LOG_INFO("Finisher Camera Adjustments: Disabled.");
+            }
+            else if (Config::FinisherUseGameplayValues) {
+                LOG_INFO("Finisher Camera Adjustments: Using current gameplay values.");
+            }
+            else {
+                LOG_INFO(
+                    "Finisher Camera Adjustments: FOV {:+.2f} | Distance {:+.2f} | Position X {:+.3f}, Y {:+.3f}",
+                    FinisherSettings.FOVOffset,
+                    FinisherSettings.DistanceOffset,
+                    FinisherSettings.HorizontalOffset,
+                    FinisherSettings.VerticalOffset
                 );
             }
         }
