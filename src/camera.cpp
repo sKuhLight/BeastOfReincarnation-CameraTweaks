@@ -27,6 +27,17 @@ namespace Camera
 
         Settings RuntimeSettings{};
         Settings InitialSettings{};
+        Settings CombatCinematicSettings{};
+
+        enum class CameraProfile
+        {
+            None,
+            Gameplay,
+            CombatCinematic,
+            Unmodified,
+        };
+
+        CameraProfile LastCameraProfile = CameraProfile::None;
 
         SDK::AAibouPlayer* ActivePlayer = nullptr;
         SDK::UAibouPlayerCameraComponent* PlayerCamera = nullptr;
@@ -118,6 +129,7 @@ namespace Camera
             CameraModifierIndex = -1;
             ModifierEventSeen = false;
             ModifierCreationFailed = false;
+            LastCameraProfile = CameraProfile::None;
         }
 
         struct BlueprintModifyCameraParams
@@ -135,6 +147,57 @@ namespace Camera
         };
         static_assert(sizeof(BlueprintModifyCameraParams) == 0x78);
 
+        bool IsCombatCinematicTarget(const SDK::AActor* target)
+        {
+            const auto* battleCharacterClass = SDK::AAibouBattleCharacter::StaticClass();
+            return target
+                && target != ActivePlayer
+                && battleCharacterClass
+                && target->IsA(battleCharacterClass);
+        }
+
+        const Settings* SelectCameraSettings(const SDK::AActor* target)
+        {
+            CameraProfile profile = CameraProfile::Unmodified;
+            const Settings* settings = nullptr;
+
+            if (target == ActivePlayer) {
+                profile = CameraProfile::Gameplay;
+                settings = &RuntimeSettings;
+            }
+            else if (IsCombatCinematicTarget(target)) {
+                profile = CameraProfile::CombatCinematic;
+                if (Config::AdjustCombatCinematicCamera) {
+                    settings = Config::CombatCinematicUseGameplayValues
+                        ? &RuntimeSettings
+                        : &CombatCinematicSettings;
+                }
+            }
+
+            if (profile != LastCameraProfile) {
+                LastCameraProfile = profile;
+                if (profile == CameraProfile::Gameplay) {
+                    LOG_INFO("Camera Adjustments: Activated gameplay camera profile.");
+                }
+                else if (profile == CameraProfile::CombatCinematic) {
+                    LOG_INFO(
+                        "Camera Adjustments: Activated combat cinematic profile for {} ({}).",
+                        target->GetName(),
+                        target->Class->GetName()
+                    );
+                }
+                else if (target) {
+                    LOG_INFO(
+                        "Camera Adjustments: Leaving non-combat cinematic target {} ({}) unmodified.",
+                        target->GetName(),
+                        target->Class->GetName()
+                    );
+                }
+            }
+
+            return settings;
+        }
+
         void ApplyModifierOutput(BlueprintModifyCameraParams& params)
         {
             // The base modifier has no Blueprint implementation. Supply an explicit
@@ -145,7 +208,9 @@ namespace Camera
 
             if (!IsUsableActivePlayer() || !IsUsablePlayerCamera() || !IsUsableCameraManager())
                 return;
-            if (PlayerCameraManager->ViewTarget.Target != ActivePlayer)
+
+            const auto* settings = SelectCameraSettings(PlayerCameraManager->ViewTarget.Target);
+            if (!settings)
                 return;
 
             if (!ModifierEventSeen) {
@@ -166,16 +231,22 @@ namespace Camera
             const SDK::FVector up{-sinPitch * cosYaw, -sinPitch * sinYaw, cosPitch};
 
             float baseDistance = 300.0f;
-            if (PlayerCamera->CameraBoom)
+            if (LastCameraProfile == CameraProfile::Gameplay && PlayerCamera->CameraBoom)
                 baseDistance = PlayerCamera->CameraBoom->TargetArmLength;
+            else if (const auto* target = PlayerCameraManager->ViewTarget.Target;
+                target && target->IsA(SDK::AAibouAIBuddy::StaticClass())) {
+                const auto* buddy = static_cast<const SDK::AAibouAIBuddy*>(target);
+                if (buddy->BuddyCamera && buddy->BuddyCamera->CameraBoom)
+                    baseDistance = buddy->BuddyCamera->CameraBoom->TargetArmLength;
+            }
 
             const float distanceOffset = std::clamp(
-                baseDistance + RuntimeSettings.DistanceOffset,
+                baseDistance + settings->DistanceOffset,
                 MinCameraDistance,
                 MaxCameraDistance
             ) - baseDistance;
 
-            const float adjustedFOV = std::clamp(params.FOV + RuntimeSettings.FOVOffset, MinFOV, MaxFOV);
+            const float adjustedFOV = std::clamp(params.FOV + settings->FOVOffset, MinFOV, MaxFOV);
             const double halfViewWidth = static_cast<double>(baseDistance)
                 * std::tan(static_cast<double>(adjustedFOV) * DegreesToRadians * 0.5);
             const double aspectRatio = Screen::AspectRatio > 0.0f
@@ -185,8 +256,8 @@ namespace Camera
 
             params.NewViewLocation = params.ViewLocation
                 - (forward * static_cast<double>(distanceOffset))
-                - (right * (static_cast<double>(RuntimeSettings.HorizontalOffset) * halfViewWidth))
-                - (up * (static_cast<double>(RuntimeSettings.VerticalOffset) * halfViewHeight));
+                - (right * (static_cast<double>(settings->HorizontalOffset) * halfViewWidth))
+                - (up * (static_cast<double>(settings->VerticalOffset) * halfViewHeight));
             params.NewFOV = adjustedFOV;
         }
 
@@ -400,10 +471,31 @@ namespace Camera
             .VerticalOffset = Config::CameraVerticalOffset.Get(),
         };
         RuntimeSettings = InitialSettings;
+        CombatCinematicSettings = {
+            .FOVOffset = Config::CombatCinematicFOVOffset.Get(),
+            .DistanceOffset = Config::CombatCinematicDistanceOffset.Get(),
+            .HorizontalOffset = Config::CombatCinematicHorizontalOffset.Get(),
+            .VerticalOffset = Config::CombatCinematicVerticalOffset.Get(),
+        };
         Initialized = true;
 
-        if (Config::AdjustCamera)
+        if (Config::AdjustCamera) {
             LogSettings("config");
+            if (Config::AdjustCombatCinematicCamera) {
+                if (Config::CombatCinematicUseGameplayValues) {
+                    LOG_INFO("Combat Cinematic Camera Adjustments: Using current gameplay values.");
+                }
+                else {
+                    LOG_INFO(
+                        "Combat Cinematic Camera Adjustments: FOV {:+.2f} | Distance {:+.2f} | Position X {:+.3f}, Y {:+.3f}",
+                        CombatCinematicSettings.FOVOffset,
+                        CombatCinematicSettings.DistanceOffset,
+                        CombatCinematicSettings.HorizontalOffset,
+                        CombatCinematicSettings.VerticalOffset
+                    );
+                }
+            }
+        }
     }
 
     void Tick()

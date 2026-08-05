@@ -15,6 +15,7 @@
 ### Camera
 - Additive gameplay FOV adjustment that preserves each camera mode's original zoom and transitions.
 - Additive camera distance and horizontal/vertical screen-composition controls.
+- Separate or inherited adjustments for short combat cinematics such as finishers and Ku attacks.
 - Runtime hotkeys for tuning without affecting cutscenes.
 
 ## Installation  
@@ -44,6 +45,12 @@
 | F10 | Reset runtime adjustments to the INI values |
 
 Hotkey changes last for the current session and do not rewrite the INI file.
+
+### Combat cinematic camera adjustments
+- Short action cameras used by finishers and Ku attacks can use a separate profile.
+- `UseGameplayValues = true` applies the current gameplay values, including hotkey changes.
+- Set `UseGameplayValues = false` to use the separate FOV, distance, and X/Y offsets in this section.
+- Full event cutscenes and CineCamera sequences remain unmodified.
 
 ## Compatibility
 This plugin replaces the separate `SUWSF` aspect-ratio patch and UE4SS `UltrawideUI` camera script. Remove `SUWSF.asi`, `SUWSF.ini`, and `ue4ss\Mods\UltrawideUI` before using this fix. A proxy DLL such as `winmm.dll` that was installed only for that package should also be removed; the release includes its own `dsound.dll` ASI loader.

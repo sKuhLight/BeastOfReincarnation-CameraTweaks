@@ -103,5 +103,12 @@ namespace Config
     inline Item<float> CameraDistanceStep  { "Camera Adjustments",       "CameraDistanceStep", 10.0f, 1.0f, 100.0f };
     inline Item<float> CameraPositionStep  { "Camera Adjustments",       "PositionStep", 0.01f, 0.001f, 0.1f };
 
+    inline Item<bool>  AdjustCombatCinematicCamera { "Combat Cinematic Camera Adjustments", "Enabled", true };
+    inline Item<bool>  CombatCinematicUseGameplayValues { "Combat Cinematic Camera Adjustments", "UseGameplayValues", true };
+    inline Item<float> CombatCinematicFOVOffset { "Combat Cinematic Camera Adjustments", "FOVOffset", 0.0f, -60.0f, 60.0f };
+    inline Item<float> CombatCinematicDistanceOffset { "Combat Cinematic Camera Adjustments", "CameraDistanceOffset", 0.0f, -500.0f, 2000.0f };
+    inline Item<float> CombatCinematicHorizontalOffset { "Combat Cinematic Camera Adjustments", "HorizontalPositionOffset", 0.0f, -1.0f, 1.0f };
+    inline Item<float> CombatCinematicVerticalOffset { "Combat Cinematic Camera Adjustments", "VerticalPositionOffset", 0.0f, -1.0f, 1.0f };
+
     void Init();
 }
