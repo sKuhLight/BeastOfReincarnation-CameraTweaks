@@ -22,3 +22,4 @@
 - Added an F12 near-freeze toggle for adjusting Ku and Finisher camera profiles while their action camera is active.
 - Added `DisableRadialBlur` for Ku attacks. It suppresses only the 16:9-authored radial-blur FX that renders incorrectly on ultrawide displays; normal motion blur and other post-processing remain enabled.
 - F12 now uses its own handle in the game's native slow-motion stack. Opening a menu or triggering authored combat slow motion while frozen no longer leaves an accumulated slowdown after unfreezing.
+- Fixed a startup crash introduced by the first-event radial-blur resolver in 0.0.18.

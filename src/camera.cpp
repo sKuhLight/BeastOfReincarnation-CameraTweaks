@@ -22,6 +22,7 @@ namespace Camera
         constexpr float FreezeTimeDilation = 0.0001f;
         constexpr int FreezeSlomoPriority = (std::numeric_limits<int>::max)();
         constexpr ULONGLONG CameraSearchIntervalMs = 1000;
+        constexpr ULONGLONG EffectSearchIntervalMs = 1000;
 
         struct Settings
         {
@@ -91,7 +92,7 @@ namespace Camera
         SDK::FAibouSlomoHandle FreezeSlomoHandle{};
         SDK::UClass* KuRadialBlurClass = nullptr;
         SDK::UFunction* KuRadialBlurStartFunction = nullptr;
-        SDK::FName KuRadialBlurClassName{};
+        ULONGLONG LastEffectSearch = 0;
 
         bool IsUsableObject(const SDK::UObject* object, int expectedIndex)
         {
@@ -453,23 +454,6 @@ namespace Camera
         {
             using ProcessEventFn = void (*)(const SDK::UObject*, SDK::UFunction*, void*);
 
-            // The FX package can be soft-loaded immediately before its first event.
-            // Resolve from that event's class name so the first Ku attack is covered,
-            // without doing an expensive GObjects class search for every ProcessEvent.
-            if (Config::DisableKuAttackRadialBlur
-                && !KuRadialBlurStartFunction
-                && context
-                && context->Class
-                && context->Class->Name == KuRadialBlurClassName) {
-                KuRadialBlurClass = context->Class;
-                KuRadialBlurStartFunction = KuRadialBlurClass->GetFunction(
-                    "FXC_ACT_Bloom_RingRadialBlur_01_C",
-                    "EV_PER_Start_Blur"
-                );
-                if (KuRadialBlurStartFunction)
-                    LOG_INFO("Ku Attack Effects: Radial blur start event identified during FX load.");
-            }
-
             if (Config::DisableKuAttackRadialBlur
                 && context
                 && KuRadialBlurClass
@@ -502,6 +486,32 @@ namespace Camera
 
             LOG_INFO("Camera Adjustments: Installed shared native event hook.");
             return true;
+        }
+
+        void ResolveKuRadialBlurEvent()
+        {
+            if (KuRadialBlurClass && KuRadialBlurStartFunction)
+                return;
+
+            const ULONGLONG now = GetTickCount64();
+            if (now - LastEffectSearch < EffectSearchIntervalMs)
+                return;
+            LastEffectSearch = now;
+
+            KuRadialBlurClass = SDK::UFXC_ACT_Bloom_RingRadialBlur_01_C::StaticClass();
+            if (!KuRadialBlurClass)
+                return;
+
+            KuRadialBlurStartFunction = KuRadialBlurClass->GetFunction(
+                "FXC_ACT_Bloom_RingRadialBlur_01_C",
+                "EV_PER_Start_Blur"
+            );
+            if (!KuRadialBlurStartFunction) {
+                LOG_WARN("Ku Attack Effects: Radial blur class loaded, but its start event was not found.");
+                return;
+            }
+
+            LOG_INFO("Ku Attack Effects: Radial blur start event identified.");
         }
 
         bool BeginFreezeSlomo(SDK::UAibouSlomoSubsystem* subsystem, SDK::FAibouSlomoHandle& handle)
@@ -1020,7 +1030,6 @@ namespace Camera
     void Init()
     {
         LoadSettingsFromConfig("config");
-        KuRadialBlurClassName = SDK::UFXC_ACT_Bloom_RingRadialBlur_01_C::StaticName();
         Initialized = true;
     }
 
@@ -1033,6 +1042,7 @@ namespace Camera
 
         if (Config::DisableKuAttackRadialBlur) {
             EnsureProcessEventHook();
+            ResolveKuRadialBlurEvent();
         }
 
         if (!Config::AdjustCamera) {
