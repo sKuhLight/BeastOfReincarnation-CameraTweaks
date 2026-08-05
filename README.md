@@ -6,11 +6,13 @@
 ## Features
 ### General
 - Enable the developer console.
+- Adjust gameplay FOV.
+- Fixes DLSS resetting to FSR1 on startup.
 
 ### Ultrawide/Narrower
 - Support for any resolution/aspect ratio.
 - Corrected FOV at any aspect ratio.
-- Fixes various HUD issues like the damage vignette.
+- Fix various HUD issues.
 
 ## Installation  
 - Download the latest [release](../../../releases). 
@@ -22,6 +24,9 @@
 
 ## Configuration
 - Open **`BeastOfReincarnationFix.ini`** to adjust settings.
+
+## Known Issues
+- At >21:9, the interior of health/stagger bars can appear invisible.
 
 ## Screenshots
 | ![BeastOfReincarnation_32by9_cutscene](.forgejo/images/BeastOfReincarnation_32by9_cutscene.jpg) |
