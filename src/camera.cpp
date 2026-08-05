@@ -4,7 +4,6 @@
 #include "screen.h"
 
 #include <cmath>
-#include <vector>
 
 #include "SDK/BeastOfReincarnation_classes.hpp"
 
@@ -30,15 +29,6 @@ namespace Camera
         Settings InitialSettings{};
         Settings CombatCinematicSettings{};
 
-        struct CameraDistanceSnapshot
-        {
-            float CameraDistance = 0.0f;
-            float MinPitchCameraDistance = 0.0f;
-            float MaxPitchCameraDistance = 0.0f;
-        };
-
-        std::vector<std::vector<CameraDistanceSnapshot>> GameplayDistanceSnapshot{};
-
         enum class CameraProfile
         {
             None,
@@ -53,12 +43,10 @@ namespace Camera
         SDK::UAibouPlayerCameraComponent* PlayerCamera = nullptr;
         SDK::APlayerCameraManager* PlayerCameraManager = nullptr;
         SDK::UCameraModifier* CameraModifier = nullptr;
-        SDK::UAibouPlayerCameraParameterDataAsset* CameraParameterAsset = nullptr;
         int ActivePlayerIndex = -1;
         int PlayerCameraIndex = -1;
         int PlayerCameraManagerIndex = -1;
         int CameraModifierIndex = -1;
-        int CameraParameterAssetIndex = -1;
         ULONGLONG LastCameraSearch = 0;
         bool Initialized = false;
         bool ModifierEventSeen = false;
@@ -127,193 +115,6 @@ namespace Camera
                 CameraModifierIndex,
                 SDK::UCameraModifier::StaticClass()
             );
-        }
-
-        bool IsUsableCameraParameterAsset()
-        {
-            return IsUsableObjectOfClass(
-                CameraParameterAsset,
-                CameraParameterAssetIndex,
-                SDK::UAibouPlayerCameraParameterDataAsset::StaticClass()
-            );
-        }
-
-        bool DistanceSnapshotMatchesAsset()
-        {
-            if (!IsUsableCameraParameterAsset()
-                || GameplayDistanceSnapshot.size() != static_cast<std::size_t>(CameraParameterAsset->CameraGroupList.Num()))
-                return false;
-
-            for (int groupIndex = 0; groupIndex < CameraParameterAsset->CameraGroupList.Num(); ++groupIndex) {
-                const auto& parameters = CameraParameterAsset->CameraGroupList[groupIndex].CameraParameterList;
-                if (GameplayDistanceSnapshot[groupIndex].size() != static_cast<std::size_t>(parameters.Num()))
-                    return false;
-            }
-
-            return true;
-        }
-
-        void RestoreGameplayDistanceSnapshot()
-        {
-            if (!IsUsableCameraParameterAsset())
-                return;
-
-            const int groupCount = std::min(
-                CameraParameterAsset->CameraGroupList.Num(),
-                static_cast<int>(GameplayDistanceSnapshot.size())
-            );
-            for (int groupIndex = 0; groupIndex < groupCount; ++groupIndex) {
-                auto& parameters = CameraParameterAsset->CameraGroupList[groupIndex].CameraParameterList;
-                const int parameterCount = std::min(
-                    parameters.Num(),
-                    static_cast<int>(GameplayDistanceSnapshot[groupIndex].size())
-                );
-                for (int parameterIndex = 0; parameterIndex < parameterCount; ++parameterIndex) {
-                    auto& parameter = parameters[parameterIndex];
-                    const auto& original = GameplayDistanceSnapshot[groupIndex][parameterIndex];
-                    parameter.CameraDistance = original.CameraDistance;
-                    parameter.MinPitchCameraDistance = original.MinPitchCameraDistance;
-                    parameter.MaxPitchCameraDistance = original.MaxPitchCameraDistance;
-                }
-            }
-        }
-
-        void CaptureGameplayDistanceSnapshot()
-        {
-            GameplayDistanceSnapshot.clear();
-            GameplayDistanceSnapshot.reserve(CameraParameterAsset->CameraGroupList.Num());
-
-            std::size_t parameterCount = 0;
-            for (const auto& group : CameraParameterAsset->CameraGroupList) {
-                std::vector<CameraDistanceSnapshot> groupSnapshot;
-                groupSnapshot.reserve(group.CameraParameterList.Num());
-                for (const auto& parameter : group.CameraParameterList) {
-                    groupSnapshot.push_back({
-                        .CameraDistance = parameter.CameraDistance,
-                        .MinPitchCameraDistance = parameter.MinPitchCameraDistance,
-                        .MaxPitchCameraDistance = parameter.MaxPitchCameraDistance,
-                    });
-                    ++parameterCount;
-                }
-                GameplayDistanceSnapshot.push_back(std::move(groupSnapshot));
-            }
-
-            LOG_INFO(
-                "Camera Adjustments: Captured {} original distance parameter(s) from camera asset {}.",
-                parameterCount,
-                CameraParameterAssetIndex
-            );
-        }
-
-        bool EnsureGameplayDistanceSnapshot()
-        {
-            if (!IsUsablePlayerCamera())
-                return false;
-
-            auto* asset = PlayerCamera->CameraParameterDataAsset;
-            const auto* assetClass = SDK::UAibouPlayerCameraParameterDataAsset::StaticClass();
-            if (!asset || !assetClass || !asset->IsA(assetClass))
-                return false;
-
-            if (asset != CameraParameterAsset || !IsUsableCameraParameterAsset()) {
-                RestoreGameplayDistanceSnapshot();
-                CameraParameterAsset = asset;
-                CameraParameterAssetIndex = asset->Index;
-                CaptureGameplayDistanceSnapshot();
-            }
-            else if (!DistanceSnapshotMatchesAsset()) {
-                LOG_INFO("Camera Adjustments: Camera asset layout changed; refreshing the distance snapshot.");
-                RestoreGameplayDistanceSnapshot();
-                CaptureGameplayDistanceSnapshot();
-            }
-
-            return true;
-        }
-
-        bool ApplyGameplayDistanceOffset()
-        {
-            if (!EnsureGameplayDistanceSnapshot())
-                return false;
-
-            bool changed = false;
-            for (int groupIndex = 0; groupIndex < CameraParameterAsset->CameraGroupList.Num(); ++groupIndex) {
-                auto& parameters = CameraParameterAsset->CameraGroupList[groupIndex].CameraParameterList;
-                for (int parameterIndex = 0; parameterIndex < parameters.Num(); ++parameterIndex) {
-                    auto& parameter = parameters[parameterIndex];
-                    const auto& original = GameplayDistanceSnapshot[groupIndex][parameterIndex];
-                    const float cameraDistance = std::clamp(
-                        original.CameraDistance + RuntimeSettings.DistanceOffset,
-                        MinCameraDistance,
-                        MaxCameraDistance
-                    );
-                    const float minPitchDistance = std::clamp(
-                        original.MinPitchCameraDistance + RuntimeSettings.DistanceOffset,
-                        MinCameraDistance,
-                        MaxCameraDistance
-                    );
-                    const float maxPitchDistance = std::clamp(
-                        original.MaxPitchCameraDistance + RuntimeSettings.DistanceOffset,
-                        MinCameraDistance,
-                        MaxCameraDistance
-                    );
-
-                    changed = changed
-                        || parameter.CameraDistance != cameraDistance
-                        || parameter.MinPitchCameraDistance != minPitchDistance
-                        || parameter.MaxPitchCameraDistance != maxPitchDistance;
-                    parameter.CameraDistance = cameraDistance;
-                    parameter.MinPitchCameraDistance = minPitchDistance;
-                    parameter.MaxPitchCameraDistance = maxPitchDistance;
-                }
-            }
-
-            return changed;
-        }
-
-        void RefreshGameplayCameraMode()
-        {
-            if (!IsUsablePlayerCamera())
-                return;
-
-            struct GetCameraModeParams
-            {
-                SDK::FName ReturnValue{};
-            };
-            struct SetCameraModeParams
-            {
-                SDK::FName CameraName{};
-                bool CameraInit = false;
-                bool ReturnValue = false;
-                std::uint8_t Pad_A[0x2]{};
-            };
-            static_assert(sizeof(GetCameraModeParams) == 0x8);
-            static_assert(sizeof(SetCameraModeParams) == 0xC);
-
-            static SDK::UFunction* getCameraMode = nullptr;
-            static SDK::UFunction* setCameraMode = nullptr;
-            if (!getCameraMode)
-                getCameraMode = PlayerCamera->Class->GetFunction("AibouPlayerCameraComponent", "GetCameraMode");
-            if (!setCameraMode)
-                setCameraMode = PlayerCamera->Class->GetFunction("AibouPlayerCameraComponent", "SetCameraMode");
-            if (!getCameraMode || !setCameraMode) {
-                LOG_ERROR("Camera Adjustments: Could not resolve the camera-mode refresh functions.");
-                return;
-            }
-
-            GetCameraModeParams getParams{};
-            const auto getFlags = getCameraMode->FunctionFlags;
-            getCameraMode->FunctionFlags |= 0x400;
-            PlayerCamera->ProcessEvent(getCameraMode, &getParams);
-            getCameraMode->FunctionFlags = getFlags;
-
-            SetCameraModeParams setParams{
-                .CameraName = getParams.ReturnValue,
-                .CameraInit = false,
-            };
-            const auto setFlags = setCameraMode->FunctionFlags;
-            setCameraMode->FunctionFlags |= 0x400;
-            PlayerCamera->ProcessEvent(setCameraMode, &setParams);
-            setCameraMode->FunctionFlags = setFlags;
         }
 
         void ResetActiveCamera()
@@ -397,6 +198,61 @@ namespace Camera
             return settings;
         }
 
+        SDK::FVector ApplyCollisionAwareDistance(
+            const SDK::FVector& viewLocation,
+            const SDK::FVector& forward,
+            float distanceOffset,
+            SDK::USpringArmComponent* springArm,
+            SDK::AActor* viewTarget)
+        {
+            const SDK::FVector desiredLocation = viewLocation
+                - (forward * static_cast<double>(distanceOffset));
+
+            if (distanceOffset <= 0.0f
+                || !springArm
+                || !springArm->bDoCollisionTest)
+                return desiredLocation;
+
+            // The game's Spring Arm already found an obstruction on its original
+            // segment. Do not push its collision-corrected result behind it again.
+            if (springArm->IsCollisionFixApplied())
+                return viewLocation;
+
+            auto* world = SDK::UWorld::GetWorld();
+            if (!world)
+                return desiredLocation;
+
+            SDK::AActor* ignoredActors[2]{ActivePlayer, viewTarget};
+            const int ignoredActorCount = viewTarget && viewTarget != ActivePlayer ? 2 : 1;
+            const SDK::TArray<SDK::AActor*> actorsToIgnore(
+                ignoredActors,
+                ignoredActorCount,
+                ignoredActorCount
+            );
+
+            SDK::FHitResult hit{};
+            const auto traceChannel = springArm->ProbeChannel == SDK::ECollisionChannel::ECC_Visibility
+                ? SDK::ETraceTypeQuery::TraceTypeQuery1
+                : SDK::ETraceTypeQuery::TraceTypeQuery2;
+            const bool blocked = SDK::UKismetSystemLibrary::SphereTraceSingle(
+                world,
+                viewLocation,
+                desiredLocation,
+                springArm->ProbeSize,
+                traceChannel,
+                false,
+                actorsToIgnore,
+                SDK::EDrawDebugTrace::None,
+                &hit,
+                true,
+                {},
+                {},
+                0.0f
+            );
+
+            return blocked ? static_cast<SDK::FVector>(hit.Location) : desiredLocation;
+        }
+
         void ApplyModifierOutput(BlueprintModifyCameraParams& params)
         {
             // The base modifier has no Blueprint implementation. Supply an explicit
@@ -429,26 +285,26 @@ namespace Camera
             const SDK::FVector right{-sinYaw, cosYaw, 0.0};
             const SDK::FVector up{-sinPitch * cosYaw, -sinPitch * sinYaw, cosPitch};
 
+            auto* springArm = static_cast<SDK::USpringArmComponent*>(nullptr);
             float baseDistance = 300.0f;
-            if (LastCameraProfile == CameraProfile::Gameplay && PlayerCamera->CameraBoom)
-                baseDistance = PlayerCamera->CameraBoom->TargetArmLength;
+            if (LastCameraProfile == CameraProfile::Gameplay && PlayerCamera->CameraBoom) {
+                springArm = PlayerCamera->CameraBoom;
+                baseDistance = springArm->TargetArmLength;
+            }
             else if (const auto* target = PlayerCameraManager->ViewTarget.Target;
                 target && target->IsA(SDK::AAibouAIBuddy::StaticClass())) {
                 const auto* buddy = static_cast<const SDK::AAibouAIBuddy*>(target);
-                if (buddy->BuddyCamera && buddy->BuddyCamera->CameraBoom)
-                    baseDistance = buddy->BuddyCamera->CameraBoom->TargetArmLength;
+                if (buddy->BuddyCamera && buddy->BuddyCamera->CameraBoom) {
+                    springArm = buddy->BuddyCamera->CameraBoom;
+                    baseDistance = springArm->TargetArmLength;
+                }
             }
 
-            // Gameplay distance is applied to the game's camera parameters so its
-            // Spring Arm performs the normal collision test over the full adjusted
-            // length. Short combat cameras still use the output-space fallback.
-            const float distanceOffset = LastCameraProfile == CameraProfile::Gameplay
-                ? 0.0f
-                : std::clamp(
-                    baseDistance + settings->DistanceOffset,
-                    MinCameraDistance,
-                    MaxCameraDistance
-                ) - baseDistance;
+            const float distanceOffset = std::clamp(
+                baseDistance + settings->DistanceOffset,
+                MinCameraDistance,
+                MaxCameraDistance
+            ) - baseDistance;
 
             const float adjustedFOV = std::clamp(params.FOV + settings->FOVOffset, MinFOV, MaxFOV);
             const double halfViewWidth = static_cast<double>(baseDistance)
@@ -458,8 +314,13 @@ namespace Camera
                 : static_cast<double>(Screen::NativeAspect);
             const double halfViewHeight = halfViewWidth / aspectRatio;
 
-            params.NewViewLocation = params.ViewLocation
-                - (forward * static_cast<double>(distanceOffset))
+            params.NewViewLocation = ApplyCollisionAwareDistance(
+                    params.ViewLocation,
+                    forward,
+                    distanceOffset,
+                    springArm,
+                    PlayerCameraManager->ViewTarget.Target
+                )
                 - (right * (static_cast<double>(settings->HorizontalOffset) * halfViewWidth))
                 - (up * (static_cast<double>(settings->VerticalOffset) * halfViewHeight));
             params.NewFOV = adjustedFOV;
@@ -594,13 +455,13 @@ namespace Camera
             if (WasPressed(VK_F9, F9WasDown))
                 RuntimeSettings.DistanceOffset = std::clamp(RuntimeSettings.DistanceOffset + Config::CameraDistanceStep.Get(), -500.0f, 2000.0f);
             if (WasPressed(VK_NUMPAD4, Numpad4WasDown))
-                RuntimeSettings.HorizontalOffset = std::clamp(RuntimeSettings.HorizontalOffset - Config::CameraPositionStep.Get(), -1.0f, 1.0f);
-            if (WasPressed(VK_NUMPAD6, Numpad6WasDown))
                 RuntimeSettings.HorizontalOffset = std::clamp(RuntimeSettings.HorizontalOffset + Config::CameraPositionStep.Get(), -1.0f, 1.0f);
+            if (WasPressed(VK_NUMPAD6, Numpad6WasDown))
+                RuntimeSettings.HorizontalOffset = std::clamp(RuntimeSettings.HorizontalOffset - Config::CameraPositionStep.Get(), -1.0f, 1.0f);
             if (WasPressed(VK_NUMPAD2, Numpad2WasDown))
-                RuntimeSettings.VerticalOffset = std::clamp(RuntimeSettings.VerticalOffset + Config::CameraPositionStep.Get(), -1.0f, 1.0f);
-            if (WasPressed(VK_NUMPAD8, Numpad8WasDown))
                 RuntimeSettings.VerticalOffset = std::clamp(RuntimeSettings.VerticalOffset - Config::CameraPositionStep.Get(), -1.0f, 1.0f);
+            if (WasPressed(VK_NUMPAD8, Numpad8WasDown))
+                RuntimeSettings.VerticalOffset = std::clamp(RuntimeSettings.VerticalOffset + Config::CameraPositionStep.Get(), -1.0f, 1.0f);
 
             const bool changed = SettingsDiffer(RuntimeSettings, previousSettings);
             if (changed)
@@ -638,8 +499,6 @@ namespace Camera
             if (player == ActivePlayer && camera == PlayerCamera && manager == PlayerCameraManager)
             {
                 EnsureCameraModifier();
-                if (ApplyGameplayDistanceOffset())
-                    RefreshGameplayCameraMode();
                 return;
             }
 
@@ -664,8 +523,6 @@ namespace Camera
                 PlayerCameraManagerIndex
             );
             EnsureCameraModifier();
-            if (ApplyGameplayDistanceOffset())
-                RefreshGameplayCameraMode();
         }
 
     }
@@ -714,9 +571,7 @@ namespace Camera
         if (!Initialized)
             Init();
 
-        const bool settingsChanged = HandleHotkeys();
+        HandleHotkeys();
         FindActiveGameplayCamera();
-        if (settingsChanged && ApplyGameplayDistanceOffset())
-            RefreshGameplayCameraMode();
     }
 }
