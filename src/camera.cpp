@@ -28,7 +28,13 @@ namespace Camera
         Settings RuntimeSettings{};
         Settings InitialSettings{};
         Settings KuAttackSettings{};
+        Settings InitialKuAttackSettings{};
         Settings FinisherSettings{};
+        Settings InitialFinisherSettings{};
+        bool KuAttackUseGameplayValues = true;
+        bool InitialKuAttackUseGameplayValues = true;
+        bool FinisherUseGameplayValues = true;
+        bool InitialFinisherUseGameplayValues = true;
 
         enum class CameraProfile
         {
@@ -61,6 +67,7 @@ namespace Camera
         SDK::UFunction* BlueprintModifyCameraFunction = nullptr;
 
         bool F5WasDown = false;
+        bool F11WasDown = false;
         bool F6WasDown = false;
         bool F7WasDown = false;
         bool F8WasDown = false;
@@ -231,7 +238,7 @@ namespace Camera
             else if (IsKuAttackTarget(target)) {
                 profile = CameraProfile::KuAttack;
                 if (Config::AdjustKuAttackCamera) {
-                    settings = Config::KuAttackUseGameplayValues
+                    settings = KuAttackUseGameplayValues
                         ? &RuntimeSettings
                         : &KuAttackSettings;
                 }
@@ -239,7 +246,7 @@ namespace Camera
             else if (isFinisherCamera) {
                 profile = CameraProfile::Finisher;
                 if (Config::AdjustFinisherCamera) {
-                    settings = Config::FinisherUseGameplayValues
+                    settings = FinisherUseGameplayValues
                         ? &RuntimeSettings
                         : &FinisherSettings;
                 }
@@ -521,6 +528,29 @@ namespace Camera
             );
         }
 
+        void LogProfileSettings(
+            std::string_view profile,
+            const Settings& settings,
+            bool useGameplayValues,
+            std::string_view reason
+        )
+        {
+            if (useGameplayValues) {
+                LOG_INFO("{} Camera Adjustments ({}): Using current gameplay values.", profile, reason);
+                return;
+            }
+
+            LOG_INFO(
+                "{} Camera Adjustments ({}): FOV {:+.2f} | Distance {:+.2f} | Position X {:+.3f}, Y {:+.3f}",
+                profile,
+                reason,
+                settings.FOVOffset,
+                settings.DistanceOffset,
+                settings.HorizontalOffset,
+                settings.VerticalOffset
+            );
+        }
+
         bool SettingsDiffer(const Settings& left, const Settings& right)
         {
             return left.FOVOffset != right.FOVOffset
@@ -538,18 +568,24 @@ namespace Camera
                 .VerticalOffset = Config::CameraVerticalOffset.Get(),
             };
             RuntimeSettings = InitialSettings;
-            KuAttackSettings = {
+            InitialKuAttackSettings = {
                 .FOVOffset = Config::KuAttackFOVOffset.Get(),
                 .DistanceOffset = Config::KuAttackDistanceOffset.Get(),
                 .HorizontalOffset = Config::KuAttackHorizontalOffset.Get(),
                 .VerticalOffset = Config::KuAttackVerticalOffset.Get(),
             };
-            FinisherSettings = {
+            KuAttackSettings = InitialKuAttackSettings;
+            InitialKuAttackUseGameplayValues = Config::KuAttackUseGameplayValues.Get();
+            KuAttackUseGameplayValues = InitialKuAttackUseGameplayValues;
+            InitialFinisherSettings = {
                 .FOVOffset = Config::FinisherFOVOffset.Get(),
                 .DistanceOffset = Config::FinisherDistanceOffset.Get(),
                 .HorizontalOffset = Config::FinisherHorizontalOffset.Get(),
                 .VerticalOffset = Config::FinisherVerticalOffset.Get(),
             };
+            FinisherSettings = InitialFinisherSettings;
+            InitialFinisherUseGameplayValues = Config::FinisherUseGameplayValues.Get();
+            FinisherUseGameplayValues = InitialFinisherUseGameplayValues;
             LastCameraProfile = CameraProfile::None;
 
             if (!Config::AdjustCamera) {
@@ -561,7 +597,7 @@ namespace Camera
             if (!Config::AdjustKuAttackCamera) {
                 LOG_INFO("Ku Attack Camera Adjustments: Disabled.");
             }
-            else if (Config::KuAttackUseGameplayValues) {
+            else if (KuAttackUseGameplayValues) {
                 LOG_INFO("Ku Attack Camera Adjustments: Using current gameplay values.");
             }
             else {
@@ -577,7 +613,7 @@ namespace Camera
             if (!Config::AdjustFinisherCamera) {
                 LOG_INFO("Finisher Camera Adjustments: Disabled.");
             }
-            else if (Config::FinisherUseGameplayValues) {
+            else if (FinisherUseGameplayValues) {
                 LOG_INFO("Finisher Camera Adjustments: Using current gameplay values.");
             }
             else {
@@ -591,18 +627,48 @@ namespace Camera
             }
         }
 
-        void HandleConfigReloadHotkey()
+        Config::CameraValues ToConfigValues(const Settings& settings)
+        {
+            return {
+                .FOVOffset = settings.FOVOffset,
+                .DistanceOffset = settings.DistanceOffset,
+                .HorizontalOffset = settings.HorizontalOffset,
+                .VerticalOffset = settings.VerticalOffset,
+            };
+        }
+
+        void SaveRuntimeSettings()
+        {
+            if (!Config::SaveCameraSettings(
+                    ToConfigValues(RuntimeSettings),
+                    KuAttackUseGameplayValues,
+                    ToConfigValues(KuAttackSettings),
+                    FinisherUseGameplayValues,
+                    ToConfigValues(FinisherSettings)
+                ))
+                return;
+
+            InitialSettings = RuntimeSettings;
+            InitialKuAttackSettings = KuAttackSettings;
+            InitialKuAttackUseGameplayValues = KuAttackUseGameplayValues;
+            InitialFinisherSettings = FinisherSettings;
+            InitialFinisherUseGameplayValues = FinisherUseGameplayValues;
+            LOG_INFO("Camera Adjustments: F11 save completed; these values are now the reset baseline.");
+        }
+
+        void HandleConfigHotkeys()
         {
             if (!IsGameWindowForeground()) {
                 F5WasDown = false;
+                F11WasDown = false;
                 return;
             }
 
-            if (!WasPressed(VK_F5, F5WasDown))
-                return;
-
-            if (Config::Reload())
+            if (WasPressed(VK_F5, F5WasDown) && Config::Reload())
                 LoadSettingsFromConfig("F5 reload");
+
+            if (WasPressed(VK_F11, F11WasDown))
+                SaveRuntimeSettings();
         }
 
         bool HandleHotkeys()
@@ -612,37 +678,91 @@ namespace Camera
                 return false;
             }
 
-            const Settings previousSettings = RuntimeSettings;
+            const bool reset = WasPressed(VK_F10, F10WasDown);
+            const bool decreaseFOV = WasPressed(VK_F6, F6WasDown);
+            const bool increaseFOV = WasPressed(VK_F7, F7WasDown);
+            const bool decreaseDistance = WasPressed(VK_F8, F8WasDown);
+            const bool increaseDistance = WasPressed(VK_F9, F9WasDown);
+            const bool decreaseHorizontal = WasPressed(VK_NUMPAD4, Numpad4WasDown);
+            const bool increaseHorizontal = WasPressed(VK_NUMPAD6, Numpad6WasDown);
+            const bool decreaseVertical = WasPressed(VK_NUMPAD2, Numpad2WasDown);
+            const bool increaseVertical = WasPressed(VK_NUMPAD8, Numpad8WasDown);
+            const bool hasAdjustment = decreaseFOV || increaseFOV
+                || decreaseDistance || increaseDistance
+                || decreaseHorizontal || increaseHorizontal
+                || decreaseVertical || increaseVertical;
 
-            if (WasPressed(VK_F10, F10WasDown)) {
-                RuntimeSettings = InitialSettings;
-                if (SettingsDiffer(RuntimeSettings, previousSettings)) {
-                    LogSettings("F10 reset");
-                    return true;
-                }
+            if (!reset && !hasAdjustment)
+                return false;
+
+            const bool controlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (controlDown && shiftDown) {
+                LOG_WARN("Camera Adjustments: Ctrl and Shift were both held; hotkey ignored.");
                 return false;
             }
 
-            if (WasPressed(VK_F6, F6WasDown))
-                RuntimeSettings.FOVOffset = std::clamp(RuntimeSettings.FOVOffset - Config::CameraFOVStep.Get(), -60.0f, 60.0f);
-            if (WasPressed(VK_F7, F7WasDown))
-                RuntimeSettings.FOVOffset = std::clamp(RuntimeSettings.FOVOffset + Config::CameraFOVStep.Get(), -60.0f, 60.0f);
-            if (WasPressed(VK_F8, F8WasDown))
-                RuntimeSettings.DistanceOffset = std::clamp(RuntimeSettings.DistanceOffset - Config::CameraDistanceStep.Get(), -500.0f, 2000.0f);
-            if (WasPressed(VK_F9, F9WasDown))
-                RuntimeSettings.DistanceOffset = std::clamp(RuntimeSettings.DistanceOffset + Config::CameraDistanceStep.Get(), -500.0f, 2000.0f);
-            if (WasPressed(VK_NUMPAD4, Numpad4WasDown))
-                RuntimeSettings.HorizontalOffset = std::clamp(RuntimeSettings.HorizontalOffset - Config::CameraPositionStep.Get(), -1.0f, 1.0f);
-            if (WasPressed(VK_NUMPAD6, Numpad6WasDown))
-                RuntimeSettings.HorizontalOffset = std::clamp(RuntimeSettings.HorizontalOffset + Config::CameraPositionStep.Get(), -1.0f, 1.0f);
-            if (WasPressed(VK_NUMPAD2, Numpad2WasDown))
-                RuntimeSettings.VerticalOffset = std::clamp(RuntimeSettings.VerticalOffset - Config::CameraPositionStep.Get(), -1.0f, 1.0f);
-            if (WasPressed(VK_NUMPAD8, Numpad8WasDown))
-                RuntimeSettings.VerticalOffset = std::clamp(RuntimeSettings.VerticalOffset + Config::CameraPositionStep.Get(), -1.0f, 1.0f);
+            Settings* settings = &RuntimeSettings;
+            const Settings* initialSettings = &InitialSettings;
+            bool* useGameplayValues = nullptr;
+            const bool* initialUseGameplayValues = nullptr;
+            std::string_view profile = "Gameplay";
 
-            const bool changed = SettingsDiffer(RuntimeSettings, previousSettings);
-            if (changed)
-                LogSettings("hotkey");
+            if (controlDown) {
+                settings = &KuAttackSettings;
+                initialSettings = &InitialKuAttackSettings;
+                useGameplayValues = &KuAttackUseGameplayValues;
+                initialUseGameplayValues = &InitialKuAttackUseGameplayValues;
+                profile = "Ku Attack";
+            }
+            else if (shiftDown) {
+                settings = &FinisherSettings;
+                initialSettings = &InitialFinisherSettings;
+                useGameplayValues = &FinisherUseGameplayValues;
+                initialUseGameplayValues = &InitialFinisherUseGameplayValues;
+                profile = "Finisher";
+            }
+
+            const Settings previousSettings = *settings;
+            const bool previousUseGameplayValues = useGameplayValues && *useGameplayValues;
+
+            if (reset) {
+                *settings = *initialSettings;
+                if (useGameplayValues)
+                    *useGameplayValues = *initialUseGameplayValues;
+            }
+            else {
+                if (useGameplayValues && *useGameplayValues) {
+                    *settings = RuntimeSettings;
+                    *useGameplayValues = false;
+                }
+
+                if (decreaseFOV)
+                    settings->FOVOffset = std::clamp(settings->FOVOffset - Config::CameraFOVStep.Get(), -60.0f, 60.0f);
+                if (increaseFOV)
+                    settings->FOVOffset = std::clamp(settings->FOVOffset + Config::CameraFOVStep.Get(), -60.0f, 60.0f);
+                if (decreaseDistance)
+                    settings->DistanceOffset = std::clamp(settings->DistanceOffset - Config::CameraDistanceStep.Get(), -500.0f, 2000.0f);
+                if (increaseDistance)
+                    settings->DistanceOffset = std::clamp(settings->DistanceOffset + Config::CameraDistanceStep.Get(), -500.0f, 2000.0f);
+                if (decreaseHorizontal)
+                    settings->HorizontalOffset = std::clamp(settings->HorizontalOffset - Config::CameraPositionStep.Get(), -1.0f, 1.0f);
+                if (increaseHorizontal)
+                    settings->HorizontalOffset = std::clamp(settings->HorizontalOffset + Config::CameraPositionStep.Get(), -1.0f, 1.0f);
+                if (decreaseVertical)
+                    settings->VerticalOffset = std::clamp(settings->VerticalOffset - Config::CameraPositionStep.Get(), -1.0f, 1.0f);
+                if (increaseVertical)
+                    settings->VerticalOffset = std::clamp(settings->VerticalOffset + Config::CameraPositionStep.Get(), -1.0f, 1.0f);
+            }
+
+            const bool changed = SettingsDiffer(*settings, previousSettings)
+                || (useGameplayValues && *useGameplayValues != previousUseGameplayValues);
+            if (changed) {
+                if (profile == "Gameplay")
+                    LogSettings(reset ? "F10 reset" : "hotkey");
+                else
+                    LogProfileSettings(profile, *settings, *useGameplayValues, reset ? "F10 reset" : "hotkey");
+            }
             return changed;
         }
 
@@ -715,7 +835,7 @@ namespace Camera
         if (!Initialized)
             Init();
 
-        HandleConfigReloadHotkey();
+        HandleConfigHotkeys();
 
         if (!Config::AdjustCamera) {
             ClearHotkeyState();

@@ -16,3 +16,4 @@
 - Gameplay distance offsets retain the native Spring Arm collision and probe the added distance near walls and other objects; Numpad directions follow the physical keypad layout.
 - Corrected screen-position signs so positive X moves the subject right and positive Y moves it up, matching the INI documentation.
 - Press F5 to hot-reload all runtime-safe INI settings; camera values are rebuilt from the newly loaded configuration without restarting the game.
+- Hold Ctrl with the camera hotkeys to tune Ku's profile or Shift to tune the Finisher profile; F11 saves all current runtime camera profiles back to the INI.

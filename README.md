@@ -44,8 +44,11 @@
 | Numpad 4 / 6 | Move the subject left / right |
 | Numpad 2 / 8 | Move the subject down / up |
 | F10 | Reset runtime adjustments to the INI values |
+| F11 | Save all current runtime camera profiles to the INI |
 
-Hotkey changes last for the current session and do not rewrite the INI file. F5 reloads all runtime-safe settings and resets the current camera values to the newly read INI values. F10 then resets to those most recently loaded values. F5 remains available when camera adjustments or their regular hotkeys are disabled. Changes to `Developer Console` still require a game restart.
+The camera keys without a modifier adjust gameplay. Hold `Ctrl` with any camera key, including F10, to adjust or reset Ku's profile; hold `Shift` for the Finisher profile. If either special profile currently inherits gameplay values, its first adjustment copies the current gameplay profile and switches it to separate runtime values.
+
+F5 reloads all runtime-safe settings and resets the current camera values to the newly read INI values. F10 resets the selected profile to those most recently loaded or saved values. F11 atomically writes all current gameplay, Ku, and Finisher values—including their `UseGameplayValues` state—back to the INI while preserving its other settings and comments. F5 and F11 remain available when camera adjustments or their regular hotkeys are disabled. Changes to `Developer Console` still require a game restart.
 
 ### Ku attack and finisher camera adjustments
 - Ku attack cameras and finishing-move killcams have independent configuration sections.

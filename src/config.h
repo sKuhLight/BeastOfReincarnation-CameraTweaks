@@ -4,6 +4,14 @@
 
 namespace Config
 {
+    struct CameraValues
+    {
+        float FOVOffset = 0.0f;
+        float DistanceOffset = 0.0f;
+        float HorizontalOffset = 0.0f;
+        float VerticalOffset = 0.0f;
+    };
+
     struct IConfigItem {
         virtual void Parse(mINI::INIStructure& ini) = 0;
         virtual ~IConfigItem() = default;
@@ -119,4 +127,11 @@ namespace Config
 
     void Init();
     [[nodiscard]] bool Reload();
+    [[nodiscard]] bool SaveCameraSettings(
+        const CameraValues& gameplay,
+        bool kuUseGameplayValues,
+        const CameraValues& ku,
+        bool finisherUseGameplayValues,
+        const CameraValues& finisher
+    );
 }
