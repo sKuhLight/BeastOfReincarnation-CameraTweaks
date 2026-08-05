@@ -321,8 +321,8 @@ namespace Camera
                     springArm,
                     PlayerCameraManager->ViewTarget.Target
                 )
-                - (right * (static_cast<double>(settings->HorizontalOffset) * halfViewWidth))
-                - (up * (static_cast<double>(settings->VerticalOffset) * halfViewHeight));
+                + (right * (static_cast<double>(settings->HorizontalOffset) * halfViewWidth))
+                + (up * (static_cast<double>(settings->VerticalOffset) * halfViewHeight));
             params.NewFOV = adjustedFOV;
         }
 
@@ -455,9 +455,9 @@ namespace Camera
             if (WasPressed(VK_F9, F9WasDown))
                 RuntimeSettings.DistanceOffset = std::clamp(RuntimeSettings.DistanceOffset + Config::CameraDistanceStep.Get(), -500.0f, 2000.0f);
             if (WasPressed(VK_NUMPAD4, Numpad4WasDown))
-                RuntimeSettings.HorizontalOffset = std::clamp(RuntimeSettings.HorizontalOffset + Config::CameraPositionStep.Get(), -1.0f, 1.0f);
-            if (WasPressed(VK_NUMPAD6, Numpad6WasDown))
                 RuntimeSettings.HorizontalOffset = std::clamp(RuntimeSettings.HorizontalOffset - Config::CameraPositionStep.Get(), -1.0f, 1.0f);
+            if (WasPressed(VK_NUMPAD6, Numpad6WasDown))
+                RuntimeSettings.HorizontalOffset = std::clamp(RuntimeSettings.HorizontalOffset + Config::CameraPositionStep.Get(), -1.0f, 1.0f);
             if (WasPressed(VK_NUMPAD2, Numpad2WasDown))
                 RuntimeSettings.VerticalOffset = std::clamp(RuntimeSettings.VerticalOffset - Config::CameraPositionStep.Get(), -1.0f, 1.0f);
             if (WasPressed(VK_NUMPAD8, Numpad8WasDown))
