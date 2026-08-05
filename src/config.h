@@ -111,4 +111,5 @@ namespace Config
     inline Item<float> CombatCinematicVerticalOffset { "Combat Cinematic Camera Adjustments", "VerticalPositionOffset", 0.0f, -1.0f, 1.0f };
 
     void Init();
+    [[nodiscard]] bool Reload();
 }

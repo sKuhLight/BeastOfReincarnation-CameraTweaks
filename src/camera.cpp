@@ -55,6 +55,7 @@ namespace Camera
         SafetyHookInline ProcessEventHook{};
         SDK::UFunction* BlueprintModifyCameraFunction = nullptr;
 
+        bool F5WasDown = false;
         bool F6WasDown = false;
         bool F7WasDown = false;
         bool F8WasDown = false;
@@ -261,6 +262,9 @@ namespace Camera
             params.NewViewRotation = params.ViewRotation;
             params.NewFOV = params.FOV;
 
+            if (!Config::AdjustCamera)
+                return;
+
             if (!IsUsableActivePlayer() || !IsUsablePlayerCamera() || !IsUsableCameraManager())
                 return;
 
@@ -428,6 +432,60 @@ namespace Camera
                 || left.VerticalOffset != right.VerticalOffset;
         }
 
+        void LoadSettingsFromConfig(std::string_view reason)
+        {
+            InitialSettings = {
+                .FOVOffset = Config::CameraFOVOffset.Get(),
+                .DistanceOffset = Config::CameraDistanceOffset.Get(),
+                .HorizontalOffset = Config::CameraHorizontalOffset.Get(),
+                .VerticalOffset = Config::CameraVerticalOffset.Get(),
+            };
+            RuntimeSettings = InitialSettings;
+            CombatCinematicSettings = {
+                .FOVOffset = Config::CombatCinematicFOVOffset.Get(),
+                .DistanceOffset = Config::CombatCinematicDistanceOffset.Get(),
+                .HorizontalOffset = Config::CombatCinematicHorizontalOffset.Get(),
+                .VerticalOffset = Config::CombatCinematicVerticalOffset.Get(),
+            };
+            LastCameraProfile = CameraProfile::None;
+
+            if (!Config::AdjustCamera) {
+                LOG_INFO("Camera Adjustments ({}): Disabled.", reason);
+                return;
+            }
+
+            LogSettings(reason);
+            if (!Config::AdjustCombatCinematicCamera) {
+                LOG_INFO("Combat Cinematic Camera Adjustments: Disabled.");
+            }
+            else if (Config::CombatCinematicUseGameplayValues) {
+                LOG_INFO("Combat Cinematic Camera Adjustments: Using current gameplay values.");
+            }
+            else {
+                LOG_INFO(
+                    "Combat Cinematic Camera Adjustments: FOV {:+.2f} | Distance {:+.2f} | Position X {:+.3f}, Y {:+.3f}",
+                    CombatCinematicSettings.FOVOffset,
+                    CombatCinematicSettings.DistanceOffset,
+                    CombatCinematicSettings.HorizontalOffset,
+                    CombatCinematicSettings.VerticalOffset
+                );
+            }
+        }
+
+        void HandleConfigReloadHotkey()
+        {
+            if (!IsGameWindowForeground()) {
+                F5WasDown = false;
+                return;
+            }
+
+            if (!WasPressed(VK_F5, F5WasDown))
+                return;
+
+            if (Config::Reload())
+                LoadSettingsFromConfig("F5 reload");
+        }
+
         bool HandleHotkeys()
         {
             if (!Config::CameraHotkeys || !IsGameWindowForeground()) {
@@ -529,47 +587,21 @@ namespace Camera
 
     void Init()
     {
-        InitialSettings = {
-            .FOVOffset = Config::CameraFOVOffset.Get(),
-            .DistanceOffset = Config::CameraDistanceOffset.Get(),
-            .HorizontalOffset = Config::CameraHorizontalOffset.Get(),
-            .VerticalOffset = Config::CameraVerticalOffset.Get(),
-        };
-        RuntimeSettings = InitialSettings;
-        CombatCinematicSettings = {
-            .FOVOffset = Config::CombatCinematicFOVOffset.Get(),
-            .DistanceOffset = Config::CombatCinematicDistanceOffset.Get(),
-            .HorizontalOffset = Config::CombatCinematicHorizontalOffset.Get(),
-            .VerticalOffset = Config::CombatCinematicVerticalOffset.Get(),
-        };
+        LoadSettingsFromConfig("config");
         Initialized = true;
-
-        if (Config::AdjustCamera) {
-            LogSettings("config");
-            if (Config::AdjustCombatCinematicCamera) {
-                if (Config::CombatCinematicUseGameplayValues) {
-                    LOG_INFO("Combat Cinematic Camera Adjustments: Using current gameplay values.");
-                }
-                else {
-                    LOG_INFO(
-                        "Combat Cinematic Camera Adjustments: FOV {:+.2f} | Distance {:+.2f} | Position X {:+.3f}, Y {:+.3f}",
-                        CombatCinematicSettings.FOVOffset,
-                        CombatCinematicSettings.DistanceOffset,
-                        CombatCinematicSettings.HorizontalOffset,
-                        CombatCinematicSettings.VerticalOffset
-                    );
-                }
-            }
-        }
     }
 
     void Tick()
     {
-        if (!Config::AdjustCamera)
-            return;
-
         if (!Initialized)
             Init();
+
+        HandleConfigReloadHotkey();
+
+        if (!Config::AdjustCamera) {
+            ClearHotkeyState();
+            return;
+        }
 
         HandleHotkeys();
         FindActiveGameplayCamera();

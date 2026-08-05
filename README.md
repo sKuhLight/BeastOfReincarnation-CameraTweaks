@@ -38,13 +38,14 @@
 
 | Key | Action |
 |:---|:---|
+| F5 | Reload the INI configuration |
 | F6 / F7 | Decrease / increase FOV offset |
 | F8 / F9 | Move the camera nearer / farther |
 | Numpad 4 / 6 | Move the subject left / right |
 | Numpad 2 / 8 | Move the subject down / up |
 | F10 | Reset runtime adjustments to the INI values |
 
-Hotkey changes last for the current session and do not rewrite the INI file.
+Hotkey changes last for the current session and do not rewrite the INI file. F5 reloads all runtime-safe settings and resets the current camera values to the newly read INI values. F10 then resets to those most recently loaded values. F5 remains available when camera adjustments or their regular hotkeys are disabled. Changes to `Developer Console` still require a game restart.
 
 ### Combat cinematic camera adjustments
 - Short action cameras used by finishers and Ku attacks can use a separate profile.

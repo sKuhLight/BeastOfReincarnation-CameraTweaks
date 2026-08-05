@@ -15,3 +15,4 @@
 - Finishers and Ku attack cameras support inherited gameplay values or a separate combat-cinematic camera profile.
 - Gameplay distance offsets retain the native Spring Arm collision and probe the added distance near walls and other objects; Numpad directions follow the physical keypad layout.
 - Corrected screen-position signs so positive X moves the subject right and positive Y moves it up, matching the INI documentation.
+- Press F5 to hot-reload all runtime-safe INI settings; camera values are rebuilt from the newly loaded configuration without restarting the game.
