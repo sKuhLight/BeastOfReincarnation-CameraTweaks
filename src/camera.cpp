@@ -8,6 +8,7 @@
 
 #include "SDK/BeastOfReincarnation_classes.hpp"
 #include "SDK/FXC_ACT_Bloom_RingRadialBlur_01_classes.hpp"
+#include "SDK/FXC_ACT_PLY001_InConcentration_01_classes.hpp"
 
 namespace Camera
 {
@@ -92,6 +93,8 @@ namespace Camera
         SDK::FAibouSlomoHandle FreezeSlomoHandle{};
         SDK::UClass* KuRadialBlurClass = nullptr;
         SDK::UFunction* KuRadialBlurStartFunction = nullptr;
+        SDK::UClass* FinisherConcentrationBlurClass = nullptr;
+        SDK::UFunction* FinisherConcentrationBlurStartFunction = nullptr;
         ULONGLONG LastEffectSearch = 0;
 
         bool IsUsableObject(const SDK::UObject* object, int expectedIndex)
@@ -464,6 +467,20 @@ namespace Camera
                 return;
             }
 
+            if (Config::DisableFinisherConcentrationBlur
+                && context
+                && FinisherConcentrationBlurClass
+                && FinisherConcentrationBlurStartFunction
+                && function == FinisherConcentrationBlurStartFunction
+                && context->IsA(FinisherConcentrationBlurClass)
+                && (LastCameraProfile == CameraProfile::Finisher || IsFinisherAbilityActive())) {
+                LOG_INFO(
+                    "Finisher Effects: Suppressed ultrawide-incompatible concentration blur {}.",
+                    context->GetName()
+                );
+                return;
+            }
+
             ProcessEventHook.original<ProcessEventFn>()(context, function, params);
 
             if (context == CameraModifier && function == BlueprintModifyCameraFunction && params)
@@ -488,9 +505,13 @@ namespace Camera
             return true;
         }
 
-        void ResolveKuRadialBlurEvent()
+        void ResolveCameraEffectEvents()
         {
-            if (KuRadialBlurClass && KuRadialBlurStartFunction)
+            const bool kuResolved = !Config::DisableKuAttackRadialBlur
+                || (KuRadialBlurClass && KuRadialBlurStartFunction);
+            const bool finisherResolved = !Config::DisableFinisherConcentrationBlur
+                || (FinisherConcentrationBlurClass && FinisherConcentrationBlurStartFunction);
+            if (kuResolved && finisherResolved)
                 return;
 
             const ULONGLONG now = GetTickCount64();
@@ -498,20 +519,33 @@ namespace Camera
                 return;
             LastEffectSearch = now;
 
-            KuRadialBlurClass = SDK::UFXC_ACT_Bloom_RingRadialBlur_01_C::StaticClass();
-            if (!KuRadialBlurClass)
-                return;
-
-            KuRadialBlurStartFunction = KuRadialBlurClass->GetFunction(
-                "FXC_ACT_Bloom_RingRadialBlur_01_C",
-                "EV_PER_Start_Blur"
-            );
-            if (!KuRadialBlurStartFunction) {
-                LOG_WARN("Ku Attack Effects: Radial blur class loaded, but its start event was not found.");
-                return;
+            if (!kuResolved) {
+                KuRadialBlurClass = SDK::UFXC_ACT_Bloom_RingRadialBlur_01_C::StaticClass();
+                if (KuRadialBlurClass) {
+                    KuRadialBlurStartFunction = KuRadialBlurClass->GetFunction(
+                        "FXC_ACT_Bloom_RingRadialBlur_01_C",
+                        "EV_PER_Start_Blur"
+                    );
+                    if (KuRadialBlurStartFunction)
+                        LOG_INFO("Ku Attack Effects: Radial blur start event identified.");
+                    else
+                        LOG_WARN("Ku Attack Effects: Radial blur class loaded, but its start event was not found.");
+                }
             }
 
-            LOG_INFO("Ku Attack Effects: Radial blur start event identified.");
+            if (!finisherResolved) {
+                FinisherConcentrationBlurClass = SDK::UFXC_ACT_PLY001_InConcentration_01_C::StaticClass();
+                if (FinisherConcentrationBlurClass) {
+                    FinisherConcentrationBlurStartFunction = FinisherConcentrationBlurClass->GetFunction(
+                        "FXC_ACT_PLY001_InConcentration_01_C",
+                        "EV_PER_Start"
+                    );
+                    if (FinisherConcentrationBlurStartFunction)
+                        LOG_INFO("Finisher Effects: Concentration blur start event identified.");
+                    else
+                        LOG_WARN("Finisher Effects: Concentration blur class loaded, but its start event was not found.");
+                }
+            }
         }
 
         bool BeginFreezeSlomo(SDK::UAibouSlomoSubsystem* subsystem, SDK::FAibouSlomoHandle& handle)
@@ -899,9 +933,9 @@ namespace Camera
                 return false;
 
             const bool controlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-            const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-            if (controlDown && shiftDown) {
-                LOG_WARN("Camera Adjustments: Ctrl and Shift were both held; hotkey ignored.");
+            const bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+            if (controlDown && altDown) {
+                LOG_WARN("Camera Adjustments: Ctrl and Alt were both held; hotkey ignored.");
                 return false;
             }
 
@@ -918,7 +952,7 @@ namespace Camera
                 initialUseGameplayValues = &InitialKuAttackUseGameplayValues;
                 profile = "Ku Attack";
             }
-            else if (shiftDown) {
+            else if (altDown) {
                 settings = &FinisherSettings;
                 initialSettings = &InitialFinisherSettings;
                 useGameplayValues = &FinisherUseGameplayValues;
@@ -1040,9 +1074,9 @@ namespace Camera
 
         HandleConfigHotkeys();
 
-        if (Config::DisableKuAttackRadialBlur) {
+        if (Config::DisableKuAttackRadialBlur || Config::DisableFinisherConcentrationBlur) {
             EnsureProcessEventHook();
-            ResolveKuRadialBlurEvent();
+            ResolveCameraEffectEvents();
         }
 
         if (!Config::AdjustCamera) {

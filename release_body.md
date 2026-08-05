@@ -16,10 +16,12 @@
 - Gameplay distance offsets retain the native Spring Arm collision and probe the added distance near walls and other objects; Numpad directions follow the physical keypad layout.
 - Corrected screen-position signs so positive X moves the subject right and positive Y moves it up, matching the INI documentation.
 - Press F5 to hot-reload all runtime-safe INI settings; camera values are rebuilt from the newly loaded configuration without restarting the game.
-- Hold Ctrl with the camera hotkeys to tune Ku's profile or Shift to tune the Finisher profile; F11 saves all current runtime camera profiles back to the INI.
+- Hold Ctrl with the camera hotkeys to tune Ku's profile or Alt to tune the Finisher profile; F11 saves all current runtime camera profiles back to the INI.
 - Expanded horizontal and vertical position offsets from ±1 to ±10, with hotkey position steps up to 1.0.
 - Fixed F11 saving on MS Store/WinGDK installations whose package permissions deny atomic INI replacement.
 - Added an F12 near-freeze toggle for adjusting Ku and Finisher camera profiles while their action camera is active.
 - Added `DisableRadialBlur` for Ku attacks. It suppresses only the 16:9-authored radial-blur FX that renders incorrectly on ultrawide displays; normal motion blur and other post-processing remain enabled.
 - F12 now uses its own handle in the game's native slow-motion stack. Opening a menu or triggering authored combat slow motion while frozen no longer leaves an accumulated slowdown after unfreezing.
 - Fixed a startup crash introduced by the first-event radial-blur resolver in 0.0.18.
+- Added a separate `DisableConcentrationBlur` option for the ultrawide-incompatible Finisher post-process.
+- Finisher camera hotkeys now use Alt instead of Shift, because Windows remaps Shift+Numpad to navigation keys before the mod can read them.

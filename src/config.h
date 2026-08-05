@@ -125,6 +125,7 @@ namespace Config
     inline Item<float> FinisherDistanceOffset { "Finisher Camera Adjustments", "CameraDistanceOffset", 0.0f, -500.0f, 2000.0f };
     inline Item<float> FinisherHorizontalOffset { "Finisher Camera Adjustments", "HorizontalPositionOffset", 0.0f, -10.0f, 10.0f };
     inline Item<float> FinisherVerticalOffset { "Finisher Camera Adjustments", "VerticalPositionOffset", 0.0f, -10.0f, 10.0f };
+    inline Item<bool>  DisableFinisherConcentrationBlur { "Finisher Camera Adjustments", "DisableConcentrationBlur", true };
 
     void Init();
     [[nodiscard]] bool Reload();

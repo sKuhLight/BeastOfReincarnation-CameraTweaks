@@ -47,7 +47,7 @@
 | F11 | Save all current runtime camera profiles to the INI |
 | F12 | Toggle near-freeze for live camera tuning |
 
-The camera keys without a modifier adjust gameplay. Hold `Ctrl` with any camera key, including F10, to adjust or reset Ku's profile; hold `Shift` for the Finisher profile. If either special profile currently inherits gameplay values, its first adjustment copies the current gameplay profile and switches it to separate runtime values.
+The camera keys without a modifier adjust gameplay. Hold `Ctrl` with any camera key, including F10, to adjust or reset Ku's profile; hold `Alt` for the Finisher profile. If either special profile currently inherits gameplay values, its first adjustment copies the current gameplay profile and switches it to separate runtime values.
 
 F5 reloads all runtime-safe settings and resets the current camera values to the newly read INI values. F10 resets the selected profile to those most recently loaded or saved values. F11 safely writes all current gameplay, Ku, and Finisher values—including their `UseGameplayValues` state—back to the INI while preserving its other settings and comments. MS Store/WinGDK installations automatically use an overwrite fallback when their package permissions prohibit atomic file replacement. F5, F11, and F12 remain available when camera adjustments or their regular hotkeys are disabled. Changes to `Developer Console` still require a game restart.
 
@@ -58,6 +58,7 @@ F12 adds a removable `0.0001x` entry to the game's native slow-motion stack. Thi
 - `UseGameplayValues = true` applies the current gameplay values, including hotkey changes, to that profile.
 - Set `UseGameplayValues = false` to use the separate FOV, distance, and X/Y offsets in the relevant section.
 - `DisableRadialBlur = true` suppresses Ku's 16:9-authored radial-blur overlay, which otherwise distorts the image on ultrawide displays. It does not disable normal motion blur or other post-processing.
+- `DisableConcentrationBlur = true` suppresses the separate 16:9-authored concentration post-process only while a Finisher ability is active.
 - Finishers are identified by their active finisher ability and Grapple Level Sequence camera. Story and event cutscenes remain unmodified.
 
 ## Compatibility
