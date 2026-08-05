@@ -14,7 +14,7 @@
 
 ### Camera
 - Additive gameplay FOV adjustment that preserves each camera mode's original zoom and transitions.
-- Additive camera distance and horizontal/vertical screen-composition controls.
+- Additive camera distance with native Spring Arm collision, plus horizontal/vertical screen-composition controls.
 - Separate or inherited adjustments for short combat cinematics such as finishers and Ku attacks.
 - Runtime hotkeys for tuning without affecting cutscenes.
 
