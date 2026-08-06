@@ -25,9 +25,6 @@
 ## Configuration
 - Open **`BeastOfReincarnationFix.ini`** to adjust settings.
 
-## Known Issues
-- At >21:9, the interior of health/stagger bars can appear invisible.
-
 ## Screenshots
 | ![BeastOfReincarnation_32by9_cutscene](.forgejo/images/BeastOfReincarnation_32by9_cutscene.jpg) |
 |:--------------------------:|
