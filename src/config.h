@@ -111,6 +111,21 @@ namespace Config
     inline Item<float> CameraDistanceStep  { "Camera Adjustments",       "CameraDistanceStep", 10.0f, 1.0f, 100.0f };
     inline Item<float> CameraPositionStep  { "Camera Adjustments",       "PositionStep", 0.01f, 0.001f, 1.0f };
 
+    inline Item<bool>  AdjustCombatCamera { "Combat Camera Adjustments", "Enabled", true };
+    inline Item<bool>  CombatUseGameplayValues { "Combat Camera Adjustments", "UseGameplayValues", true };
+    inline Item<float> CombatFOVOffset { "Combat Camera Adjustments", "FOVOffset", 0.0f, -60.0f, 60.0f };
+    inline Item<float> CombatDistanceOffset { "Combat Camera Adjustments", "CameraDistanceOffset", 0.0f, -500.0f, 2000.0f };
+    inline Item<float> CombatHorizontalOffset { "Combat Camera Adjustments", "HorizontalPositionOffset", 0.0f, -10.0f, 10.0f };
+    inline Item<float> CombatVerticalOffset { "Combat Camera Adjustments", "VerticalPositionOffset", 0.0f, -10.0f, 10.0f };
+    inline Item<float> CombatTransitionTime { "Combat Camera Adjustments", "TransitionTime", 0.75f, 0.0f, 5.0f };
+
+    inline Item<bool>  AdjustVehicleCamera { "Vehicle Camera Adjustments", "Enabled", true };
+    inline Item<bool>  VehicleUseGameplayValues { "Vehicle Camera Adjustments", "UseGameplayValues", true };
+    inline Item<float> VehicleFOVOffset { "Vehicle Camera Adjustments", "FOVOffset", 0.0f, -60.0f, 60.0f };
+    inline Item<float> VehicleDistanceOffset { "Vehicle Camera Adjustments", "CameraDistanceOffset", 0.0f, -500.0f, 2000.0f };
+    inline Item<float> VehicleHorizontalOffset { "Vehicle Camera Adjustments", "HorizontalPositionOffset", 0.0f, -10.0f, 10.0f };
+    inline Item<float> VehicleVerticalOffset { "Vehicle Camera Adjustments", "VerticalPositionOffset", 0.0f, -10.0f, 10.0f };
+
     inline Item<bool>  AdjustKuAttackCamera { "Ku Attack Camera Adjustments", "Enabled", true };
     inline Item<bool>  KuAttackUseGameplayValues { "Ku Attack Camera Adjustments", "UseGameplayValues", true };
     inline Item<float> KuAttackFOVOffset { "Ku Attack Camera Adjustments", "FOVOffset", 0.0f, -60.0f, 60.0f };
@@ -131,6 +146,10 @@ namespace Config
     [[nodiscard]] bool Reload();
     [[nodiscard]] bool SaveCameraSettings(
         const CameraValues& gameplay,
+        bool combatUseGameplayValues,
+        const CameraValues& combat,
+        bool vehicleUseGameplayValues,
+        const CameraValues& vehicle,
         bool kuUseGameplayValues,
         const CameraValues& ku,
         bool finisherUseGameplayValues,

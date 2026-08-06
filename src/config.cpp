@@ -59,6 +59,39 @@ namespace Config
             return false;
         }
 
+        bool IniSectionExists(const std::string& contents, std::string_view section)
+        {
+            std::size_t lineStart = 0;
+
+            while (lineStart < contents.size()) {
+                const std::size_t newline = contents.find('\n', lineStart);
+                std::size_t lineEnd = newline == std::string::npos ? contents.size() : newline;
+                if (lineEnd > lineStart && contents[lineEnd - 1] == '\r')
+                    --lineEnd;
+
+                std::string_view line(contents.data() + lineStart, lineEnd - lineStart);
+                const auto first = line.find_first_not_of(" \t");
+                const auto last = line.find_last_not_of(" \t");
+                const std::string_view trimmed = first == std::string_view::npos
+                    ? std::string_view{}
+                    : line.substr(first, last - first + 1);
+
+                // Deliberately case-sensitive like ReplaceIniValue: a hand-edited
+                // header in the wrong case gets a correctly-cased section
+                // appended (mINI merges duplicates on read), whereas skipping the
+                // append would make every ReplaceIniValue call fail.
+                if (trimmed.size() >= 2 && trimmed.front() == '[' && trimmed.back() == ']'
+                    && trimmed.substr(1, trimmed.size() - 2) == section)
+                    return true;
+
+                if (newline == std::string::npos)
+                    break;
+                lineStart = newline + 1;
+            }
+
+            return false;
+        }
+
         bool WriteCameraValues(std::string& contents, std::string_view section, const CameraValues& values)
         {
             return ReplaceIniValue(contents, section, "FOVOffset", std::format("{:.3f}", values.FOVOffset))
@@ -126,6 +159,10 @@ namespace Config
 
     bool SaveCameraSettings(
         const CameraValues& gameplay,
+        bool combatUseGameplayValues,
+        const CameraValues& combat,
+        bool vehicleUseGameplayValues,
+        const CameraValues& vehicle,
         bool kuUseGameplayValues,
         const CameraValues& ku,
         bool finisherUseGameplayValues,
@@ -154,7 +191,58 @@ namespace Config
             return false;
         }
 
+        // INIs from versions before these profiles lack their sections; append
+        // them with skeleton values so the save below can fill them in.
+        const auto appendMissingSection = [&contents](
+            std::string_view section,
+            std::string_view description,
+            std::initializer_list<std::string_view> extraLines
+        ) {
+            if (IniSectionExists(contents, std::string(section)))
+                return;
+
+            const std::string_view eol = contents.find("\r\n") != std::string::npos ? "\r\n" : "\n";
+            if (!contents.empty() && contents.back() != '\n')
+                contents.append(eol);
+
+            const auto appendLine = [&](std::string_view line) {
+                contents.append(line);
+                contents.append(eol);
+            };
+            appendLine("");
+            contents.append("[").append(section).append("]");
+            contents.append(eol);
+            appendLine(description);
+            appendLine("Enabled = true");
+            appendLine("; When true, this profile uses the current gameplay values.");
+            appendLine("UseGameplayValues = true");
+            appendLine("FOVOffset = 0.0");
+            appendLine("CameraDistanceOffset = 0.0");
+            appendLine("HorizontalPositionOffset = 0.0");
+            appendLine("VerticalPositionOffset = 0.0");
+            for (const std::string_view line : extraLines)
+                appendLine(line);
+            LOG_INFO("Config Save: Added the missing [{}] section.", section);
+        };
+        appendMissingSection(
+            "Combat Camera Adjustments",
+            "; Applies to the gameplay camera while the player is in battle.",
+            {
+                "; Seconds to blend between exploration and combat values (0 = instant).",
+                "TransitionTime = 0.75",
+            }
+        );
+        appendMissingSection(
+            "Vehicle Camera Adjustments",
+            "; Applies while the player is inside the vehicle's interior.",
+            {}
+        );
+
         if (!WriteCameraValues(contents, "Camera Adjustments", gameplay)
+            || !ReplaceIniValue(contents, "Combat Camera Adjustments", "UseGameplayValues", combatUseGameplayValues ? "true" : "false")
+            || !WriteCameraValues(contents, "Combat Camera Adjustments", combat)
+            || !ReplaceIniValue(contents, "Vehicle Camera Adjustments", "UseGameplayValues", vehicleUseGameplayValues ? "true" : "false")
+            || !WriteCameraValues(contents, "Vehicle Camera Adjustments", vehicle)
             || !ReplaceIniValue(contents, "Ku Attack Camera Adjustments", "UseGameplayValues", kuUseGameplayValues ? "true" : "false")
             || !WriteCameraValues(contents, "Ku Attack Camera Adjustments", ku)
             || !ReplaceIniValue(contents, "Finisher Camera Adjustments", "UseGameplayValues", finisherUseGameplayValues ? "true" : "false")
@@ -218,6 +306,16 @@ namespace Config
         CameraDistanceOffset = gameplay.DistanceOffset;
         CameraHorizontalOffset = gameplay.HorizontalOffset;
         CameraVerticalOffset = gameplay.VerticalOffset;
+        CombatUseGameplayValues = combatUseGameplayValues;
+        CombatFOVOffset = combat.FOVOffset;
+        CombatDistanceOffset = combat.DistanceOffset;
+        CombatHorizontalOffset = combat.HorizontalOffset;
+        CombatVerticalOffset = combat.VerticalOffset;
+        VehicleUseGameplayValues = vehicleUseGameplayValues;
+        VehicleFOVOffset = vehicle.FOVOffset;
+        VehicleDistanceOffset = vehicle.DistanceOffset;
+        VehicleHorizontalOffset = vehicle.HorizontalOffset;
+        VehicleVerticalOffset = vehicle.VerticalOffset;
         KuAttackUseGameplayValues = kuUseGameplayValues;
         KuAttackFOVOffset = ku.FOVOffset;
         KuAttackDistanceOffset = ku.DistanceOffset;

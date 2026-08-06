@@ -24,6 +24,7 @@ namespace Camera
         constexpr int FreezeSlomoPriority = (std::numeric_limits<int>::max)();
         constexpr ULONGLONG CameraSearchIntervalMs = 1000;
         constexpr ULONGLONG EffectSearchIntervalMs = 1000;
+        constexpr ULONGLONG CombatLingerMs = 1500;
         // GetTickCount64 advances in ~15.6 ms steps; an 8 ms threshold accepts
         // every step and still caps polling at the timer resolution.
         constexpr ULONGLONG InputPollIntervalMs = 8;
@@ -38,19 +39,33 @@ namespace Camera
 
         Settings RuntimeSettings{};
         Settings InitialSettings{};
+        Settings CombatSettings{};
+        Settings InitialCombatSettings{};
+        Settings VehicleSettings{};
+        Settings InitialVehicleSettings{};
         Settings KuAttackSettings{};
         Settings InitialKuAttackSettings{};
         Settings FinisherSettings{};
         Settings InitialFinisherSettings{};
+        bool CombatUseGameplayValues = true;
+        bool InitialCombatUseGameplayValues = true;
+        bool VehicleUseGameplayValues = true;
+        bool InitialVehicleUseGameplayValues = true;
         bool KuAttackUseGameplayValues = true;
         bool InitialKuAttackUseGameplayValues = true;
         bool FinisherUseGameplayValues = true;
         bool InitialFinisherUseGameplayValues = true;
 
+        // Effective settings eased between the exploration and combat profiles.
+        Settings BlendedSettings{};
+        bool BlendInitialized = false;
+
         enum class CameraProfile
         {
             None,
             Gameplay,
+            Combat,
+            Vehicle,
             KuAttack,
             Finisher,
             Unmodified,
@@ -62,10 +77,15 @@ namespace Camera
         SDK::UAibouPlayerCameraComponent* PlayerCamera = nullptr;
         SDK::APlayerCameraManager* PlayerCameraManager = nullptr;
         SDK::UCameraModifier* CameraModifier = nullptr;
+        SDK::UAibouBattleStateSubsystem* BattleStateSubsystem = nullptr;
+        SDK::UWorld* BattleStateWorld = nullptr;
+        ULONGLONG LastInCombatTick = 0;
+        bool PlayerInVehicleInterior = false;
         int ActivePlayerIndex = -1;
         int PlayerCameraIndex = -1;
         int PlayerCameraManagerIndex = -1;
         int CameraModifierIndex = -1;
+        int BattleStateSubsystemIndex = -1;
         ULONGLONG LastCameraSearch = 0;
         ULONGLONG LastInputPoll = 0;
         bool Initialized = false;
@@ -90,6 +110,10 @@ namespace Camera
         bool Numpad4WasDown = false;
         bool Numpad6WasDown = false;
         bool Numpad8WasDown = false;
+        bool ArrowLeftWasDown = false;
+        bool ArrowRightWasDown = false;
+        bool ArrowUpWasDown = false;
+        bool ArrowDownWasDown = false;
         bool TimeFreezeActive = false;
         SDK::UWorld* FrozenWorld = nullptr;
         SDK::UAibouSlomoSubsystem* FreezeSlomoSubsystem = nullptr;
@@ -186,6 +210,74 @@ namespace Camera
         };
         static_assert(sizeof(BlueprintModifyCameraParams) == 0x78);
 
+        void ResolveBattleStateSubsystem(SDK::UWorld* world)
+        {
+            // A subsystem from a previous world can stay "usable" until garbage
+            // collection runs, so the cached pointer is keyed to its world.
+            if (world == BattleStateWorld
+                && IsUsableObjectOfClass(
+                    BattleStateSubsystem,
+                    BattleStateSubsystemIndex,
+                    SDK::UAibouBattleStateSubsystem::StaticClass()
+                ))
+                return;
+
+            BattleStateSubsystem = nullptr;
+            BattleStateSubsystemIndex = -1;
+            BattleStateWorld = nullptr;
+            LastInCombatTick = 0;
+
+            auto* subsystemClass = SDK::UAibouBattleStateSubsystem::StaticClass();
+            auto* subsystem = subsystemClass
+                ? SDK::USubsystemBlueprintLibrary::GetWorldSubsystem(world, subsystemClass)
+                : nullptr;
+            if (!subsystem || !subsystem->IsA(subsystemClass))
+                return;
+
+            BattleStateSubsystem = static_cast<SDK::UAibouBattleStateSubsystem*>(subsystem);
+            BattleStateSubsystemIndex = BattleStateSubsystem->Index;
+            BattleStateWorld = world;
+            LOG_INFO("Combat Camera Adjustments: Found the battle state subsystem ({}).", BattleStateSubsystemIndex);
+        }
+
+        bool IsPlayerInCombat()
+        {
+            if (BattleStateWorld != SDK::UWorld::GetWorld()
+                || !IsUsableObjectOfClass(
+                    BattleStateSubsystem,
+                    BattleStateSubsystemIndex,
+                    SDK::UAibouBattleStateSubsystem::StaticClass()
+                )) {
+                LastInCombatTick = 0;
+                return false;
+            }
+
+            // Direct member read of the array that also drives the game's battle
+            // BGM and battle HUD. The buddy-only battle list is deliberately not
+            // considered; it tracks fights the player is not part of.
+            if (BattleStateSubsystem->EnemiesInBattleWithPlayer.Num() > 0) {
+                LastInCombatTick = GetTickCount64();
+                return true;
+            }
+
+            // Linger briefly after the last enemy disengages so aggro flicker
+            // does not bounce the camera profile back and forth.
+            return LastInCombatTick != 0
+                && GetTickCount64() - LastInCombatTick < CombatLingerMs;
+        }
+
+        bool IsCombatProfileConfigured()
+        {
+            return Config::AdjustCombatCamera && !CombatUseGameplayValues;
+        }
+
+        const Settings* ActiveGameplaySettings()
+        {
+            return IsCombatProfileConfigured() && IsPlayerInCombat()
+                ? &CombatSettings
+                : &RuntimeSettings;
+        }
+
         bool IsKuAttackTarget(const SDK::AActor* target)
         {
             const auto* buddyClass = SDK::AAibouAIBuddy::StaticClass();
@@ -193,6 +285,14 @@ namespace Camera
                 && target != ActivePlayer
                 && buddyClass
                 && target->IsA(buddyClass);
+        }
+
+        bool IsVehicleTarget(const SDK::AActor* target)
+        {
+            const auto* vehicleClass = SDK::AAibouVehicle::StaticClass();
+            return target
+                && vehicleClass
+                && target->IsA(vehicleClass);
         }
 
         bool IsFinisherAbilityActive()
@@ -258,22 +358,45 @@ namespace Camera
             const bool isFinisherCamera = IsFinisherCameraTarget(target);
 
             if (target == ActivePlayer) {
-                profile = CameraProfile::Gameplay;
-                settings = &RuntimeSettings;
+                // The interior keeps the player as view target; its state flag
+                // is polled in Tick. Only a configured profile takes over so an
+                // inert one produces no transitions.
+                if (PlayerInVehicleInterior) {
+                    profile = CameraProfile::Vehicle;
+                    settings = &VehicleSettings;
+                }
+                else if (IsCombatProfileConfigured() && IsPlayerInCombat()) {
+                    profile = CameraProfile::Combat;
+                    settings = &CombatSettings;
+                }
+                else {
+                    profile = CameraProfile::Gameplay;
+                    settings = &RuntimeSettings;
+                }
             }
             else if (IsKuAttackTarget(target)) {
                 profile = CameraProfile::KuAttack;
                 if (Config::AdjustKuAttackCamera) {
                     settings = KuAttackUseGameplayValues
-                        ? &RuntimeSettings
+                        ? ActiveGameplaySettings()
                         : &KuAttackSettings;
+                }
+            }
+            else if (IsVehicleTarget(target)) {
+                profile = CameraProfile::Vehicle;
+                const auto* vehicle = static_cast<const SDK::AAibouVehicle*>(target);
+                // The cockpit view is a tight interior framing; leave it alone.
+                if (Config::AdjustVehicleCamera && !vehicle->IsCockpitView) {
+                    settings = VehicleUseGameplayValues
+                        ? ActiveGameplaySettings()
+                        : &VehicleSettings;
                 }
             }
             else if (isFinisherCamera) {
                 profile = CameraProfile::Finisher;
                 if (Config::AdjustFinisherCamera) {
                     settings = FinisherUseGameplayValues
-                        ? &RuntimeSettings
+                        ? ActiveGameplaySettings()
                         : &FinisherSettings;
                 }
             }
@@ -282,6 +405,12 @@ namespace Camera
                 LastCameraProfile = profile;
                 if (profile == CameraProfile::Gameplay) {
                     LOG_INFO("Camera Adjustments: Activated gameplay camera profile.");
+                }
+                else if (profile == CameraProfile::Combat) {
+                    LOG_INFO("Camera Adjustments: Activated combat camera profile.");
+                }
+                else if (profile == CameraProfile::Vehicle) {
+                    LOG_INFO("Camera Adjustments: Activated vehicle camera profile.");
                 }
                 else if (profile == CameraProfile::KuAttack) {
                     LOG_INFO(
@@ -327,6 +456,32 @@ namespace Camera
             }
 
             return settings;
+        }
+
+        void BlendSettingsTowards(Settings& current, const Settings& target, float deltaTime)
+        {
+            const float transitionTime = Config::CombatTransitionTime.Get();
+            if (transitionTime <= 0.0f) {
+                current = target;
+                return;
+            }
+            // Negated comparison so a NaN delta cannot poison the blend state.
+            if (!(deltaTime > 0.0f))
+                return;
+
+            // Exponential ease reaching ~98% of the way within transitionTime,
+            // independent of frame rate. Snap each field once it is close so the
+            // values return to exact rest (the distance guard tests == 0).
+            const float alpha = 1.0f - std::exp(-deltaTime * (4.0f / transitionTime));
+            const auto blend = [alpha](float& value, float targetValue, float snapThreshold) {
+                value += (targetValue - value) * alpha;
+                if (std::abs(targetValue - value) < snapThreshold)
+                    value = targetValue;
+            };
+            blend(current.FOVOffset, target.FOVOffset, 0.01f);
+            blend(current.DistanceOffset, target.DistanceOffset, 0.1f);
+            blend(current.HorizontalOffset, target.HorizontalOffset, 0.0005f);
+            blend(current.VerticalOffset, target.VerticalOffset, 0.0005f);
         }
 
         SDK::FVector ApplyCollisionAwareDistance(
@@ -392,15 +547,46 @@ namespace Camera
             params.NewViewRotation = params.ViewRotation;
             params.NewFOV = params.FOV;
 
-            if (!Config::AdjustCamera)
+            if (!Config::AdjustCamera) {
+                BlendInitialized = false;
                 return;
+            }
 
-            if (!IsUsableActivePlayer() || !IsUsablePlayerCamera() || !IsUsableCameraManager())
+            if (!IsUsableActivePlayer() || !IsUsablePlayerCamera() || !IsUsableCameraManager()) {
+                BlendInitialized = false;
                 return;
+            }
 
             const auto* settings = SelectCameraSettings(PlayerCameraManager->ViewTarget.Target);
-            if (!settings)
+            if (!settings) {
+                BlendInitialized = false;
                 return;
+            }
+
+            // The ease follows the settings SOURCE, not the profile: Ku and
+            // finisher cameras that inherit the gameplay values keep blending
+            // through the cut, so a fight ending mid-killcam eases instead of
+            // popping on handback. Profiles with their own explicit values (and
+            // cutscene passthrough) reset the ease and apply instantly.
+            const bool blendableSource = settings == &RuntimeSettings || settings == &CombatSettings;
+            if (blendableSource && IsCombatProfileConfigured()) {
+                // Snapping while frozen keeps hotkey tuning responsive: the
+                // blend clock is the dilated DeltaTime, which stalls at the
+                // freeze's 0.0001x rate.
+                if (!BlendInitialized || TimeFreezeActive) {
+                    BlendedSettings = *settings;
+                    BlendInitialized = true;
+                }
+                else {
+                    BlendSettingsTowards(BlendedSettings, *settings, params.DeltaTime);
+                }
+                settings = &BlendedSettings;
+            }
+            else {
+                // Also covers the unconfigured case: hotkey edits stay instant
+                // when no separate combat values exist.
+                BlendInitialized = false;
+            }
 
             if (!ModifierEventSeen) {
                 ModifierEventSeen = true;
@@ -421,7 +607,8 @@ namespace Camera
 
             auto* springArm = static_cast<SDK::USpringArmComponent*>(nullptr);
             float baseDistance = 300.0f;
-            if (LastCameraProfile == CameraProfile::Gameplay && PlayerCamera->CameraBoom) {
+            if ((LastCameraProfile == CameraProfile::Gameplay || LastCameraProfile == CameraProfile::Combat)
+                && PlayerCamera->CameraBoom) {
                 springArm = PlayerCamera->CameraBoom;
                 baseDistance = springArm->TargetArmLength;
             }
@@ -432,6 +619,19 @@ namespace Camera
                     springArm = buddy->BuddyCamera->CameraBoom;
                     baseDistance = springArm->TargetArmLength;
                 }
+            }
+            else if (const auto* vehicleTarget = PlayerCameraManager->ViewTarget.Target;
+                vehicleTarget && vehicleTarget->IsA(SDK::AAibouVehicle::StaticClass())) {
+                const auto* vehicle = static_cast<const SDK::AAibouVehicle*>(vehicleTarget);
+                if (vehicle->VehicleCamera && vehicle->VehicleCamera->CameraBoom) {
+                    springArm = vehicle->VehicleCamera->CameraBoom;
+                    baseDistance = springArm->TargetArmLength;
+                }
+            }
+            else if (LastCameraProfile == CameraProfile::Vehicle && PlayerCamera->CameraBoom) {
+                // Interior: the player camera keeps rendering the view.
+                springArm = PlayerCamera->CameraBoom;
+                baseDistance = springArm->TargetArmLength;
             }
 
             // A zero configured offset must never move the camera; without this
@@ -673,6 +873,7 @@ namespace Camera
         {
             F6WasDown = F7WasDown = F8WasDown = F9WasDown = F10WasDown = false;
             Numpad2WasDown = Numpad4WasDown = Numpad6WasDown = Numpad8WasDown = false;
+            ArrowLeftWasDown = ArrowRightWasDown = ArrowUpWasDown = ArrowDownWasDown = false;
         }
 
         void LogSettings(std::string_view reason)
@@ -727,6 +928,24 @@ namespace Camera
                 .VerticalOffset = Config::CameraVerticalOffset.Get(),
             };
             RuntimeSettings = InitialSettings;
+            InitialCombatSettings = {
+                .FOVOffset = Config::CombatFOVOffset.Get(),
+                .DistanceOffset = Config::CombatDistanceOffset.Get(),
+                .HorizontalOffset = Config::CombatHorizontalOffset.Get(),
+                .VerticalOffset = Config::CombatVerticalOffset.Get(),
+            };
+            CombatSettings = InitialCombatSettings;
+            InitialCombatUseGameplayValues = Config::CombatUseGameplayValues.Get();
+            CombatUseGameplayValues = InitialCombatUseGameplayValues;
+            InitialVehicleSettings = {
+                .FOVOffset = Config::VehicleFOVOffset.Get(),
+                .DistanceOffset = Config::VehicleDistanceOffset.Get(),
+                .HorizontalOffset = Config::VehicleHorizontalOffset.Get(),
+                .VerticalOffset = Config::VehicleVerticalOffset.Get(),
+            };
+            VehicleSettings = InitialVehicleSettings;
+            InitialVehicleUseGameplayValues = Config::VehicleUseGameplayValues.Get();
+            VehicleUseGameplayValues = InitialVehicleUseGameplayValues;
             InitialKuAttackSettings = {
                 .FOVOffset = Config::KuAttackFOVOffset.Get(),
                 .DistanceOffset = Config::KuAttackDistanceOffset.Get(),
@@ -746,6 +965,7 @@ namespace Camera
             InitialFinisherUseGameplayValues = Config::FinisherUseGameplayValues.Get();
             FinisherUseGameplayValues = InitialFinisherUseGameplayValues;
             LastCameraProfile = CameraProfile::None;
+            BlendInitialized = false;
 
             if (!Config::AdjustCamera) {
                 LOG_INFO("Camera Adjustments ({}): Disabled.", reason);
@@ -753,6 +973,20 @@ namespace Camera
             }
 
             LogSettings(reason);
+            if (!Config::AdjustCombatCamera) {
+                LOG_INFO("Combat Camera Adjustments: Disabled.");
+            }
+            else {
+                LogProfileSettings("Combat", CombatSettings, CombatUseGameplayValues, reason);
+            }
+
+            if (!Config::AdjustVehicleCamera) {
+                LOG_INFO("Vehicle Camera Adjustments: Disabled.");
+            }
+            else {
+                LogProfileSettings("Vehicle", VehicleSettings, VehicleUseGameplayValues, reason);
+            }
+
             if (!Config::AdjustKuAttackCamera) {
                 LOG_INFO("Ku Attack Camera Adjustments: Disabled.");
             }
@@ -800,6 +1034,10 @@ namespace Camera
         {
             if (!Config::SaveCameraSettings(
                     ToConfigValues(RuntimeSettings),
+                    CombatUseGameplayValues,
+                    ToConfigValues(CombatSettings),
+                    VehicleUseGameplayValues,
+                    ToConfigValues(VehicleSettings),
                     KuAttackUseGameplayValues,
                     ToConfigValues(KuAttackSettings),
                     FinisherUseGameplayValues,
@@ -808,6 +1046,10 @@ namespace Camera
                 return;
 
             InitialSettings = RuntimeSettings;
+            InitialCombatSettings = CombatSettings;
+            InitialCombatUseGameplayValues = CombatUseGameplayValues;
+            InitialVehicleSettings = VehicleSettings;
+            InitialVehicleUseGameplayValues = VehicleUseGameplayValues;
             InitialKuAttackSettings = KuAttackSettings;
             InitialKuAttackUseGameplayValues = KuAttackUseGameplayValues;
             InitialFinisherSettings = FinisherSettings;
@@ -921,18 +1163,44 @@ namespace Camera
             const bool increaseHorizontal = WasPressed(VK_NUMPAD6, Numpad6WasDown);
             const bool decreaseVertical = WasPressed(VK_NUMPAD2, Numpad2WasDown);
             const bool increaseVertical = WasPressed(VK_NUMPAD8, Numpad8WasDown);
+            const bool arrowLeft = WasPressed(VK_LEFT, ArrowLeftWasDown);
+            const bool arrowRight = WasPressed(VK_RIGHT, ArrowRightWasDown);
+            const bool arrowUp = WasPressed(VK_UP, ArrowUpWasDown);
+            const bool arrowDown = WasPressed(VK_DOWN, ArrowDownWasDown);
             const bool hasAdjustment = decreaseFOV || increaseFOV
                 || decreaseDistance || increaseDistance
                 || decreaseHorizontal || increaseHorizontal
-                || decreaseVertical || increaseVertical;
+                || decreaseVertical || increaseVertical
+                || arrowLeft || arrowRight || arrowUp || arrowDown;
 
             if (!reset && !hasAdjustment)
                 return false;
 
             const bool controlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-            if (controlDown && altDown) {
-                LOG_WARN("Camera Adjustments: Ctrl and Alt were both held; hotkey ignored.");
+            const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+
+            // The vehicle profile takes its position offsets from Shift+Arrow
+            // keys: Windows suppresses Shift+Numpad through the legacy NumLock
+            // translation, so the numpad combination cannot be polled reliably.
+            const bool vehicleModifier = shiftDown && !controlDown && !altDown;
+            const bool effDecreaseHorizontal = decreaseHorizontal || (vehicleModifier && arrowLeft);
+            const bool effIncreaseHorizontal = increaseHorizontal || (vehicleModifier && arrowRight);
+            const bool effDecreaseVertical = decreaseVertical || (vehicleModifier && arrowDown);
+            const bool effIncreaseVertical = increaseVertical || (vehicleModifier && arrowUp);
+            const bool hasEffectiveAdjustment = decreaseFOV || increaseFOV
+                || decreaseDistance || increaseDistance
+                || effDecreaseHorizontal || effIncreaseHorizontal
+                || effDecreaseVertical || effIncreaseVertical;
+
+            // Bail before any profile mutation or warning: a bare arrow key
+            // (or an arrow with the wrong modifier, e.g. Shift held while
+            // navigating a menu) must stay a silent no-op.
+            if (!reset && !hasEffectiveAdjustment)
+                return false;
+
+            if (shiftDown && (controlDown || altDown)) {
+                LOG_WARN("Camera Adjustments: Shift cannot be combined with Ctrl or Alt; hotkey ignored.");
                 return false;
             }
 
@@ -942,7 +1210,20 @@ namespace Camera
             const bool* initialUseGameplayValues = nullptr;
             std::string_view profile = "Gameplay";
 
-            if (controlDown) {
+            // Ctrl+Alt is also what AltGr reports on many layouts, which makes
+            // the combat profile reachable with a single modifier key.
+            if (controlDown && altDown) {
+                if (!Config::AdjustCombatCamera) {
+                    LOG_WARN("Combat Camera Adjustments: Disabled in the INI; hotkey ignored.");
+                    return false;
+                }
+                settings = &CombatSettings;
+                initialSettings = &InitialCombatSettings;
+                useGameplayValues = &CombatUseGameplayValues;
+                initialUseGameplayValues = &InitialCombatUseGameplayValues;
+                profile = "Combat";
+            }
+            else if (controlDown) {
                 settings = &KuAttackSettings;
                 initialSettings = &InitialKuAttackSettings;
                 useGameplayValues = &KuAttackUseGameplayValues;
@@ -956,6 +1237,20 @@ namespace Camera
                 initialUseGameplayValues = &InitialFinisherUseGameplayValues;
                 profile = "Finisher";
             }
+            else if (shiftDown) {
+                if (!Config::AdjustVehicleCamera) {
+                    // Arrows stay silent (they are plausible menu input); only
+                    // a deliberate Shift+F-key press earns the warning.
+                    if (reset || decreaseFOV || increaseFOV || decreaseDistance || increaseDistance)
+                        LOG_WARN("Vehicle Camera Adjustments: Disabled in the INI; hotkey ignored.");
+                    return false;
+                }
+                settings = &VehicleSettings;
+                initialSettings = &InitialVehicleSettings;
+                useGameplayValues = &VehicleUseGameplayValues;
+                initialUseGameplayValues = &InitialVehicleUseGameplayValues;
+                profile = "Vehicle";
+            }
 
             const Settings previousSettings = *settings;
             const bool previousUseGameplayValues = useGameplayValues && *useGameplayValues;
@@ -967,7 +1262,9 @@ namespace Camera
             }
             else {
                 if (useGameplayValues && *useGameplayValues) {
-                    *settings = RuntimeSettings;
+                    // Seed from what is currently rendered so the first edit
+                    // does not pop (during a fight that is the combat profile).
+                    *settings = *ActiveGameplaySettings();
                     *useGameplayValues = false;
                 }
 
@@ -979,25 +1276,71 @@ namespace Camera
                     settings->DistanceOffset = std::clamp(settings->DistanceOffset - Config::CameraDistanceStep.Get(), -500.0f, 2000.0f);
                 if (increaseDistance)
                     settings->DistanceOffset = std::clamp(settings->DistanceOffset + Config::CameraDistanceStep.Get(), -500.0f, 2000.0f);
-                if (decreaseHorizontal)
+                if (effDecreaseHorizontal)
                     settings->HorizontalOffset = std::clamp(settings->HorizontalOffset - Config::CameraPositionStep.Get(), MinPositionOffset, MaxPositionOffset);
-                if (increaseHorizontal)
+                if (effIncreaseHorizontal)
                     settings->HorizontalOffset = std::clamp(settings->HorizontalOffset + Config::CameraPositionStep.Get(), MinPositionOffset, MaxPositionOffset);
-                if (decreaseVertical)
+                if (effDecreaseVertical)
                     settings->VerticalOffset = std::clamp(settings->VerticalOffset - Config::CameraPositionStep.Get(), MinPositionOffset, MaxPositionOffset);
-                if (increaseVertical)
+                if (effIncreaseVertical)
                     settings->VerticalOffset = std::clamp(settings->VerticalOffset + Config::CameraPositionStep.Get(), MinPositionOffset, MaxPositionOffset);
             }
 
             const bool changed = SettingsDiffer(*settings, previousSettings)
                 || (useGameplayValues && *useGameplayValues != previousUseGameplayValues);
             if (changed) {
+                // Hotkey edits must read as instant; only the automatic
+                // combat/exploration transition is eased.
+                if (profile == "Gameplay" || profile == "Combat")
+                    BlendInitialized = false;
+
                 if (profile == "Gameplay")
                     LogSettings(reset ? "F10 reset" : "hotkey");
                 else
                     LogProfileSettings(profile, *settings, *useGameplayValues, reset ? "F10 reset" : "hotkey");
+
+                if (profile == "Gameplay" && LastCameraProfile == CameraProfile::Combat)
+                    LOG_INFO("Camera Adjustments: The combat profile is on screen; hold Ctrl+Alt (AltGr) to adjust it.");
+                else if (profile == "Gameplay" && LastCameraProfile == CameraProfile::Vehicle && !VehicleUseGameplayValues)
+                    LOG_INFO("Camera Adjustments: The vehicle profile is on screen; hold Shift to adjust it.");
             }
             return changed;
+        }
+
+        // The vehicle interior keeps the player as the view target and only
+        // blends the camera, so the profile trigger is the game's own
+        // "is in vehicle" flag, polled through its Lua command interface.
+        void UpdateVehicleInteriorState()
+        {
+            PlayerInVehicleInterior = false;
+
+            if (!Config::AdjustVehicleCamera || VehicleUseGameplayValues)
+                return;
+            if (!IsUsableActivePlayer())
+                return;
+
+            auto* commandDefault = SDK::UAibouLuaObjectVehicleCommand::GetDefaultObj();
+            if (!commandDefault || !commandDefault->Class)
+                return;
+
+            static SDK::UFunction* function = nullptr;
+            if (!function)
+                function = commandDefault->Class->GetFunction("AibouLuaObjectVehicleCommand", "GetIsInVehicle");
+            if (!function)
+                return;
+
+            struct Params
+            {
+                bool ReturnValue = false;
+            };
+            static_assert(sizeof(Params) == 0x1);
+
+            Params params{};
+            const auto flags = function->FunctionFlags;
+            function->FunctionFlags |= 0x400;
+            commandDefault->ProcessEvent(function, &params);
+            function->FunctionFlags = flags;
+            PlayerInVehicleInterior = params.ReturnValue;
         }
 
         void FindActiveGameplayCamera()
@@ -1011,9 +1354,26 @@ namespace Camera
             if (!world)
                 return;
 
+            if (Config::AdjustCamera && Config::AdjustCombatCamera)
+                ResolveBattleStateSubsystem(world);
+
             auto* character = SDK::UGameplayStatics::GetPlayerCharacter(world, 0);
             const auto* playerClass = SDK::AAibouPlayer::StaticClass();
-            if (!character || !playerClass || !character->IsA(playerClass))
+            if (!character || !playerClass)
+                return;
+
+            // While driving, the possessed pawn is the vehicle; the player pawn
+            // survives on board. Redirect so the camera caches stay fresh and
+            // the modifier can be recreated mid-ride.
+            if (const auto* vehicleClass = SDK::AAibouVehicle::StaticClass();
+                vehicleClass && character->IsA(vehicleClass)) {
+                auto* playerPawn = static_cast<SDK::AAibouVehicle*>(character)->PlayerPawn;
+                if (!playerPawn)
+                    return;
+                character = playerPawn;
+            }
+
+            if (!character->IsA(playerClass))
                 return;
 
             auto* player = static_cast<SDK::AAibouPlayer*>(character);
@@ -1085,6 +1445,7 @@ namespace Camera
 
         const bool gameWindowForeground = IsGameWindowForeground();
         HandleConfigHotkeys(gameWindowForeground);
+        UpdateVehicleInteriorState();
 
         if (!Config::AdjustCamera) {
             ClearHotkeyState();
