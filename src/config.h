@@ -12,6 +12,22 @@ namespace Config
         float VerticalOffset = 0.0f;
     };
 
+    struct CameraProfileState
+    {
+        CameraValues Values{};
+        bool UseGameplayValues = true;
+    };
+
+    struct CameraSaveState
+    {
+        CameraValues Gameplay{};
+        CameraProfileState Combat{};
+        CameraProfileState Vehicle{};
+        CameraProfileState Obstructed{};
+        CameraProfileState KuAttack{};
+        CameraProfileState Finisher{};
+    };
+
     struct IConfigItem {
         virtual void Parse(mINI::INIStructure& ini) = 0;
         virtual ~IConfigItem() = default;
@@ -101,6 +117,14 @@ namespace Config
     inline Item<bool> FixAspect           { "Fix Aspect Ratio",         "Enabled", false };
     inline Item<bool> FixHUD              { "Fix HUD",                  "Enabled", false };
 
+    inline Item<bool>  FixEnemyGauge       { "Enemy Gauge Fix",          "Enabled", true };
+    inline Item<float> GaugeFillScaleX     { "Enemy Gauge Fix",          "FillScaleX", 0.92f, 0.05f, 2.0f };
+    inline Item<float> GaugeFillScaleY     { "Enemy Gauge Fix",          "FillScaleY", 0.4f, 0.05f, 2.0f };
+    inline Item<float> BossFillScaleX      { "Enemy Gauge Fix",          "BossFillScaleX", 0.92f, 0.05f, 2.0f };
+    inline Item<float> BossFillScaleY      { "Enemy Gauge Fix",          "BossFillScaleY", 0.4f, 0.05f, 2.0f };
+    inline Item<float> StaggerFillScaleX   { "Enemy Gauge Fix",          "StaggerFillScaleX", 0.92f, 0.05f, 2.0f };
+    inline Item<float> StaggerFillScaleY   { "Enemy Gauge Fix",          "StaggerFillScaleY", 0.4f, 0.05f, 2.0f };
+
     inline Item<bool>  AdjustCamera       { "Camera Adjustments",       "Enabled", true };
     inline Item<float> CameraFOVOffset     { "Camera Adjustments",       "FOVOffset", 0.0f, -60.0f, 60.0f };
     inline Item<float> CameraDistanceOffset { "Camera Adjustments",     "CameraDistanceOffset", 0.0f, -500.0f, 2000.0f };
@@ -126,6 +150,14 @@ namespace Config
     inline Item<float> VehicleHorizontalOffset { "Vehicle Camera Adjustments", "HorizontalPositionOffset", 0.0f, -10.0f, 10.0f };
     inline Item<float> VehicleVerticalOffset { "Vehicle Camera Adjustments", "VerticalPositionOffset", 0.0f, -10.0f, 10.0f };
 
+    inline Item<bool>  AdjustObstructedCamera { "Obstructed Camera Adjustments", "Enabled", true };
+    inline Item<bool>  ObstructedUseGameplayValues { "Obstructed Camera Adjustments", "UseGameplayValues", true };
+    inline Item<float> ObstructedFOVOffset { "Obstructed Camera Adjustments", "FOVOffset", 0.0f, -60.0f, 60.0f };
+    inline Item<float> ObstructedDistanceOffset { "Obstructed Camera Adjustments", "CameraDistanceOffset", 0.0f, -500.0f, 2000.0f };
+    inline Item<float> ObstructedHorizontalOffset { "Obstructed Camera Adjustments", "HorizontalPositionOffset", 0.0f, -10.0f, 10.0f };
+    inline Item<float> ObstructedVerticalOffset { "Obstructed Camera Adjustments", "VerticalPositionOffset", 0.0f, -10.0f, 10.0f };
+    inline Item<float> ObstructedTransitionTime { "Obstructed Camera Adjustments", "TransitionTime", 0.5f, 0.0f, 5.0f };
+
     inline Item<bool>  AdjustKuAttackCamera { "Ku Attack Camera Adjustments", "Enabled", true };
     inline Item<bool>  KuAttackUseGameplayValues { "Ku Attack Camera Adjustments", "UseGameplayValues", true };
     inline Item<float> KuAttackFOVOffset { "Ku Attack Camera Adjustments", "FOVOffset", 0.0f, -60.0f, 60.0f };
@@ -144,15 +176,5 @@ namespace Config
 
     void Init();
     [[nodiscard]] bool Reload();
-    [[nodiscard]] bool SaveCameraSettings(
-        const CameraValues& gameplay,
-        bool combatUseGameplayValues,
-        const CameraValues& combat,
-        bool vehicleUseGameplayValues,
-        const CameraValues& vehicle,
-        bool kuUseGameplayValues,
-        const CameraValues& ku,
-        bool finisherUseGameplayValues,
-        const CameraValues& finisher
-    );
+    [[nodiscard]] bool SaveCameraSettings(const CameraSaveState& state);
 }

@@ -157,17 +157,7 @@ namespace Config
         return reloaded;
     }
 
-    bool SaveCameraSettings(
-        const CameraValues& gameplay,
-        bool combatUseGameplayValues,
-        const CameraValues& combat,
-        bool vehicleUseGameplayValues,
-        const CameraValues& vehicle,
-        bool kuUseGameplayValues,
-        const CameraValues& ku,
-        bool finisherUseGameplayValues,
-        const CameraValues& finisher
-    )
+    bool SaveCameraSettings(const CameraSaveState& state)
     {
         const std::filesystem::path configPath = FixPath / (FixName + ".ini");
         std::ifstream input(configPath, std::ios::binary | std::ios::ate);
@@ -237,16 +227,25 @@ namespace Config
             "; Applies while the player is inside the vehicle's interior.",
             {}
         );
+        appendMissingSection(
+            "Obstructed Camera Adjustments",
+            "; Applies while camera collision is pushing the camera closer.",
+            {
+                "; Seconds to blend in and out of the obstructed values (0 = instant).",
+                "TransitionTime = 0.5",
+            }
+        );
 
-        if (!WriteCameraValues(contents, "Camera Adjustments", gameplay)
-            || !ReplaceIniValue(contents, "Combat Camera Adjustments", "UseGameplayValues", combatUseGameplayValues ? "true" : "false")
-            || !WriteCameraValues(contents, "Combat Camera Adjustments", combat)
-            || !ReplaceIniValue(contents, "Vehicle Camera Adjustments", "UseGameplayValues", vehicleUseGameplayValues ? "true" : "false")
-            || !WriteCameraValues(contents, "Vehicle Camera Adjustments", vehicle)
-            || !ReplaceIniValue(contents, "Ku Attack Camera Adjustments", "UseGameplayValues", kuUseGameplayValues ? "true" : "false")
-            || !WriteCameraValues(contents, "Ku Attack Camera Adjustments", ku)
-            || !ReplaceIniValue(contents, "Finisher Camera Adjustments", "UseGameplayValues", finisherUseGameplayValues ? "true" : "false")
-            || !WriteCameraValues(contents, "Finisher Camera Adjustments", finisher)) {
+        const auto writeProfile = [&contents](std::string_view section, const CameraProfileState& profile) {
+            return ReplaceIniValue(contents, section, "UseGameplayValues", profile.UseGameplayValues ? "true" : "false")
+                && WriteCameraValues(contents, section, profile.Values);
+        };
+        if (!WriteCameraValues(contents, "Camera Adjustments", state.Gameplay)
+            || !writeProfile("Combat Camera Adjustments", state.Combat)
+            || !writeProfile("Vehicle Camera Adjustments", state.Vehicle)
+            || !writeProfile("Obstructed Camera Adjustments", state.Obstructed)
+            || !writeProfile("Ku Attack Camera Adjustments", state.KuAttack)
+            || !writeProfile("Finisher Camera Adjustments", state.Finisher)) {
             LOG_ERROR("Config Save: INI structure is incomplete; the original file was not changed.");
             return false;
         }
@@ -302,30 +301,35 @@ namespace Config
             std::filesystem::remove(temporaryPath, ignored);
         }
 
-        CameraFOVOffset = gameplay.FOVOffset;
-        CameraDistanceOffset = gameplay.DistanceOffset;
-        CameraHorizontalOffset = gameplay.HorizontalOffset;
-        CameraVerticalOffset = gameplay.VerticalOffset;
-        CombatUseGameplayValues = combatUseGameplayValues;
-        CombatFOVOffset = combat.FOVOffset;
-        CombatDistanceOffset = combat.DistanceOffset;
-        CombatHorizontalOffset = combat.HorizontalOffset;
-        CombatVerticalOffset = combat.VerticalOffset;
-        VehicleUseGameplayValues = vehicleUseGameplayValues;
-        VehicleFOVOffset = vehicle.FOVOffset;
-        VehicleDistanceOffset = vehicle.DistanceOffset;
-        VehicleHorizontalOffset = vehicle.HorizontalOffset;
-        VehicleVerticalOffset = vehicle.VerticalOffset;
-        KuAttackUseGameplayValues = kuUseGameplayValues;
-        KuAttackFOVOffset = ku.FOVOffset;
-        KuAttackDistanceOffset = ku.DistanceOffset;
-        KuAttackHorizontalOffset = ku.HorizontalOffset;
-        KuAttackVerticalOffset = ku.VerticalOffset;
-        FinisherUseGameplayValues = finisherUseGameplayValues;
-        FinisherFOVOffset = finisher.FOVOffset;
-        FinisherDistanceOffset = finisher.DistanceOffset;
-        FinisherHorizontalOffset = finisher.HorizontalOffset;
-        FinisherVerticalOffset = finisher.VerticalOffset;
+        CameraFOVOffset = state.Gameplay.FOVOffset;
+        CameraDistanceOffset = state.Gameplay.DistanceOffset;
+        CameraHorizontalOffset = state.Gameplay.HorizontalOffset;
+        CameraVerticalOffset = state.Gameplay.VerticalOffset;
+        CombatUseGameplayValues = state.Combat.UseGameplayValues;
+        CombatFOVOffset = state.Combat.Values.FOVOffset;
+        CombatDistanceOffset = state.Combat.Values.DistanceOffset;
+        CombatHorizontalOffset = state.Combat.Values.HorizontalOffset;
+        CombatVerticalOffset = state.Combat.Values.VerticalOffset;
+        VehicleUseGameplayValues = state.Vehicle.UseGameplayValues;
+        VehicleFOVOffset = state.Vehicle.Values.FOVOffset;
+        VehicleDistanceOffset = state.Vehicle.Values.DistanceOffset;
+        VehicleHorizontalOffset = state.Vehicle.Values.HorizontalOffset;
+        VehicleVerticalOffset = state.Vehicle.Values.VerticalOffset;
+        ObstructedUseGameplayValues = state.Obstructed.UseGameplayValues;
+        ObstructedFOVOffset = state.Obstructed.Values.FOVOffset;
+        ObstructedDistanceOffset = state.Obstructed.Values.DistanceOffset;
+        ObstructedHorizontalOffset = state.Obstructed.Values.HorizontalOffset;
+        ObstructedVerticalOffset = state.Obstructed.Values.VerticalOffset;
+        KuAttackUseGameplayValues = state.KuAttack.UseGameplayValues;
+        KuAttackFOVOffset = state.KuAttack.Values.FOVOffset;
+        KuAttackDistanceOffset = state.KuAttack.Values.DistanceOffset;
+        KuAttackHorizontalOffset = state.KuAttack.Values.HorizontalOffset;
+        KuAttackVerticalOffset = state.KuAttack.Values.VerticalOffset;
+        FinisherUseGameplayValues = state.Finisher.UseGameplayValues;
+        FinisherFOVOffset = state.Finisher.Values.FOVOffset;
+        FinisherDistanceOffset = state.Finisher.Values.DistanceOffset;
+        FinisherHorizontalOffset = state.Finisher.Values.HorizontalOffset;
+        FinisherVerticalOffset = state.Finisher.Values.VerticalOffset;
 
         LOG_INFO("Config Save: Saved current runtime camera settings to {}.", configPath.string());
         return true;

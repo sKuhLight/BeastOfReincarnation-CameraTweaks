@@ -9,6 +9,8 @@
 #include "SDK/BeastOfReincarnation_classes.hpp"
 #include "SDK/FXC_ACT_Bloom_RingRadialBlur_01_classes.hpp"
 #include "SDK/FXC_ACT_PLY001_InConcentration_01_classes.hpp"
+#include "SDK/UMG_classes.hpp"
+#include "SDK/WBP_BossHealthGauge_classes.hpp"
 
 namespace Camera
 {
@@ -25,6 +27,7 @@ namespace Camera
         constexpr ULONGLONG CameraSearchIntervalMs = 1000;
         constexpr ULONGLONG EffectSearchIntervalMs = 1000;
         constexpr ULONGLONG CombatLingerMs = 1500;
+        constexpr ULONGLONG ObstructedLingerMs = 500;
         // GetTickCount64 advances in ~15.6 ms steps; an 8 ms threshold accepts
         // every step and still caps polling at the timer resolution.
         constexpr ULONGLONG InputPollIntervalMs = 8;
@@ -43,6 +46,8 @@ namespace Camera
         Settings InitialCombatSettings{};
         Settings VehicleSettings{};
         Settings InitialVehicleSettings{};
+        Settings ObstructedSettings{};
+        Settings InitialObstructedSettings{};
         Settings KuAttackSettings{};
         Settings InitialKuAttackSettings{};
         Settings FinisherSettings{};
@@ -51,14 +56,17 @@ namespace Camera
         bool InitialCombatUseGameplayValues = true;
         bool VehicleUseGameplayValues = true;
         bool InitialVehicleUseGameplayValues = true;
+        bool ObstructedUseGameplayValues = true;
+        bool InitialObstructedUseGameplayValues = true;
         bool KuAttackUseGameplayValues = true;
         bool InitialKuAttackUseGameplayValues = true;
         bool FinisherUseGameplayValues = true;
         bool InitialFinisherUseGameplayValues = true;
 
-        // Effective settings eased between the exploration and combat profiles.
+        // Effective settings eased between the player-camera profiles.
         Settings BlendedSettings{};
         bool BlendInitialized = false;
+        bool BlendPaceObstructed = false;
 
         enum class CameraProfile
         {
@@ -66,6 +74,7 @@ namespace Camera
             Gameplay,
             Combat,
             Vehicle,
+            Obstructed,
             KuAttack,
             Finisher,
             Unmodified,
@@ -81,6 +90,11 @@ namespace Camera
         SDK::UWorld* BattleStateWorld = nullptr;
         ULONGLONG LastInCombatTick = 0;
         bool PlayerInVehicleInterior = false;
+        ULONGLONG LastObstructedTick = 0;
+        // The player profile that would apply without the obstruction override;
+        // the obstruction probe measures against its distance offset so the
+        // profile cannot oscillate with its own (usually shorter) offset.
+        const Settings* UnderlyingPlayerSettings = nullptr;
         int ActivePlayerIndex = -1;
         int PlayerCameraIndex = -1;
         int PlayerCameraManagerIndex = -1;
@@ -119,12 +133,48 @@ namespace Camera
         SDK::UAibouSlomoSubsystem* FreezeSlomoSubsystem = nullptr;
         int FreezeSlomoSubsystemIndex = -1;
         SDK::FAibouSlomoHandle FreezeSlomoHandle{};
-        // The blur effects are matched by FName in HookedProcessEvent. Unresolved
-        // names stay None and can never equal a real UFunction or UClass name.
+        // The blur effects and enemy gauge widgets are matched by FName in
+        // HookedProcessEvent. Unresolved names stay None and can never equal a
+        // real UFunction or UClass name.
         SDK::FName KuRadialBlurClassName{};
         SDK::FName KuRadialBlurStartName{};
         SDK::FName FinisherBlurClassName{};
         SDK::FName FinisherBlurStartName{};
+        SDK::FName WidgetConstructName{};
+        SDK::FName HealthWidgetClassName{};
+        SDK::FName HealthUpdateEventName{};
+        SDK::FName BuddyHealthGaugeClassName{};
+        SDK::FName EnemyHealthGaugeClassName{};
+        SDK::FName BossHealthGaugeClassName{};
+        SDK::FName StaggerWidgetClassName{};
+        SDK::FName StaggerUpdateEventName{};
+        SDK::FName FillrateParamName{};
+        SDK::FName DiffFillrateParamName{};
+        SDK::FName DiffGaugeBodyColorParamName{};
+        SDK::FName GaugeBodyColorParamName{};
+        SDK::FName NoiseBaseColorParamName{};
+        SDK::FName NoiseSecondaryColorParamName{};
+        SDK::FName PredictionRatioParamName{};
+
+        // Swapped gauge instances, tracked so the game's damage prediction
+        // (PredictionRatio, unknown to the donor graph) can be rendered as a
+        // full-height bright preview segment through the donor's diff layer.
+        struct SwappedGaugeEntry
+        {
+            SDK::UMaterialInstanceDynamic* Material = nullptr;
+            int Index = -1;
+            float LastPrediction = 0.0f;
+            float GameFillrate = -1.0f;
+            bool PreviewActive = false;
+            SDK::FLinearColor DiffColor{};
+        };
+        SwappedGaugeEntry SwappedGauges[16]{};
+        int SwappedGaugeCount = 0;
+
+        // The resolution-safe donor material captured from Ku's health gauge;
+        // enemy and boss gauges are re-based onto it above 2560x1440.
+        SDK::UMaterialInterface* GaugeDonorMaterial = nullptr;
+        int GaugeDonorMaterialIndex = -1;
         bool EffectNamesResolved = false;
         ULONGLONG LastEffectNameResolve = 0;
 
@@ -271,6 +321,17 @@ namespace Camera
             return Config::AdjustCombatCamera && !CombatUseGameplayValues;
         }
 
+        bool IsObstructedProfileConfigured()
+        {
+            return Config::AdjustObstructedCamera && !ObstructedUseGameplayValues;
+        }
+
+        bool IsCameraObstructedRecently()
+        {
+            return LastObstructedTick != 0
+                && GetTickCount64() - LastObstructedTick < ObstructedLingerMs;
+        }
+
         const Settings* ActiveGameplaySettings()
         {
             return IsCombatProfileConfigured() && IsPlayerInCombat()
@@ -357,6 +418,7 @@ namespace Camera
             const Settings* settings = nullptr;
             const bool isFinisherCamera = IsFinisherCameraTarget(target);
 
+            UnderlyingPlayerSettings = nullptr;
             if (target == ActivePlayer) {
                 // The interior keeps the player as view target; its state flag
                 // is polled in Tick. Only a configured profile takes over so an
@@ -365,13 +427,23 @@ namespace Camera
                     profile = CameraProfile::Vehicle;
                     settings = &VehicleSettings;
                 }
-                else if (IsCombatProfileConfigured() && IsPlayerInCombat()) {
-                    profile = CameraProfile::Combat;
-                    settings = &CombatSettings;
-                }
                 else {
-                    profile = CameraProfile::Gameplay;
-                    settings = &RuntimeSettings;
+                    if (IsCombatProfileConfigured() && IsPlayerInCombat()) {
+                        profile = CameraProfile::Combat;
+                        settings = &CombatSettings;
+                    }
+                    else {
+                        profile = CameraProfile::Gameplay;
+                        settings = &RuntimeSettings;
+                    }
+                    UnderlyingPlayerSettings = settings;
+
+                    // Camera collision (wall, pillar) overrides the profile; the
+                    // probe that feeds this state runs in ApplyModifierOutput.
+                    if (IsObstructedProfileConfigured() && IsCameraObstructedRecently()) {
+                        profile = CameraProfile::Obstructed;
+                        settings = &ObstructedSettings;
+                    }
                 }
             }
             else if (IsKuAttackTarget(target)) {
@@ -411,6 +483,9 @@ namespace Camera
                 }
                 else if (profile == CameraProfile::Vehicle) {
                     LOG_INFO("Camera Adjustments: Activated vehicle camera profile.");
+                }
+                else if (profile == CameraProfile::Obstructed) {
+                    LOG_INFO("Camera Adjustments: Activated obstructed camera profile.");
                 }
                 else if (profile == CameraProfile::KuAttack) {
                     LOG_INFO(
@@ -458,9 +533,16 @@ namespace Camera
             return settings;
         }
 
-        void BlendSettingsTowards(Settings& current, const Settings& target, float deltaTime)
+        bool SettingsDiffer(const Settings& left, const Settings& right)
         {
-            const float transitionTime = Config::CombatTransitionTime.Get();
+            return left.FOVOffset != right.FOVOffset
+                || left.DistanceOffset != right.DistanceOffset
+                || left.HorizontalOffset != right.HorizontalOffset
+                || left.VerticalOffset != right.VerticalOffset;
+        }
+
+        void BlendSettingsTowards(Settings& current, const Settings& target, float deltaTime, float transitionTime)
+        {
             if (transitionTime <= 0.0f) {
                 current = target;
                 return;
@@ -484,29 +566,20 @@ namespace Camera
             blend(current.VerticalOffset, target.VerticalOffset, 0.0005f);
         }
 
-        SDK::FVector ApplyCollisionAwareDistance(
+        bool TraceCameraOffset(
             const SDK::FVector& viewLocation,
             const SDK::FVector& forward,
             float distanceOffset,
             SDK::USpringArmComponent* springArm,
-            SDK::AActor* viewTarget)
+            SDK::AActor* viewTarget,
+            SDK::FVector* blockedLocation)
         {
-            const SDK::FVector desiredLocation = viewLocation
-                - (forward * static_cast<double>(distanceOffset));
-
-            if (distanceOffset <= 0.0f
-                || !springArm
-                || !springArm->bDoCollisionTest)
-                return desiredLocation;
-
-            // The game's Spring Arm already found an obstruction on its original
-            // segment. Do not push its collision-corrected result behind it again.
-            if (springArm->IsCollisionFixApplied())
-                return viewLocation;
-
             auto* world = SDK::UWorld::GetWorld();
             if (!world)
-                return desiredLocation;
+                return false;
+
+            const SDK::FVector desiredLocation = viewLocation
+                - (forward * static_cast<double>(distanceOffset));
 
             SDK::AActor* ignoredActors[2]{ActivePlayer, viewTarget};
             const int ignoredActorCount = viewTarget && viewTarget != ActivePlayer ? 2 : 1;
@@ -536,8 +609,11 @@ namespace Camera
                 0.0f
             );
 
-            return blocked ? static_cast<SDK::FVector>(hit.Location) : desiredLocation;
+            if (blocked && blockedLocation)
+                *blockedLocation = static_cast<SDK::FVector>(hit.Location);
+            return blocked;
         }
+
 
         void ApplyModifierOutput(BlueprintModifyCameraParams& params)
         {
@@ -568,8 +644,10 @@ namespace Camera
             // through the cut, so a fight ending mid-killcam eases instead of
             // popping on handback. Profiles with their own explicit values (and
             // cutscene passthrough) reset the ease and apply instantly.
-            const bool blendableSource = settings == &RuntimeSettings || settings == &CombatSettings;
-            if (blendableSource && IsCombatProfileConfigured()) {
+            const bool blendableSource = settings == &RuntimeSettings
+                || settings == &CombatSettings
+                || settings == &ObstructedSettings;
+            if (blendableSource && (IsCombatProfileConfigured() || IsObstructedProfileConfigured())) {
                 // Snapping while frozen keeps hotkey tuning responsive: the
                 // blend clock is the dilated DeltaTime, which stalls at the
                 // freeze's 0.0001x rate.
@@ -578,7 +656,16 @@ namespace Camera
                     BlendInitialized = true;
                 }
                 else {
-                    BlendSettingsTowards(BlendedSettings, *settings, params.DeltaTime);
+                    // Transitions in and out of the obstructed values run at
+                    // their own pace until the ease has converged.
+                    if (settings == &ObstructedSettings)
+                        BlendPaceObstructed = true;
+                    else if (!SettingsDiffer(BlendedSettings, *settings))
+                        BlendPaceObstructed = false;
+                    const float transitionTime = BlendPaceObstructed
+                        ? Config::ObstructedTransitionTime.Get()
+                        : Config::CombatTransitionTime.Get();
+                    BlendSettingsTowards(BlendedSettings, *settings, params.DeltaTime, transitionTime);
                 }
                 settings = &BlendedSettings;
             }
@@ -586,6 +673,7 @@ namespace Camera
                 // Also covers the unconfigured case: hotkey edits stay instant
                 // when no separate combat values exist.
                 BlendInitialized = false;
+                BlendPaceObstructed = false;
             }
 
             if (!ModifierEventSeen) {
@@ -607,7 +695,9 @@ namespace Camera
 
             auto* springArm = static_cast<SDK::USpringArmComponent*>(nullptr);
             float baseDistance = 300.0f;
-            if ((LastCameraProfile == CameraProfile::Gameplay || LastCameraProfile == CameraProfile::Combat)
+            if ((LastCameraProfile == CameraProfile::Gameplay
+                    || LastCameraProfile == CameraProfile::Combat
+                    || LastCameraProfile == CameraProfile::Obstructed)
                 && PlayerCamera->CameraBoom) {
                 springArm = PlayerCamera->CameraBoom;
                 baseDistance = springArm->TargetArmLength;
@@ -634,6 +724,59 @@ namespace Camera
                 baseDistance = springArm->TargetArmLength;
             }
 
+            // The arm's collision state and the probe trace feed both the
+            // obstruction detection and the offset application below; evaluate
+            // them once per frame.
+            bool armCollisionFixedKnown = false;
+            bool armCollisionFixedValue = false;
+            const auto armCollisionFixed = [&]() {
+                if (!armCollisionFixedKnown) {
+                    armCollisionFixedKnown = true;
+                    // The game's Spring Arm found an obstruction on its own
+                    // segment; extending behind it would push through the wall.
+                    armCollisionFixedValue = springArm->IsCollisionFixApplied();
+                }
+                return armCollisionFixedValue;
+            };
+            float probedOffset = -1.0f;
+            bool probedBlocked = false;
+            SDK::FVector probedBlockedLocation{};
+
+            // Obstruction probe for the obstructed profile. It measures the
+            // game's own arm plus the UNDERLYING profile's desired offset, never
+            // the currently applied one - probing the applied offset would make
+            // the profile release itself and oscillate against the wall.
+            if (IsObstructedProfileConfigured()
+                && UnderlyingPlayerSettings
+                && (LastCameraProfile == CameraProfile::Gameplay
+                    || LastCameraProfile == CameraProfile::Combat
+                    || LastCameraProfile == CameraProfile::Obstructed)
+                && springArm
+                && springArm->bDoCollisionTest) {
+                bool obstructedNow = armCollisionFixed();
+                if (!obstructedNow && UnderlyingPlayerSettings->DistanceOffset != 0.0f) {
+                    const float desiredOffset = std::clamp(
+                        baseDistance + UnderlyingPlayerSettings->DistanceOffset,
+                        MinCameraDistance,
+                        MaxCameraDistance
+                    ) - baseDistance;
+                    if (desiredOffset > 0.0f) {
+                        probedOffset = desiredOffset;
+                        probedBlocked = TraceCameraOffset(
+                            params.ViewLocation,
+                            forward,
+                            desiredOffset,
+                            springArm,
+                            PlayerCameraManager->ViewTarget.Target,
+                            &probedBlockedLocation
+                        );
+                        obstructedNow = probedBlocked;
+                    }
+                }
+                if (obstructedNow)
+                    LastObstructedTick = GetTickCount64();
+            }
+
             // A zero configured offset must never move the camera; without this
             // guard the clamp would manufacture an offset (and a per-frame
             // collision sweep) whenever the game's own arm length is outside
@@ -654,16 +797,329 @@ namespace Camera
                 : static_cast<double>(Screen::NativeAspect);
             const double halfViewHeight = halfViewWidth / aspectRatio;
 
-            params.NewViewLocation = ApplyCollisionAwareDistance(
-                    params.ViewLocation,
-                    forward,
-                    distanceOffset,
-                    springArm,
-                    PlayerCameraManager->ViewTarget.Target
-                )
+            // Collision-aware application of the distance offset, reusing the
+            // probe's results where the offsets coincide (the steady state).
+            SDK::FVector adjustedLocation = params.ViewLocation
+                - (forward * static_cast<double>(distanceOffset));
+            if (distanceOffset > 0.0f && springArm && springArm->bDoCollisionTest) {
+                if (armCollisionFixed()) {
+                    adjustedLocation = params.ViewLocation;
+                }
+                else if (distanceOffset == probedOffset) {
+                    if (probedBlocked)
+                        adjustedLocation = probedBlockedLocation;
+                }
+                else {
+                    SDK::FVector blockedLocation{};
+                    if (TraceCameraOffset(
+                            params.ViewLocation,
+                            forward,
+                            distanceOffset,
+                            springArm,
+                            PlayerCameraManager->ViewTarget.Target,
+                            &blockedLocation
+                        ))
+                        adjustedLocation = blockedLocation;
+                }
+            }
+
+            params.NewViewLocation = adjustedLocation
                 + (right * (static_cast<double>(settings->HorizontalOffset) * halfViewWidth))
                 + (up * (static_cast<double>(settings->VerticalOffset) * halfViewHeight));
             params.NewFOV = adjustedFOV;
+        }
+
+        // Logs a material chain down to its base material, with every override
+        // parameter per level - used once per gauge family to compare the
+        // working buddy chain against the broken enemy chain.
+        void LogMaterialChain(std::string_view label, const SDK::UObject* resource)
+        {
+            std::string chain;
+            const auto* materialInstanceClass = SDK::UMaterialInstance::StaticClass();
+            const SDK::UObject* node = resource;
+            for (int depth = 0; node && depth < 5; ++depth) {
+                if (node->IsA(materialInstanceClass)) {
+                    const auto* instance = static_cast<const SDK::UMaterialInstance*>(node);
+                    std::string parameters;
+                    for (const auto& scalar : instance->ScalarParameterValues)
+                        parameters += std::format("{}={:.3f} ", scalar.ParameterInfo.Name.ToString(), scalar.ParameterValue);
+                    for (const auto& vector : instance->VectorParameterValues)
+                        parameters += std::format(
+                            "{}=({:.2f},{:.2f},{:.2f},{:.2f}) ",
+                            vector.ParameterInfo.Name.ToString(),
+                            vector.ParameterValue.R,
+                            vector.ParameterValue.G,
+                            vector.ParameterValue.B,
+                            vector.ParameterValue.A
+                        );
+                    for (const auto& texture : instance->TextureParameterValues)
+                        parameters += std::format(
+                            "{}={} ",
+                            texture.ParameterInfo.Name.ToString(),
+                            texture.ParameterValue ? texture.ParameterValue->GetName() : "NULL"
+                        );
+                    chain += std::format("[{} ({}): {}] -> ", node->GetName(), node->Class->GetName(), parameters);
+                    node = instance->Parent;
+                }
+                else {
+                    chain += std::format("[{} ({})]", node->GetName(), node->Class->GetName());
+                    break;
+                }
+            }
+            LOG_INFO("Enemy Gauge Fix: {} chain: {}", label, chain);
+        }
+
+        bool IsSwapTargetGauge(const SDK::UObject* object)
+        {
+            return object->IsA(EnemyHealthGaugeClassName)
+                || object->IsA(BossHealthGaugeClassName);
+        }
+
+
+        void CaptureGaugeDonor(const SDK::UObject* object)
+        {
+            if (IsUsableObjectOfClass(GaugeDonorMaterial, GaugeDonorMaterialIndex, SDK::UMaterialInterface::StaticClass()))
+                return;
+
+            const auto* widget = static_cast<const SDK::UAibouHudHealthWidget*>(object);
+            auto* gauge = widget->Gauge;
+            auto* resource = gauge ? gauge->Brush.ResourceObject : nullptr;
+            if (!resource)
+                return;
+
+            // At construct the brush still holds the material asset; after the
+            // first update it holds the dynamic instance, whose parent is the
+            // asset we want. Brushes can also hold plain textures - only a
+            // material is a usable donor.
+            SDK::UObject* donor = resource;
+            if (resource->IsA(SDK::UMaterialInstanceDynamic::StaticClass()))
+                donor = static_cast<SDK::UMaterialInstanceDynamic*>(resource)->Parent;
+            if (!donor || !donor->IsA(SDK::UMaterialInterface::StaticClass()))
+                return;
+
+            GaugeDonorMaterial = static_cast<SDK::UMaterialInterface*>(donor);
+            GaugeDonorMaterialIndex = GaugeDonorMaterial->Index;
+
+            LOG_INFO("Enemy Gauge Fix: Captured donor material {}.", GaugeDonorMaterial->GetName());
+            LogMaterialChain("buddy (working)", GaugeDonorMaterial);
+        }
+
+        struct GaugeSwapStyle
+        {
+            SDK::FLinearColor Body;
+            SDK::FLinearColor Diff;
+            SDK::FLinearColor NoiseBase;
+            SDK::FLinearColor NoiseSecondary;
+            float ScaleX;
+            float ScaleY;
+        };
+
+        void RegisterSwappedGauge(SDK::UMaterialInstanceDynamic* material, const SDK::FLinearColor& diffColor)
+        {
+            for (int i = 0; i < SwappedGaugeCount; ++i) {
+                if (SwappedGauges[i].Material == material)
+                    return;
+            }
+
+            if (SwappedGaugeCount >= static_cast<int>(std::size(SwappedGauges))) {
+                // Compact dead entries (gauges are transient widgets).
+                int alive = 0;
+                for (int i = 0; i < SwappedGaugeCount; ++i) {
+                    if (IsUsableObject(SwappedGauges[i].Material, SwappedGauges[i].Index))
+                        SwappedGauges[alive++] = SwappedGauges[i];
+                }
+                SwappedGaugeCount = alive;
+                if (SwappedGaugeCount >= static_cast<int>(std::size(SwappedGauges)))
+                    return;
+            }
+
+            SwappedGauges[SwappedGaugeCount++] = {material, material->Index, 0.0f, -1.0f, false, diffColor};
+        }
+
+        // Keeps the preview baseline in sync when the game applies real damage.
+        void UpdateRegisteredGaugeFill(SDK::UImage* gauge, float fill)
+        {
+            auto* resource = gauge ? gauge->Brush.ResourceObject : nullptr;
+            if (!resource)
+                return;
+            for (int i = 0; i < SwappedGaugeCount; ++i) {
+                if (SwappedGauges[i].Material == resource) {
+                    SwappedGauges[i].GameFillrate = fill;
+                    return;
+                }
+            }
+        }
+
+        // The game keeps writing its damage prediction (aiming with the bow)
+        // to PredictionRatio, which the donor graph does not know. Render the
+        // preview through the donor's diff layer instead: drop the solid fill
+        // to the post-hit value and show the would-be loss as a full-height
+        // bright segment. Called from the input poll.
+        void UpdateGaugePredictions()
+        {
+            if (!Config::FixEnemyGauge || SwappedGaugeCount == 0)
+                return;
+
+            for (int i = 0; i < SwappedGaugeCount; ++i) {
+                auto& entry = SwappedGauges[i];
+                if (!IsUsableObject(entry.Material, entry.Index))
+                    continue;
+
+                const float prediction = entry.Material->K2_GetScalarParameterValue(PredictionRatioParamName);
+                if (prediction <= 0.0f) {
+                    if (entry.PreviewActive) {
+                        entry.PreviewActive = false;
+                        entry.LastPrediction = 0.0f;
+                        entry.Material->SetScalarParameterValue(FillrateParamName, entry.GameFillrate);
+                        entry.Material->SetScalarParameterValue(DiffFillrateParamName, entry.GameFillrate);
+                        entry.Material->SetVectorParameterValue(DiffGaugeBodyColorParamName, entry.DiffColor);
+                    }
+                    else {
+                        // Track the authoritative fill while not previewing.
+                        entry.GameFillrate = entry.Material->K2_GetScalarParameterValue(FillrateParamName);
+                    }
+                    continue;
+                }
+
+                if (entry.PreviewActive && prediction == entry.LastPrediction)
+                    continue;
+                entry.LastPrediction = prediction;
+                entry.PreviewActive = true;
+                if (entry.GameFillrate < 0.0f)
+                    entry.GameFillrate = entry.Material->K2_GetScalarParameterValue(FillrateParamName);
+
+                const float previewFill = entry.GameFillrate - prediction > 0.0f
+                    ? entry.GameFillrate - prediction
+                    : 0.0f;
+                entry.Material->SetVectorParameterValue(DiffGaugeBodyColorParamName, SDK::FLinearColor{1.0f, 0.90f, 0.35f, 1.0f});
+                entry.Material->SetScalarParameterValue(DiffFillrateParamName, entry.GameFillrate);
+                entry.Material->SetScalarParameterValue(FillrateParamName, previewFill);
+            }
+        }
+
+        // The enemy status gauge materials map their fill through view
+        // coordinates and break above ~2560x1440 (the fill shrinks, shifts,
+        // or vanishes - a game bug). Re-base those gauges onto the
+        // resolution-safe material of the buddy gauge; when the swap happens
+        // at construct time, the game builds its dynamic instance on top of
+        // the donor and drives all parameters itself.
+        void SwapGaugeMaterial(
+            SDK::UObject* object,
+            SDK::UImage* gauge,
+            const GaugeSwapStyle& style,
+            bool applyValues,
+            float fillRate,
+            float diffFillRate)
+        {
+            // The original material is healthy at common resolutions.
+            if (Screen::ResX <= 2560 && Screen::ResY <= 1440)
+                return;
+            if (!IsUsableObjectOfClass(GaugeDonorMaterial, GaugeDonorMaterialIndex, SDK::UMaterialInterface::StaticClass()))
+                return;
+            if (!gauge)
+                return;
+
+            // Once swapped, the widget's own update events fetch the brush
+            // instance via GetDynamicMaterial and drive Fillrate/DiffFillrate
+            // themselves - no mirroring wanted (it would stomp the game's
+            // easing logic). Style (colors, fit) is reapplied every time so
+            // the INI values remain F5-tunable.
+            auto* resource = gauge->Brush.ResourceObject;
+            const bool alreadySwapped = resource
+                && resource->IsA(SDK::UMaterialInstanceDynamic::StaticClass())
+                && static_cast<SDK::UMaterialInstanceDynamic*>(resource)->Parent == GaugeDonorMaterial;
+
+            SDK::UMaterialInstanceDynamic* material = nullptr;
+            if (alreadySwapped) {
+                material = static_cast<SDK::UMaterialInstanceDynamic*>(resource);
+            }
+            else {
+                // One-shot comparison log of the broken original chain before
+                // it is replaced.
+                static bool originalChainLogged = false;
+                if (!originalChainLogged && resource) {
+                    originalChainLogged = true;
+                    LogMaterialChain("enemy (broken, pre-swap)", resource);
+                }
+
+                gauge->SetBrushFromMaterial(GaugeDonorMaterial);
+                material = gauge->GetDynamicMaterial();
+                if (!material)
+                    return;
+
+                // Only a swap that happens mid-update (gauge existed before
+                // the donor was captured) seeds the current values; from the
+                // next update on the game drives them.
+                if (applyValues) {
+                    material->SetScalarParameterValue(FillrateParamName, fillRate);
+                    material->SetScalarParameterValue(DiffFillrateParamName, diffFillRate);
+                }
+
+                static SDK::FName loggedClasses[8]{};
+                static int loggedCount = 0;
+                const SDK::FName className = object->Class->Name;
+                bool seen = false;
+                for (int i = 0; i < loggedCount; ++i) {
+                    if (loggedClasses[i] == className) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) {
+                    if (loggedCount < 8)
+                        loggedClasses[loggedCount++] = className;
+                    LOG_INFO(
+                        "Enemy Gauge Fix: Swapped gauge material of {} ({}).",
+                        object->GetName(),
+                        object->Class->GetName()
+                    );
+                }
+            }
+
+            RegisterSwappedGauge(material, style.Diff);
+
+            // Recolor: the donor renders the buddy blue. Confirmed parameter
+            // set of MIF_UI_HUD_BuddyHealthGauge_01: GaugeBodyColor (the blue
+            // body), DiffGaugeBodyColor (damage diff), and two noise overlay
+            // colors. The noise layers multiply into the fill - zeroing them
+            // blacks the bar out - so they keep their original brightness and
+            // alpha, only tinted toward the target color.
+            material->SetVectorParameterValue(GaugeBodyColorParamName, style.Body);
+            material->SetVectorParameterValue(DiffGaugeBodyColorParamName, style.Diff);
+            material->SetVectorParameterValue(NoiseBaseColorParamName, style.NoiseBase);
+            material->SetVectorParameterValue(NoiseSecondaryColorParamName, style.NoiseSecondary);
+
+            // Fit: squeeze the fill visual into the gauge frame; tunable via
+            // the INI and reapplied on every update for live F5 tuning.
+            gauge->SetRenderTransformPivot(SDK::FVector2D(0.5, 0.5));
+            gauge->SetRenderScale(SDK::FVector2D(
+                static_cast<double>(style.ScaleX),
+                static_cast<double>(style.ScaleY)
+            ));
+        }
+
+        GaugeSwapStyle HealthGaugeStyle(bool isBossGauge)
+        {
+            return {
+                .Body = {0.78f, 0.09f, 0.07f, 1.0f},
+                .Diff = {1.0f, 0.30f, 0.23f, 1.0f},
+                .NoiseBase = {0.29f, 0.10f, 0.08f, 0.30f},
+                .NoiseSecondary = {0.20f, 0.08f, 0.06f, 0.40f},
+                .ScaleX = isBossGauge ? Config::BossFillScaleX.Get() : Config::GaugeFillScaleX.Get(),
+                .ScaleY = isBossGauge ? Config::BossFillScaleY.Get() : Config::GaugeFillScaleY.Get(),
+            };
+        }
+
+        GaugeSwapStyle StaggerGaugeStyle()
+        {
+            return {
+                .Body = {0.82f, 0.60f, 0.07f, 1.0f},
+                .Diff = {1.0f, 0.85f, 0.30f, 1.0f},
+                .NoiseBase = {0.30f, 0.24f, 0.06f, 0.30f},
+                .NoiseSecondary = {0.22f, 0.18f, 0.05f, 0.40f},
+                .ScaleX = Config::StaggerFillScaleX.Get(),
+                .ScaleY = Config::StaggerFillScaleY.Get(),
+            };
         }
 
         void HookedProcessEvent(const SDK::UObject* context, SDK::UFunction* function, void* params)
@@ -694,6 +1150,78 @@ namespace Camera
             }
 
             ProcessEventHook.original<ProcessEventFn>()(context, function, params);
+
+            // After the widget's own Construct logic so the swap wins. A swap
+            // at construct time lets the game build its dynamic material on
+            // top of the donor and drive every parameter itself.
+            if (context && function
+                && function->Name == WidgetConstructName
+                && Config::FixEnemyGauge) {
+                if (context->IsA(HealthWidgetClassName)) {
+                    if (context->IsA(BuddyHealthGaugeClassName)) {
+                        CaptureGaugeDonor(context);
+                    }
+                    else if (IsSwapTargetGauge(context)) {
+                        auto* widget = static_cast<SDK::UAibouHudHealthWidget*>(const_cast<SDK::UObject*>(context));
+                        SwapGaugeMaterial(
+                            widget,
+                            widget->Gauge,
+                            HealthGaugeStyle(context->IsA(BossHealthGaugeClassName)),
+                            false, 0.0f, 0.0f
+                        );
+                    }
+                }
+                else if (context->IsA(StaggerWidgetClassName)) {
+                    auto* widget = static_cast<SDK::UAibouStatusStaggerGaugeWidget*>(const_cast<SDK::UObject*>(context));
+                    SwapGaugeMaterial(widget, widget->Gauge, StaggerGaugeStyle(), false, 0.0f, 0.0f);
+                }
+            }
+
+            if (context && function
+                && params
+                && Config::FixEnemyGauge) {
+                struct UpdateParams
+                {
+                    float NormalizedOldValue;
+                    float NormalizedNewValue;
+                    bool FlagA;
+                    bool FlagB;
+                };
+
+                if (function->Name == HealthUpdateEventName
+                    && context->IsA(HealthWidgetClassName)) {
+                    if (context->IsA(BuddyHealthGaugeClassName)) {
+                        CaptureGaugeDonor(context);
+                    }
+                    else if (IsSwapTargetGauge(context)) {
+                        const auto* update = static_cast<const UpdateParams*>(params);
+                        auto* widget = static_cast<SDK::UAibouHudHealthWidget*>(const_cast<SDK::UObject*>(context));
+                        SwapGaugeMaterial(
+                            widget,
+                            widget->Gauge,
+                            HealthGaugeStyle(context->IsA(BossHealthGaugeClassName)),
+                            true,
+                            update->NormalizedNewValue,
+                            update->NormalizedOldValue
+                        );
+                        UpdateRegisteredGaugeFill(widget->Gauge, update->NormalizedNewValue);
+                    }
+                }
+                else if (function->Name == StaggerUpdateEventName
+                    && context->IsA(StaggerWidgetClassName)) {
+                    const auto* update = static_cast<const UpdateParams*>(params);
+                    auto* widget = static_cast<SDK::UAibouStatusStaggerGaugeWidget*>(const_cast<SDK::UObject*>(context));
+                    SwapGaugeMaterial(
+                        widget,
+                        widget->Gauge,
+                        StaggerGaugeStyle(),
+                        true,
+                        update->NormalizedNewValue,
+                        update->NormalizedOldValue
+                    );
+                    UpdateRegisteredGaugeFill(widget->Gauge, update->NormalizedNewValue);
+                }
+            }
 
             if (context == CameraModifier && function == BlueprintModifyCameraFunction && params)
                 ApplyModifierOutput(*static_cast<BlueprintModifyCameraParams*>(params));
@@ -734,15 +1262,39 @@ namespace Camera
             KuRadialBlurStartName = SDK::BasicFilesImplUtils::StringToName(L"EV_PER_Start_Blur");
             FinisherBlurClassName = SDK::UFXC_ACT_PLY001_InConcentration_01_C::StaticName();
             FinisherBlurStartName = SDK::BasicFilesImplUtils::StringToName(L"EV_PER_Start");
+            WidgetConstructName = SDK::BasicFilesImplUtils::StringToName(L"Construct");
+            HealthWidgetClassName = SDK::UAibouHudHealthWidget::StaticName();
+            HealthUpdateEventName = SDK::BasicFilesImplUtils::StringToName(L"OnUpdateHealthValue");
+            BuddyHealthGaugeClassName = SDK::BasicFilesImplUtils::StringToName(L"WBP_BuddyHealthGauge_C");
+            EnemyHealthGaugeClassName = SDK::BasicFilesImplUtils::StringToName(L"WBP_EnemyHealthGauge_C");
+            BossHealthGaugeClassName = SDK::UWBP_BossHealthGauge_C::StaticName();
+            StaggerWidgetClassName = SDK::UAibouStatusStaggerGaugeWidget::StaticName();
+            StaggerUpdateEventName = SDK::BasicFilesImplUtils::StringToName(L"OnUpdateStaggerValue");
+            FillrateParamName = SDK::BasicFilesImplUtils::StringToName(L"Fillrate");
+            DiffFillrateParamName = SDK::BasicFilesImplUtils::StringToName(L"DiffFillrate");
+            DiffGaugeBodyColorParamName = SDK::BasicFilesImplUtils::StringToName(L"DiffGaugeBodyColor");
+            GaugeBodyColorParamName = SDK::BasicFilesImplUtils::StringToName(L"GaugeBodyColor");
+            NoiseBaseColorParamName = SDK::BasicFilesImplUtils::StringToName(L"NoiseBaseColor");
+            NoiseSecondaryColorParamName = SDK::BasicFilesImplUtils::StringToName(L"NoiseSecondaryColor");
+            PredictionRatioParamName = SDK::BasicFilesImplUtils::StringToName(L"PredictionRatio");
 
             EffectNamesResolved = !KuRadialBlurClassName.IsNone()
                 && !KuRadialBlurStartName.IsNone()
                 && !FinisherBlurClassName.IsNone()
-                && !FinisherBlurStartName.IsNone();
+                && !FinisherBlurStartName.IsNone()
+                && !WidgetConstructName.IsNone()
+                && !HealthWidgetClassName.IsNone()
+                && !HealthUpdateEventName.IsNone()
+                && !BuddyHealthGaugeClassName.IsNone()
+                && !EnemyHealthGaugeClassName.IsNone()
+                && !BossHealthGaugeClassName.IsNone()
+                && !FillrateParamName.IsNone()
+                && !DiffFillrateParamName.IsNone()
+                && !DiffGaugeBodyColorParamName.IsNone();
             if (EffectNamesResolved)
-                LOG_INFO("Camera Effects: Blur suppression event names resolved.");
+                LOG_INFO("Camera Effects: Event match names resolved.");
             else
-                LOG_WARN("Camera Effects: Blur suppression event names were not resolved; retrying.");
+                LOG_WARN("Camera Effects: Event match names were not resolved; retrying.");
         }
 
         bool BeginFreezeSlomo(SDK::UAibouSlomoSubsystem* subsystem, SDK::FAibouSlomoHandle& handle)
@@ -911,14 +1463,6 @@ namespace Camera
             );
         }
 
-        bool SettingsDiffer(const Settings& left, const Settings& right)
-        {
-            return left.FOVOffset != right.FOVOffset
-                || left.DistanceOffset != right.DistanceOffset
-                || left.HorizontalOffset != right.HorizontalOffset
-                || left.VerticalOffset != right.VerticalOffset;
-        }
-
         void LoadSettingsFromConfig(std::string_view reason)
         {
             InitialSettings = {
@@ -946,6 +1490,15 @@ namespace Camera
             VehicleSettings = InitialVehicleSettings;
             InitialVehicleUseGameplayValues = Config::VehicleUseGameplayValues.Get();
             VehicleUseGameplayValues = InitialVehicleUseGameplayValues;
+            InitialObstructedSettings = {
+                .FOVOffset = Config::ObstructedFOVOffset.Get(),
+                .DistanceOffset = Config::ObstructedDistanceOffset.Get(),
+                .HorizontalOffset = Config::ObstructedHorizontalOffset.Get(),
+                .VerticalOffset = Config::ObstructedVerticalOffset.Get(),
+            };
+            ObstructedSettings = InitialObstructedSettings;
+            InitialObstructedUseGameplayValues = Config::ObstructedUseGameplayValues.Get();
+            ObstructedUseGameplayValues = InitialObstructedUseGameplayValues;
             InitialKuAttackSettings = {
                 .FOVOffset = Config::KuAttackFOVOffset.Get(),
                 .DistanceOffset = Config::KuAttackDistanceOffset.Get(),
@@ -966,6 +1519,8 @@ namespace Camera
             FinisherUseGameplayValues = InitialFinisherUseGameplayValues;
             LastCameraProfile = CameraProfile::None;
             BlendInitialized = false;
+            BlendPaceObstructed = false;
+            LastObstructedTick = 0;
 
             if (!Config::AdjustCamera) {
                 LOG_INFO("Camera Adjustments ({}): Disabled.", reason);
@@ -985,6 +1540,13 @@ namespace Camera
             }
             else {
                 LogProfileSettings("Vehicle", VehicleSettings, VehicleUseGameplayValues, reason);
+            }
+
+            if (!Config::AdjustObstructedCamera) {
+                LOG_INFO("Obstructed Camera Adjustments: Disabled.");
+            }
+            else {
+                LogProfileSettings("Obstructed", ObstructedSettings, ObstructedUseGameplayValues, reason);
             }
 
             if (!Config::AdjustKuAttackCamera) {
@@ -1032,17 +1594,15 @@ namespace Camera
 
         void SaveRuntimeSettings()
         {
-            if (!Config::SaveCameraSettings(
-                    ToConfigValues(RuntimeSettings),
-                    CombatUseGameplayValues,
-                    ToConfigValues(CombatSettings),
-                    VehicleUseGameplayValues,
-                    ToConfigValues(VehicleSettings),
-                    KuAttackUseGameplayValues,
-                    ToConfigValues(KuAttackSettings),
-                    FinisherUseGameplayValues,
-                    ToConfigValues(FinisherSettings)
-                ))
+            const Config::CameraSaveState state{
+                .Gameplay = ToConfigValues(RuntimeSettings),
+                .Combat = {ToConfigValues(CombatSettings), CombatUseGameplayValues},
+                .Vehicle = {ToConfigValues(VehicleSettings), VehicleUseGameplayValues},
+                .Obstructed = {ToConfigValues(ObstructedSettings), ObstructedUseGameplayValues},
+                .KuAttack = {ToConfigValues(KuAttackSettings), KuAttackUseGameplayValues},
+                .Finisher = {ToConfigValues(FinisherSettings), FinisherUseGameplayValues},
+            };
+            if (!Config::SaveCameraSettings(state))
                 return;
 
             InitialSettings = RuntimeSettings;
@@ -1050,6 +1610,8 @@ namespace Camera
             InitialCombatUseGameplayValues = CombatUseGameplayValues;
             InitialVehicleSettings = VehicleSettings;
             InitialVehicleUseGameplayValues = VehicleUseGameplayValues;
+            InitialObstructedSettings = ObstructedSettings;
+            InitialObstructedUseGameplayValues = ObstructedUseGameplayValues;
             InitialKuAttackSettings = KuAttackSettings;
             InitialKuAttackUseGameplayValues = KuAttackUseGameplayValues;
             InitialFinisherSettings = FinisherSettings;
@@ -1180,14 +1742,14 @@ namespace Camera
             const bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
             const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
 
-            // The vehicle profile takes its position offsets from Shift+Arrow
-            // keys: Windows suppresses Shift+Numpad through the legacy NumLock
-            // translation, so the numpad combination cannot be polled reliably.
-            const bool vehicleModifier = shiftDown && !controlDown && !altDown;
-            const bool effDecreaseHorizontal = decreaseHorizontal || (vehicleModifier && arrowLeft);
-            const bool effIncreaseHorizontal = increaseHorizontal || (vehicleModifier && arrowRight);
-            const bool effDecreaseVertical = decreaseVertical || (vehicleModifier && arrowDown);
-            const bool effIncreaseVertical = increaseVertical || (vehicleModifier && arrowUp);
+            // The Shift-based profiles take their position offsets from the
+            // arrow keys: Windows suppresses Shift+Numpad through the legacy
+            // NumLock translation, so that combination cannot be polled reliably.
+            const bool shiftProfileModifier = shiftDown && !altDown;
+            const bool effDecreaseHorizontal = decreaseHorizontal || (shiftProfileModifier && arrowLeft);
+            const bool effIncreaseHorizontal = increaseHorizontal || (shiftProfileModifier && arrowRight);
+            const bool effDecreaseVertical = decreaseVertical || (shiftProfileModifier && arrowDown);
+            const bool effIncreaseVertical = increaseVertical || (shiftProfileModifier && arrowUp);
             const bool hasEffectiveAdjustment = decreaseFOV || increaseFOV
                 || decreaseDistance || increaseDistance
                 || effDecreaseHorizontal || effIncreaseHorizontal
@@ -1199,8 +1761,8 @@ namespace Camera
             if (!reset && !hasEffectiveAdjustment)
                 return false;
 
-            if (shiftDown && (controlDown || altDown)) {
-                LOG_WARN("Camera Adjustments: Shift cannot be combined with Ctrl or Alt; hotkey ignored.");
+            if (shiftDown && altDown) {
+                LOG_WARN("Camera Adjustments: Shift cannot be combined with Alt; hotkey ignored.");
                 return false;
             }
 
@@ -1210,9 +1772,38 @@ namespace Camera
             const bool* initialUseGameplayValues = nullptr;
             std::string_view profile = "Gameplay";
 
+            // The warning is reserved for deliberate F-key presses; arrows stay
+            // silent because they are plausible menu input.
+            const bool deliberateKey = reset || decreaseFOV || increaseFOV
+                || decreaseDistance || increaseDistance;
+
+            if (shiftDown && controlDown) {
+                if (!Config::AdjustObstructedCamera) {
+                    if (deliberateKey)
+                        LOG_WARN("Obstructed Camera Adjustments: Disabled in the INI; hotkey ignored.");
+                    return false;
+                }
+                settings = &ObstructedSettings;
+                initialSettings = &InitialObstructedSettings;
+                useGameplayValues = &ObstructedUseGameplayValues;
+                initialUseGameplayValues = &InitialObstructedUseGameplayValues;
+                profile = "Obstructed";
+            }
+            else if (shiftDown) {
+                if (!Config::AdjustVehicleCamera) {
+                    if (deliberateKey)
+                        LOG_WARN("Vehicle Camera Adjustments: Disabled in the INI; hotkey ignored.");
+                    return false;
+                }
+                settings = &VehicleSettings;
+                initialSettings = &InitialVehicleSettings;
+                useGameplayValues = &VehicleUseGameplayValues;
+                initialUseGameplayValues = &InitialVehicleUseGameplayValues;
+                profile = "Vehicle";
+            }
             // Ctrl+Alt is also what AltGr reports on many layouts, which makes
             // the combat profile reachable with a single modifier key.
-            if (controlDown && altDown) {
+            else if (controlDown && altDown) {
                 if (!Config::AdjustCombatCamera) {
                     LOG_WARN("Combat Camera Adjustments: Disabled in the INI; hotkey ignored.");
                     return false;
@@ -1236,20 +1827,6 @@ namespace Camera
                 useGameplayValues = &FinisherUseGameplayValues;
                 initialUseGameplayValues = &InitialFinisherUseGameplayValues;
                 profile = "Finisher";
-            }
-            else if (shiftDown) {
-                if (!Config::AdjustVehicleCamera) {
-                    // Arrows stay silent (they are plausible menu input); only
-                    // a deliberate Shift+F-key press earns the warning.
-                    if (reset || decreaseFOV || increaseFOV || decreaseDistance || increaseDistance)
-                        LOG_WARN("Vehicle Camera Adjustments: Disabled in the INI; hotkey ignored.");
-                    return false;
-                }
-                settings = &VehicleSettings;
-                initialSettings = &InitialVehicleSettings;
-                useGameplayValues = &VehicleUseGameplayValues;
-                initialUseGameplayValues = &InitialVehicleUseGameplayValues;
-                profile = "Vehicle";
             }
 
             const Settings previousSettings = *settings;
@@ -1290,8 +1867,8 @@ namespace Camera
                 || (useGameplayValues && *useGameplayValues != previousUseGameplayValues);
             if (changed) {
                 // Hotkey edits must read as instant; only the automatic
-                // combat/exploration transition is eased.
-                if (profile == "Gameplay" || profile == "Combat")
+                // profile transitions are eased.
+                if (profile == "Gameplay" || profile == "Combat" || profile == "Obstructed")
                     BlendInitialized = false;
 
                 if (profile == "Gameplay")
@@ -1303,6 +1880,8 @@ namespace Camera
                     LOG_INFO("Camera Adjustments: The combat profile is on screen; hold Ctrl+Alt (AltGr) to adjust it.");
                 else if (profile == "Gameplay" && LastCameraProfile == CameraProfile::Vehicle && !VehicleUseGameplayValues)
                     LOG_INFO("Camera Adjustments: The vehicle profile is on screen; hold Shift to adjust it.");
+                else if (profile == "Gameplay" && LastCameraProfile == CameraProfile::Obstructed)
+                    LOG_INFO("Camera Adjustments: The obstructed profile is on screen; hold Ctrl+Shift to adjust it.");
             }
             return changed;
         }
@@ -1431,7 +2010,8 @@ namespace Camera
         if (!Initialized)
             Init();
 
-        if (Config::DisableKuAttackRadialBlur || Config::DisableFinisherConcentrationBlur) {
+        if (Config::DisableKuAttackRadialBlur || Config::DisableFinisherConcentrationBlur
+            || Config::FixEnemyGauge) {
             EnsureProcessEventHook();
             ResolveCameraEffectNames();
         }
@@ -1446,6 +2026,7 @@ namespace Camera
         const bool gameWindowForeground = IsGameWindowForeground();
         HandleConfigHotkeys(gameWindowForeground);
         UpdateVehicleInteriorState();
+        UpdateGaugePredictions();
 
         if (!Config::AdjustCamera) {
             ClearHotkeyState();
