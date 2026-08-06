@@ -102,6 +102,15 @@ F12 adds a removable `0.0001x` entry to the game's native slow-motion stack. Thi
 - `[Enemy Gauge Fix]` controls the enemy status bar repair. It only applies above 2560x1440; lower resolutions keep the original look.
 - `FillScaleX/Y`, `BossFillScaleX/Y`, and `StaggerFillScaleX/Y` fine-tune how the rebuilt fill sits inside each bar frame. Change a value and press F5; the next hit on an enemy applies it.
 
+## Antivirus false positives
+Windows Defender may flag `BeastOfReincarnationFix.asi` with a generic machine-learning verdict such as `Trojan:Win32/Wacatac.H!ml`. This is a **false positive**: the plugin is an unsigned DLL that hooks game functions and polls hotkeys — behavior that heuristic scanners commonly misclassify. The full source code is available in this repository and every release can be built from it.
+
+If your antivirus quarantines the file:
+1. Open **Windows Security → Virus & threat protection → Protection history**, select the detection and choose **Restore** / **Allow**.
+2. Add the game's binaries folder to the exclusions (**Virus & threat protection settings → Exclusions**) so future launches are not blocked.
+
+Each release is also submitted to Microsoft as a false positive so that Defender stops flagging it after a definition update.
+
 ## Compatibility
 This plugin replaces the separate `SUWSF` aspect-ratio patch and UE4SS `UltrawideUI` camera script. Remove `SUWSF.asi`, `SUWSF.ini`, and `ue4ss\Mods\UltrawideUI` before using this fix. A proxy DLL such as `winmm.dll` that was installed only for that package should also be removed; the release includes its own `dsound.dll` ASI loader.
 
