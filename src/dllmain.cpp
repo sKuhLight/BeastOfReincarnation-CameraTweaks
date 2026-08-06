@@ -187,6 +187,28 @@ void HUD()
         
         LOG_DEBUG("HUD: Movies: Fixed stretched video playback.");
     });
+
+    // Fix gauges
+    MAKE_MIDHOOK(EnemyStatus_sh, "HUD: Enemy Status", "48 8B ?? E8 ?? ?? ?? ?? 48 8D ?? ?? 48 8B ?? ?? ?? ?? ?? 48 8B ?? ?? ?? ?? ?? 48 8B ?? 48 ?? ?? ?? E8 ?? ?? ?? ?? ?? 33 ??", 0, [](SafetyHookContext& ctx) {
+        if (!Config::FixHUD) return;
+
+        auto obj = reinterpret_cast<SDK::UObject*>(ctx.rcx);
+        if (!obj->Class || !obj->Class->Class) return;
+
+        auto* status = static_cast<SDK::UAibouHudEnemyStatus*>(obj);
+
+        if (status && status->EnemyHealthGauge && status->EnemyStatusStaggerGauge && status->EnemyHealthGauge->Gauge && status->EnemyStatusStaggerGauge->Gauge) {
+            auto* healthSlot = static_cast<SDK::UCanvasPanelSlot*>(status->EnemyHealthGauge->Gauge->Slot);
+            auto* staggerSlot = static_cast<SDK::UCanvasPanelSlot*>(status->EnemyStatusStaggerGauge->Gauge->Slot);
+
+            float scale = -16.0f;
+            if (Screen::AspectRatio > Screen::NativeAspect)
+                scale = -16.0f * Screen::AspectMultiplier;
+
+            healthSlot->SetOffsets(SDK::FMargin(scale, scale, scale, scale));
+            staggerSlot->SetOffsets(SDK::FMargin(scale, scale - -16.0f, scale, scale - -16.0f));
+        }
+    });
 }
 
 void ConstructConsole()
