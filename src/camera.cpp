@@ -4,9 +4,11 @@
 #include "screen.h"
 
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 #include "SDK/BeastOfReincarnation_classes.hpp"
+#include "SDK/CommonUI_classes.hpp"
 #include "SDK/FXC_ACT_Bloom_RingRadialBlur_01_classes.hpp"
 #include "SDK/FXC_ACT_PLY001_InConcentration_01_classes.hpp"
 #include "SDK/UMG_classes.hpp"
@@ -148,6 +150,10 @@ namespace Camera
         SDK::FName BossHealthGaugeClassName{};
         SDK::FName StaggerWidgetClassName{};
         SDK::FName StaggerUpdateEventName{};
+        SDK::FName ConversationItemClassName{};
+        SDK::FName DialogueWidgetClassName{};
+        SDK::FName TelopStartEventName{};
+        SDK::FName DialoguePlayEventName{};
         SDK::FName FillrateParamName{};
         SDK::FName DiffFillrateParamName{};
         SDK::FName DiffGaugeBodyColorParamName{};
@@ -869,6 +875,438 @@ namespace Camera
             LOG_INFO("Enemy Gauge Fix: {} chain: {}", label, chain);
         }
 
+        struct KnownTextStyle
+        {
+            SDK::UClass* StyleClass = nullptr;
+            int Index = -1;
+            float OriginalSize = 0.0f;
+        };
+        KnownTextStyle KnownTextStyles[16]{};
+        int KnownTextStyleCount = 0;
+
+        // The game's text blocks are CommonUI text blocks: when a style class
+        // is assigned, the block re-applies the font from that class's
+        // defaults on every text/style refresh, which stomps a font set
+        // directly on the block. Scaling the size inside the style's class
+        // defaults instead makes every (re-)application come out scaled. The
+        // shipped size is remembered per style class, so repeated calls
+        // cannot compound and scale 1.0 restores the original.
+        void ScaleTextStyleDefaults(SDK::UClass* styleClass, float scale)
+        {
+            auto* styleDefaults = static_cast<SDK::UCommonTextStyle*>(styleClass->ClassDefaultObject);
+            if (!styleDefaults)
+                return;
+
+            float originalSize = styleDefaults->Font.Size;
+            bool known = false;
+            for (int i = 0; i < KnownTextStyleCount; ++i) {
+                if (KnownTextStyles[i].StyleClass == styleClass && KnownTextStyles[i].Index == styleClass->Index) {
+                    originalSize = KnownTextStyles[i].OriginalSize;
+                    known = true;
+                    break;
+                }
+            }
+            if (!known) {
+                if (KnownTextStyleCount >= static_cast<int>(std::size(KnownTextStyles))) {
+                    // Compact entries whose style class has been unloaded.
+                    int alive = 0;
+                    for (int i = 0; i < KnownTextStyleCount; ++i) {
+                        if (IsUsableObject(KnownTextStyles[i].StyleClass, KnownTextStyles[i].Index))
+                            KnownTextStyles[alive++] = KnownTextStyles[i];
+                    }
+                    KnownTextStyleCount = alive;
+                    if (KnownTextStyleCount >= static_cast<int>(std::size(KnownTextStyles)))
+                        return; // fail safe: leave this style at its original size
+                }
+                KnownTextStyles[KnownTextStyleCount++] = {styleClass, styleClass->Index, originalSize};
+                LOG_INFO("Subtitles: Scaling text style {} (font size {:.1f}).", styleClass->GetName(), originalSize);
+            }
+
+            styleDefaults->Font.Size = originalSize * scale;
+        }
+
+        void RestoreKnownTextStyles()
+        {
+            for (int i = 0; i < KnownTextStyleCount; ++i) {
+                if (!IsUsableObject(KnownTextStyles[i].StyleClass, KnownTextStyles[i].Index))
+                    continue;
+                auto* styleDefaults = static_cast<SDK::UCommonTextStyle*>(KnownTextStyles[i].StyleClass->ClassDefaultObject);
+                if (styleDefaults)
+                    styleDefaults->Font.Size = KnownTextStyles[i].OriginalSize;
+            }
+            KnownTextStyleCount = 0;
+        }
+
+        float KnownStyleOriginalSize(SDK::UClass* styleClass)
+        {
+            if (!styleClass)
+                return 0.0f;
+            for (int i = 0; i < KnownTextStyleCount; ++i) {
+                if (KnownTextStyles[i].StyleClass == styleClass && KnownTextStyles[i].Index == styleClass->Index)
+                    return KnownTextStyles[i].OriginalSize;
+            }
+            return 0.0f;
+        }
+
+        // Widgets whose fonts are (or must become) scaled. The dialogue
+        // window receives no per-line ProcessEvent call - the game sets its
+        // text through native functions - so unresolved styles, F5 changes
+        // and the restore to 1.0 can only reach it through a later sweep
+        // over this registry.
+        struct KnownSubtitleWidget
+        {
+            SDK::UWidget* Widget = nullptr;
+            int Index = -1;
+            bool Resolved = false;
+        };
+        KnownSubtitleWidget KnownSubtitleWidgets[16]{};
+        int KnownSubtitleWidgetCount = 0;
+        float AppliedSubtitleScale = 1.0f;
+        ULONGLONG LastSubtitleMaintenance = 0;
+
+        void RegisterSubtitleWidget(SDK::UWidget* widget, bool resolved)
+        {
+            for (int i = 0; i < KnownSubtitleWidgetCount; ++i) {
+                if (KnownSubtitleWidgets[i].Widget == widget && KnownSubtitleWidgets[i].Index == widget->Index) {
+                    KnownSubtitleWidgets[i].Resolved = resolved;
+                    return;
+                }
+            }
+            // Compact on every add so a recycled object slot cannot linger
+            // behind a stale entry (pooled conversation items come and go).
+            int alive = 0;
+            for (int i = 0; i < KnownSubtitleWidgetCount; ++i) {
+                if (IsUsableObject(KnownSubtitleWidgets[i].Widget, KnownSubtitleWidgets[i].Index))
+                    KnownSubtitleWidgets[alive++] = KnownSubtitleWidgets[i];
+            }
+            KnownSubtitleWidgetCount = alive;
+            if (KnownSubtitleWidgetCount >= static_cast<int>(std::size(KnownSubtitleWidgets)))
+                return; // fail safe: the per-event path still covers this widget
+            KnownSubtitleWidgets[KnownSubtitleWidgetCount++] = {widget, widget->Index, resolved};
+        }
+
+        // Scales a text block's font size. Slate re-renders the glyphs at the
+        // new size, so the text stays sharp (a render-transform scale would
+        // just stretch the rasterized output). The original size is remembered
+        // per block so repeated Construct calls cannot compound the scale.
+        // Returns false while the block's font is not resolved yet; the
+        // caller retries on a later event or maintenance sweep.
+        bool ScaleTextBlockFont(SDK::UTextBlock* textBlock, float scale)
+        {
+            struct KnownBlock
+            {
+                SDK::UTextBlock* Block = nullptr;
+                int Index = -1;
+                float OriginalSize = 0.0f;
+            };
+            static KnownBlock knownBlocks[32]{};
+            static int knownCount = 0;
+
+            float originalSize = textBlock->Font.Size;
+            bool known = false;
+            for (int i = 0; i < knownCount; ++i) {
+                if (knownBlocks[i].Block == textBlock && knownBlocks[i].Index == textBlock->Index) {
+                    originalSize = knownBlocks[i].OriginalSize;
+                    known = true;
+                    break;
+                }
+            }
+
+            if (scale == 1.0f && !known)
+                return true; // nothing to restore, nothing to remember
+
+            SDK::UClass* styleClass = nullptr;
+            if (textBlock->IsA(SDK::UCommonTextBlock::StaticClass()))
+                styleClass = static_cast<SDK::UCommonTextBlock*>(textBlock)->Style;
+
+            if (!known) {
+                // Never trust an unresolved font as the original: a default
+                // FSlateFontInfo has no font asset, and pinning its size
+                // would make the text invisible once the real font arrives.
+                if (!textBlock->Font.FontObject || !(originalSize > 0.0f))
+                    return false;
+                // A block first seen after its style class was already
+                // scaled presents the scaled size as its current value; the
+                // class registry still knows the shipped size. Without this,
+                // widgets created while a scale is active compound to
+                // scale^2.
+                if (float knownStyleSize = KnownStyleOriginalSize(styleClass); knownStyleSize > 0.0f)
+                    originalSize = knownStyleSize;
+                // Compact on every add so a recycled object slot cannot
+                // inherit a stale original size.
+                int alive = 0;
+                for (int i = 0; i < knownCount; ++i) {
+                    if (IsUsableObject(knownBlocks[i].Block, knownBlocks[i].Index))
+                        knownBlocks[alive++] = knownBlocks[i];
+                }
+                knownCount = alive;
+                if (knownCount >= static_cast<int>(std::size(knownBlocks)))
+                    return true; // fail safe: leave this block at its original size
+                knownBlocks[knownCount++] = {textBlock, textBlock->Index, originalSize};
+            }
+
+            // A styled CommonUI block re-derives its font from its style
+            // class (stomping SetFont); keep those class defaults scaled
+            // regardless of the block's own Font state.
+            if (styleClass)
+                ScaleTextStyleDefaults(styleClass, scale);
+
+            SDK::FSlateFontInfo font = textBlock->Font;
+            if (!font.FontObject)
+                return false; // never push a font that cannot render
+            if (std::fabs(font.Size - originalSize * scale) < 0.05f)
+                return true; // already at the target size
+            // Unreflected shared-pointer state hides in this padding; the
+            // ProcessEvent parameter copy is destroyed through the real
+            // destructor and must not release references the block still owns.
+            std::memset(font.Pad_30, 0, sizeof(font.Pad_30));
+            font.Size = originalSize * scale;
+            textBlock->SetFont(font);
+            return true;
+        }
+
+        // Builds a style override from a zero-initialized struct and copies
+        // only the reflected fields. A raw copy of the live style would also
+        // duplicate unreflected internals (shared pointers hidden in the
+        // padding of the font and the brushes); ProcessEvent destroys its
+        // parameter copy through the struct's real destructor, which would
+        // release references the original style still owns.
+        void PushRichTextStyleSize(SDK::URichTextBlock* richBlock, const SDK::FTextBlockStyle& resolved, float size)
+        {
+            SDK::FTextBlockStyle style{};
+            style.Font = resolved.Font;
+            std::memset(style.Font.Pad_30, 0, sizeof(style.Font.Pad_30));
+            style.Font.Size = size;
+            style.ColorAndOpacity = resolved.ColorAndOpacity;
+            style.ShadowOffset = resolved.ShadowOffset;
+            style.ShadowColorAndOpacity = resolved.ShadowColorAndOpacity;
+            style.TransformPolicy = resolved.TransformPolicy;
+            style.OverflowPolicy = resolved.OverflowPolicy;
+            richBlock->SetDefaultTextStyle(style);
+        }
+
+        // Rich text blocks (the dialogue and conversation subtitles use
+        // UAibouLocalizeRichTextBlock) ignore the Font property entirely and
+        // resolve their default style from a style table or style class into
+        // DefaultTextStyle. SetDefaultTextStyle with a scaled copy of that
+        // resolved style keeps colors and shadows intact, pushes the change
+        // to the live Slate widget immediately, and wins over later style
+        // re-resolution (the override it installs is the new default source).
+        // Returns false while the block's style is not resolved yet; the
+        // caller retries on a later event or maintenance sweep.
+        bool ScaleRichTextBlockFont(SDK::URichTextBlock* richBlock, float scale)
+        {
+            struct KnownRichBlock
+            {
+                SDK::URichTextBlock* Block = nullptr;
+                int Index = -1;
+                float OriginalSize = 0.0f;
+            };
+            static KnownRichBlock knownBlocks[32]{};
+            static int knownCount = 0;
+
+            const SDK::FTextBlockStyle& resolved = richBlock->DefaultTextStyle;
+
+            float originalSize = resolved.Font.Size;
+            bool known = false;
+            for (int i = 0; i < knownCount; ++i) {
+                if (knownBlocks[i].Block == richBlock && knownBlocks[i].Index == richBlock->Index) {
+                    originalSize = knownBlocks[i].OriginalSize;
+                    known = true;
+                    break;
+                }
+            }
+
+            if (scale == 1.0f) {
+                if (known) {
+                    // Push the original size so visible text reverts
+                    // immediately, then drop the override so future style
+                    // updates re-derive from the (restored) original source.
+                    if (resolved.Font.FontObject)
+                        PushRichTextStyleSize(richBlock, resolved, originalSize);
+                    richBlock->ClearAllDefaultStyleOverrides();
+                }
+                return true;
+            }
+
+            SDK::UClass* styleClass = nullptr;
+            if (richBlock->IsA(SDK::UCommonRichTextBlock::StaticClass()))
+                styleClass = static_cast<SDK::UCommonRichTextBlock*>(richBlock)->DefaultTextStyleOverrideClass;
+
+            if (!known) {
+                // Only trust a resolved style: the per-line events can fire
+                // before the widget has built its Slate content, and an
+                // unresolved default style has no font asset yet. A later
+                // event on the same block retries.
+                if (!resolved.Font.FontObject || !(originalSize > 0.0f))
+                    return false;
+                // A block first seen after its style class was already
+                // scaled presents the scaled size as its current value; the
+                // class registry still knows the shipped size. Without this,
+                // widgets created while a scale is active compound to
+                // scale^2.
+                if (float knownStyleSize = KnownStyleOriginalSize(styleClass); knownStyleSize > 0.0f)
+                    originalSize = knownStyleSize;
+                // Compact on every add so a recycled object slot cannot
+                // inherit a stale original size.
+                int alive = 0;
+                for (int i = 0; i < knownCount; ++i) {
+                    if (IsUsableObject(knownBlocks[i].Block, knownBlocks[i].Index))
+                        knownBlocks[alive++] = knownBlocks[i];
+                }
+                knownCount = alive;
+                if (knownCount >= static_cast<int>(std::size(knownBlocks)))
+                    return true; // fail safe: leave this block at its original size
+                knownBlocks[knownCount++] = {richBlock, richBlock->Index, originalSize};
+                LOG_INFO(
+                    "Subtitles: Rich text {} ({}): base size {:.1f}, font {}.",
+                    richBlock->GetName(),
+                    richBlock->Class->GetName(),
+                    originalSize,
+                    resolved.Font.FontObject->GetName()
+                );
+            }
+
+            if (!resolved.Font.FontObject)
+                return false; // never push a style that cannot render
+
+            // CommonUI rich blocks may re-derive their default style from a
+            // style class; keep that class's defaults scaled so any
+            // re-derivation comes out at the same size.
+            if (styleClass)
+                ScaleTextStyleDefaults(styleClass, scale);
+
+            if (std::fabs(resolved.Font.Size - originalSize * scale) >= 0.05f)
+                PushRichTextStyleSize(richBlock, resolved, originalSize * scale);
+            return true;
+        }
+
+        // Walks a subtitle widget's tree (including nested user widgets) and
+        // scales every text block it contains. Returns false while any
+        // encountered block is not resolved yet.
+        bool ScaleSubtitleTreeFonts(SDK::UWidget* widget, float scale)
+        {
+            if (!widget)
+                return true;
+
+            if (widget->IsA(SDK::UTextBlock::StaticClass()))
+                return ScaleTextBlockFont(static_cast<SDK::UTextBlock*>(widget), scale);
+
+            if (widget->IsA(SDK::URichTextBlock::StaticClass()))
+                return ScaleRichTextBlockFont(static_cast<SDK::URichTextBlock*>(widget), scale);
+
+            if (widget->IsA(SDK::UUserWidget::StaticClass())) {
+                auto* userWidget = static_cast<SDK::UUserWidget*>(widget);
+                if (userWidget->WidgetTree && userWidget->WidgetTree->RootWidget)
+                    return ScaleSubtitleTreeFonts(userWidget->WidgetTree->RootWidget, scale);
+                return true;
+            }
+
+            bool resolved = true;
+            if (widget->IsA(SDK::UPanelWidget::StaticClass())) {
+                auto* panel = static_cast<SDK::UPanelWidget*>(widget);
+                for (SDK::UPanelSlot* slot : panel->Slots) {
+                    if (slot)
+                        resolved &= ScaleSubtitleTreeFonts(slot->Content, scale);
+                }
+            }
+            return resolved;
+        }
+
+        bool ScaleSubtitleWidget(SDK::UWidget* widget, float scale)
+        {
+            bool resolved = ScaleSubtitleTreeFonts(widget, scale);
+
+            // The dialogue window exposes its text blocks as native members;
+            // scale them directly so the fix cannot depend on how deeply the
+            // Blueprint nests them (the per-block registry absorbs a second
+            // visit through the tree walk). Members still unbound count as
+            // unresolved so the maintenance sweep keeps retrying.
+            if (widget->IsA(DialogueWidgetClassName)) {
+                auto* dialogue = static_cast<SDK::UAibouDialogueWidget*>(widget);
+                if (dialogue->Text_Dialogue)
+                    resolved &= ScaleRichTextBlockFont(dialogue->Text_Dialogue, scale);
+                else
+                    resolved = false;
+                if (dialogue->Text_Speaker)
+                    resolved &= ScaleRichTextBlockFont(dialogue->Text_Speaker, scale);
+                else
+                    resolved = false;
+            }
+            return resolved;
+        }
+
+        void ApplySubtitleScale(SDK::UWidget* widget)
+        {
+            const float scale = Config::SubtitleScale.Get();
+            const bool resolved = ScaleSubtitleWidget(widget, scale);
+            // Track the widget even at scale 1.0: the dialogue window is a
+            // long-lived widget that may never fire another matching event,
+            // so a later F5 change can only reach it through the sweep.
+            RegisterSubtitleWidget(widget, resolved || scale == 1.0f);
+            if (scale == 1.0f)
+                return;
+
+            static SDK::FName loggedClasses[4]{};
+            static int loggedCount = 0;
+            const SDK::FName className = widget->Class->Name;
+            for (int i = 0; i < loggedCount; ++i) {
+                if (loggedClasses[i] == className)
+                    return;
+            }
+            if (loggedCount >= static_cast<int>(std::size(loggedClasses)))
+                return;
+            loggedClasses[loggedCount++] = className;
+            LOG_INFO("Subtitles: Applied font scale {:.2f} to {} ({}).", scale, widget->GetName(), widget->Class->GetName());
+        }
+
+        // Re-applies the scale outside the subtitle trigger events: retries
+        // widgets whose styles were not resolved yet, picks up F5 changes for
+        // widgets that fire no further events, and restores everything -
+        // including the shared style class defaults - when the scale returns
+        // to 1.0, no matter which widget triggered the change. Runs from the
+        // ProcessEvent hook, gated to widget events (game thread) and
+        // throttled.
+        void MaintainSubtitleScale(const SDK::UObject* context)
+        {
+            if (KnownSubtitleWidgetCount == 0)
+                return;
+
+            const float scale = Config::SubtitleScale.Get();
+            bool needsWork = scale != AppliedSubtitleScale;
+            if (!needsWork && scale != 1.0f) {
+                for (int i = 0; i < KnownSubtitleWidgetCount && !needsWork; ++i)
+                    needsWork = !KnownSubtitleWidgets[i].Resolved;
+            }
+            if (!needsWork)
+                return;
+
+            const ULONGLONG now = GetTickCount64();
+            if (LastSubtitleMaintenance != 0 && now - LastSubtitleMaintenance < 250)
+                return;
+            // UMG widgets only receive events on the game thread; other
+            // contexts give no such guarantee, and widgets must not be
+            // touched from anywhere else.
+            if (!context || !context->IsA(SDK::UUserWidget::StaticClass()))
+                return;
+            LastSubtitleMaintenance = now;
+
+            int alive = 0;
+            for (int i = 0; i < KnownSubtitleWidgetCount; ++i) {
+                if (IsUsableObject(KnownSubtitleWidgets[i].Widget, KnownSubtitleWidgets[i].Index))
+                    KnownSubtitleWidgets[alive++] = KnownSubtitleWidgets[i];
+            }
+            KnownSubtitleWidgetCount = alive;
+
+            for (int i = 0; i < KnownSubtitleWidgetCount; ++i) {
+                KnownSubtitleWidgets[i].Resolved =
+                    ScaleSubtitleWidget(KnownSubtitleWidgets[i].Widget, scale) || scale == 1.0f;
+            }
+            if (scale == 1.0f)
+                RestoreKnownTextStyles();
+            AppliedSubtitleScale = scale;
+        }
+
         bool IsSwapTargetGauge(const SDK::UObject* object)
         {
             return object->IsA(EnemyHealthGaugeClassName)
@@ -1177,6 +1615,19 @@ namespace Camera
                 }
             }
 
+            // Subtitle scaling. Construct covers freshly created widgets; the
+            // per-line events (telop start, dialogue play) cover pooled
+            // conversation items that skip Construct on reuse and pick up
+            // F5-changed values on the next spoken line.
+            if (context && function
+                && (function->Name == WidgetConstructName
+                    || function->Name == TelopStartEventName
+                    || function->Name == DialoguePlayEventName)
+                && (context->IsA(ConversationItemClassName) || context->IsA(DialogueWidgetClassName))) {
+                ApplySubtitleScale(static_cast<SDK::UWidget*>(const_cast<SDK::UObject*>(context)));
+            }
+            MaintainSubtitleScale(context);
+
             if (context && function
                 && params
                 && Config::FixEnemyGauge) {
@@ -1270,6 +1721,10 @@ namespace Camera
             BossHealthGaugeClassName = SDK::UWBP_BossHealthGauge_C::StaticName();
             StaggerWidgetClassName = SDK::UAibouStatusStaggerGaugeWidget::StaticName();
             StaggerUpdateEventName = SDK::BasicFilesImplUtils::StringToName(L"OnUpdateStaggerValue");
+            ConversationItemClassName = SDK::UAibouConversationItemWidget::StaticName();
+            DialogueWidgetClassName = SDK::UAibouDialogueWidget::StaticName();
+            TelopStartEventName = SDK::BasicFilesImplUtils::StringToName(L"PlayStartTelop");
+            DialoguePlayEventName = SDK::BasicFilesImplUtils::StringToName(L"BP_OnPlayDialogue");
             FillrateParamName = SDK::BasicFilesImplUtils::StringToName(L"Fillrate");
             DiffFillrateParamName = SDK::BasicFilesImplUtils::StringToName(L"DiffFillrate");
             DiffGaugeBodyColorParamName = SDK::BasicFilesImplUtils::StringToName(L"DiffGaugeBodyColor");
@@ -2011,7 +2466,7 @@ namespace Camera
             Init();
 
         if (Config::DisableKuAttackRadialBlur || Config::DisableFinisherConcentrationBlur
-            || Config::FixEnemyGauge) {
+            || Config::FixEnemyGauge || Config::SubtitleScale.Get() != 1.0f) {
             EnsureProcessEventHook();
             ResolveCameraEffectNames();
         }

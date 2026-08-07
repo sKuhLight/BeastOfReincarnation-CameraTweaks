@@ -117,6 +117,8 @@ namespace Config
     inline Item<bool> FixAspect           { "Fix Aspect Ratio",         "Enabled", false };
     inline Item<bool> FixHUD              { "Fix HUD",                  "Enabled", false };
 
+    inline Item<float> SubtitleScale       { "Subtitles",                "Scale", 1.0f, 0.5f, 3.0f };
+
     inline Item<bool>  FixEnemyGauge       { "Enemy Gauge Fix",          "Enabled", true };
     inline Item<float> GaugeFillScaleX     { "Enemy Gauge Fix",          "FillScaleX", 0.92f, 0.05f, 2.0f };
     inline Item<float> GaugeFillScaleY     { "Enemy Gauge Fix",          "FillScaleY", 0.4f, 0.05f, 2.0f };
