@@ -171,6 +171,34 @@ namespace Config
     inline Item<float> KuAttackVerticalOffset { "Ku Attack Camera Adjustments", "VerticalPositionOffset", 0.0f, -10.0f, 10.0f };
     inline Item<bool>  DisableKuAttackRadialBlur { "Ku Attack Camera Adjustments", "DisableRadialBlur", true };
 
+    // Read-only diagnostics for the DLSS-G investigation; everything defaults to off.
+    inline Item<bool> DiagEnabled             { "Diagnostics", "Enabled", false };
+    inline Item<bool> DiagDumpModules         { "Diagnostics", "DumpModules", false };
+    inline Item<bool> DiagDumpPESections      { "Diagnostics", "DumpPESections", false };
+    inline Item<bool> DiagScanCameraSignature { "Diagnostics", "ScanCameraSignature", false };
+    inline Item<bool> DiagProbeCVars          { "Diagnostics", "ProbeCVars", false };
+    // Static image analysis: resolves code addresses to functions via the exception
+    // directory and ranks the functions that contain the inlined view-object accesses.
+    inline Item<bool> DiagScanViewFunctions   { "Diagnostics", "ScanViewFunctions", false };
+    inline Item<int>  DiagModuleWatchSeconds  { "Diagnostics", "ModuleWatchSeconds", 300, 0, 7200 };
+    // The only diagnostic that installs a hook. It reads the camera object and
+    // never writes to it, but it still touches game code, so it stays off.
+    inline Item<bool> DiagValidateCameraObject { "Diagnostics", "ValidateCameraObject", false };
+    inline Item<int>  DiagCameraDumpFrames     { "Diagnostics", "CameraDumpFrames", 5, 1, 20 };
+    // Same read-only validation, but on hand-picked code addresses instead of a
+    // signature, so candidate sites can be re-targeted by editing the INI only.
+    inline Item<bool>        DiagValidateViewSites { "Diagnostics", "ValidateViewSites", false };
+    // The second entry is deliberately the uncorrected address from the P1d run: it is one
+    // byte inside a movsd, so it exercises the prefix correction and shows it in the log.
+    inline Item<std::string> DiagViewSites         { "Diagnostics", "ViewSites",
+        "0x2698223:rdi,0x26980b0:rdi" };
+    // First component of the frame generation port rather than a pure diagnostic: resolves
+    // the camera site by signature and keeps a validated view snapshot up to date.
+    inline Item<bool> DiagCollectViewState    { "Diagnostics", "CollectViewState", false };
+    // Loads the Streamline runtime shipped next to the ASI and reports what it exposes.
+    // It only loads and queries: no slInit, no frame generation, no swapchain interposition.
+    inline Item<bool> DiagStreamlineProbe     { "Diagnostics", "StreamlineProbe", false };
+
     inline Item<bool>  AdjustFinisherCamera { "Finisher Camera Adjustments", "Enabled", true };
     inline Item<bool>  FinisherUseGameplayValues { "Finisher Camera Adjustments", "UseGameplayValues", true };
     inline Item<float> FinisherFOVOffset { "Finisher Camera Adjustments", "FOVOffset", 0.0f, -60.0f, 60.0f };

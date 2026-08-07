@@ -1,0 +1,633 @@
+# WinGDK DLSS-G Investigation — Beast of Reincarnation (Game Pass, v1.0.6.0)
+
+Stand: 2026-08-07. Untersucht wurden: das bestehende ASI-Projekt (`BeastOfReincarnationFix`),
+der Nexus-Mod „NativeDLSSG" (`C:\Users\pasca\Documents\repositorys\BoR\DLSSMOD`) und die
+Game-Pass-Installation (`C:\XboxGames\Beast of Reincarnation\Content\` ≡
+`C:\Program Files\WindowsApps\Fictions.ProjectAibou_1.0.6.0_x64__qj8vnfjar8dk2`).
+
+Konfidenz-Kennzeichnung: **BESTÄTIGT** (durch Datei/Code/Disassembly belegt),
+**WAHRSCHEINLICH** (starke Indizien), **UNVERIFIED** (nur zur Laufzeit entscheidbar).
+
+---
+
+## 1. Executive Summary
+
+```
+Native DLSS-G already present:            NO   (bestätigt)
+Native Reflex already present:            NO   (bestätigt)
+FidelityFX Frame Interpolation present:   UNKNOWN — nativer DX12-Swapchain-Pfad: NO (bestätigt),
+                                          statisch gelinktes FI-Modul: UNVERIFIED (Runtime-Check nötig)
+Steam NativeDLSSG portable:               PARTIALLY
+Runtime-only WinGDK port feasible:        YES für den Ersatz des Offline-Scans (bereits im Proxy
+                                          implementiert), LIKELY für den Gesamt-Port — offene
+                                          Punkte: Camera-Signatur des WinGDK-Builds und
+                                          Swapchain-Übernahme ohne FFX-Host-DLL
+```
+
+Kernaussagen:
+
+- **Der Offline-Scan der Steam-EXE ist reine Installer-Bequemlichkeit.** Er schreibt keine
+  Patch-Bytes und exportiert keine Offsets. Die Proxy-DLL des Nexus-Mods führt zur Laufzeit
+  denselben Scan über `GetModuleHandleW(nullptr)` + gemappte PE-Sections erneut aus
+  (per Disassembly nachgewiesen, §3/§5). Er kann für WinGDK **ersatzlos entfallen**.
+- **Der eigentliche WinGDK-Blocker ist ein anderer:** Der Game-Pass-Build liefert **keine
+  `amd_fidelityfx_dx12.dll`** — der Proxy hat keinen Host und der im Nexus-README beschriebene
+  Andockpunkt „durch die bestehende FidelityFX-Swapchain" existiert so nicht. Ersatz:
+  unser ASI als Injektionsvektor + eigene Swapchain-Übernahme (§8).
+- **Die Datenversorgung für DLSS-G ist überraschend portabel:** Die Bridge liest Depth,
+  Motion Vectors, Jitter, MV-Scale und Subrect **aus den NGX-DLSS-Parametern** des Spiels
+  (API-Ebene, build-unabhängig) — und DLSS Super Resolution ist im WinGDK-Build nativ
+  vorhanden (`nvngx_dlss.dll` im `package.manifest`). Versionsabhängig ist **nur der
+  Camera-Matrix-Hook** (32-Byte-Signatur + Layout-Validierung, Steam-Build-spezifisch).
+- Zielsetzung des Nutzers: **echtes DLSS-G** (nicht FSR3-FG via OptiScaler). OptiScaler bleibt
+  als Fallback dokumentiert (§8.4), ist aber nicht der primäre Pfad.
+
+---
+
+## 2. Existing ASI Architecture
+
+Quelle: `src/` des Repos (alle Angaben BESTÄTIGT, Datei:Zeile geprüft).
+
+- **Loading:** Ultimate ASI Loader v9.7.0 (als `dsound.dll` deployt). `DllMain`
+  (`src/dllmain.cpp:265`) startet einen Worker-Thread `Main` (`:243`):
+  Logger → Config → Camera → `GetSDKOffsets()` → Feature-Init. Sehr früher Ladezeitpunkt
+  (vor D3D-Device-Erstellung) — **geeignet für DXGI/D3D12-Bootstrap**.
+- **Hooking:** safetyhook v0.7.0 + Zydis (`external/`). Wrapper/Makros in `src/memory.h:40-85`
+  (Mid- und Inline-Hooks, auch für Fremdmodule). `Hook::HookIAT` (`src/memory.cpp:239`)
+  ist vollständig implementiert, aber **ungenutzt** — fertiges Werkzeug für
+  `CreateDXGIFactory*`/`D3D12CreateDevice`-Umleitung. `safetyhook::vmt_hook` verfügbar,
+  ungenutzt — Standardweg für `IDXGISwapChain::Present`.
+- **Pattern Scanner** (`src/memory.cpp`): eigene AVX2/SSE2-Implementierung,
+  PE-section-aware (`GetModuleSections`, `:125`), Wildcards (`?`/`??`), max. 128 Byte
+  Patternlänge, Anchor-Byte-Heuristik, RIP-relative Auflösung (`GetRelativeAddr`, `:228`).
+  Default scannt nur Executable-Sections; `scanAll=true` für Daten-Sections vorhanden.
+- **Unreal-Integration:** Dumper-7-SDK (`src/SDK/`, 3497 Dateien). Drei Patterns lösen
+  `GObjects`, `AppendString`, `ProcessEvent` auf (`src/dllmain.cpp:49-70`); `GWorld`/`GNames`
+  bleiben 0 (Fallback über `UEngine::GetEngine()`). Ein Inline-Hook auf `ProcessEvent`
+  (`src/camera.cpp:2169`) dient als globaler Event-Bus; ein eigener `UCameraModifier`
+  liefert einen garantierten **1×-pro-Frame-Callback auf dem Game-Thread inkl. DeltaTime**
+  (`src/camera.cpp:255-268`, `:2157`) — der stabilste vorhandene Frame-Tick.
+- **CVar-Zugriff:** Es gibt **keinen** `IConsoleManager`-Zugriff. Vorhanden:
+  `SDK::UKismetSystemLibrary::ExecuteConsoleCommand` (im Dump, ungenutzt) sowie
+  `GetConsoleVariable{Int,Float,Bool}Value` — Setzen und Rücklesen ist damit möglich,
+  echtes Enumerieren nicht (§6).
+- **DX12/DXGI:** Nichts gehookt, keine Includes. Grüne Wiese, aber Werkzeugkiste komplett.
+- **Config/Logging:** mINI-basierte Registry (`src/config.h`), neue Optionen = eine Zeile.
+  Logger mit **1-MB-Hard-Cap** (`src/logger.cpp:11`) — für Diagnose-Dumps zu klein,
+  Diagnose schreibt daher in eine eigene Datei.
+- **Relevanter Nebenbefund:** Der SDK-Dump enthält die Plugin-Pakete `DLSS`/`DLSSBlueprint`
+  (`UDLSSLibrary::SetDLSSMode`, `EnableDLSSRR`), `FFXFSR3Settings` (inkl.
+  `EFFXFSR3FrameGenUIMode`, `EFFXFSR3PaceRHIFrameMode`), `NISBlueprint`,
+  `XeSSBlueprint`/`XeSSCore` — **keine** Streamline-/Reflex-/DLSSG-Klassen.
+
+## 3. NativeDLSSG Architecture
+
+Quelle: Klartext-Installer (`Installer/NativeDLSSG-Manager.ps1`,
+`Installer/NativeDLSSG.AdaptiveScanner.cs`) + Disassembly der Proxy-DLL. Alles BESTÄTIGT.
+
+**Komponenten:**
+
+| Datei | Rolle |
+|---|---|
+| `Payload/amd_fidelityfx_dx12.dll` (415 KB, unsigniert, MinGW/clang) | **Die eigentliche Mod**: Proxy, ersetzt die Stock-FFX-DLL des Steam-Builds |
+| `Payload/NativeDLSSG_Streamline/sl.{interposer,common,dlss_g,reflex,pcl}.dll` | **Unveränderte** NVIDIA-Originale, Streamline 2.12.0 (Signatur valide) |
+| `Payload/NativeDLSSG_Streamline/nvngx_dlss.dll`, `nvngx_dlssg.dll` | NVIDIA-Originale 310.7.0 (DLSS SR, DLSS-G MFGLW) |
+| `enable_native_dlssg.txt` | reiner Existenz-Marker (Opt-in); Inhalt wird nicht geparst |
+| `Installer/*.ps1/.cs` | Pre-Flight-Gate + Dateikopien; **keine** Patches, **keine** Offset-Exporte |
+
+**Datenfluss zur Laufzeit (aus Disassembly + Strings):**
+
+```
+Steam-Spiel lädt amd_fidelityfx_dx12.dll (= Proxy)
+  ├─ lädt amd_fidelityfx_dx12.original.dll, forwardet ffxConfigure/CreateContext/
+  │  DestroyContext/Dispatch/Query manuell (5 Exports, keine Forwarder-Strings)
+  ├─ prüft Marker enable_native_dlssg.txt (GetFileAttributesW, nur Existenz)
+  ├─ Runtime-Selbstcheck == Offline-Scan: GetModuleHandleW(nullptr), PE-Walk,
+  │  32-Byte-Camera-Signatur (genau 1 Treffer), 4 Layout-Blöcke via memcmp
+  │  (+0x20..0xB3, +0xB8..0xC2, +0xC7..0xF6, +0xFB..0x196; Lücken = E8-rel32-Calls),
+  │  genau 1 GetProcAddress-Import  →  sonst fail-closed (reines Stock-Forwarding)
+  ├─ Inline-Hook auf die Camera-Funktion (16-Byte-Patch: 14-Byte-abs-jmp + 2 NOP,
+  │  30-Byte-Trampolin, VirtualProtect + FlushInstructionCache)  → View-/Kameramatrizen
+  ├─ Hook auf NGX (_nvngx.dll / nvngx_dlss.dll): NVSDK_NGX_D3D12_CreateFeature /
+  │  EvaluateFeature → liest Color/Output/Depth/MotionVectors/Jitter.Offset.X/Y/
+  │  MV.Scale.X/Y/Subrect/Reset aus den NGX-Parametern  → DLSS SR muss aktiv sein
+  ├─ lädt NativeDLSSG_Streamline\sl.interposer.dll; slInit mit sl::EngineType=eUnreal,
+  │  engineVersion "5.4", projectId "E34EDBED4AF93B07F858A6A6C3B4B509"
+  └─ slSetD3DDevice / slUpgradeInterface / slGetNewFrameToken / slSetConstants /
+     slSetTagForFrame / slDLSSGSetOptions / slReflexSetOptions / slReflexSleep /
+     slPCLSetMarker   →  DLSS-G + Reflex + PCL-Marker
+```
+
+Der `ffx*`-Einstieg dient zwei Zwecken: in den Prozess kommen und den
+Swapchain-Erstellungszeitpunkt (FSR3-FI-Kontext) mitbekommen. Die gesamte restliche
+Logik ist vom FFX-Forwarding unabhängig.
+
+## 4. Steam-specific Assumptions
+
+| # | Assumption | Location | Why required | WinGDK impact | Possible replacement |
+|---|---|---|---|---|---|
+| 1 | EXE-Name `BeastOfReincarnation-Win64-Shipping.exe` | `NativeDLSSG-Manager.ps1:13,73,81,87,104` | Verzeichnis-/Scan-Ziel des Installers | Installer findet nichts | Installer entfällt komplett |
+| 2 | Prozessname (Game-closed-Check) | `NativeDLSSG-Manager.ps1:96` | Datei-Locks vermeiden | greift nicht | entfällt |
+| 3 | Pfadfragment `Binaries\Win64` | `:65,67,90` | Auto-Discovery | WinGDK nutzt `Binaries\WinGDK` | entfällt |
+| 4 | Steam-EXE-Hash-Allowlist | `:20-22` | nur Anzeige „known build" | nie Treffer (Builds differieren: 182 713 424 vs. 177 962 496 B) | unkritisch |
+| 5 | **EXE auf Disk lesbar** | `AdaptiveScanner.cs:51` | Offline-Gate | Access denied (bestätigt) | **entfällt ersatzlos** — Runtime-Scan existiert bereits in der DLL |
+| 6 | Camera-Signatur + Layout-Blöcke des Steam-Builds | `AdaptiveScanner.cs:39-45,244-256`; Proxy-`.rdata` RVA `0x4B090/0x4B150/0x4B180/0x4B220/0x4B250` | Hook-Ziel | WinGDK ist anderer Build → Bytes sehr wahrscheinlich abweichend (UNVERIFIED) | Signatur zur Laufzeit im WinGDK-Prozess neu ableiten (§6) |
+| 7 | Genau 1 `GetProcAddress`-Import | `AdaptiveScanner.cs:79-84`; Proxy RVA `0x3BC0` | Anker für NGX-Hook | plausibel auch unter GDK (UNVERIFIED) | Runtime-Check prüft es selbst |
+| 8 | Stock-FFX-DLL-Hash (6 635 008 B) | `:23-25,189-191` | ABI-Garantie fürs Forwarding | **Datei existiert im GDK-Build nicht** | Forwarding entfällt, siehe #9 |
+| 9 | **Host-DLL `amd_fidelityfx_dx12.dll` existiert** | gesamter Proxy-Mechanismus | Injektionsvektor + Swapchain-Trigger | **BLOCKER** — im Game-Pass-Build nicht vorhanden (bestätigt via `package.manifest` + Dateisystem) | unser ASI als Injektionsvektor; Swapchain-Übernahme via IAT/Streamline-Interposition (§8) |
+| 10 | Marker/Streamline-Pfade relativ zu EXE-Verzeichnis | Proxy RVA `0x73B7/0x31EE` | Pfadauflösung | funktioniert unverändert (kein EXE-Name involviert) | keine Änderung |
+
+Die Proxy-DLL selbst enthält **keinerlei** Steam-Bezug: keine Strings `Beast`, `Shipping`,
+`Win64`, `WinGDK`, `.exe`, `.json`, `Steam` (ASCII + UTF-16 geprüft, BESTÄTIGT).
+
+## 5. Offline Scan Dependencies
+
+Was der Installer aus der Steam-EXE liest — und was davon tatsächlich gebraucht wird:
+
+| Wert | Methode | Gespeichert | Verwender | Runtime ermittelbar |
+|---|---|---|---|---|
+| SHA256 der EXE | `Get-FileHash` | `NativeDLSSG.Compatibility.json` / `Install.json` | nur Installer-Anzeige | nein — aber **nicht benötigt** |
+| PE64-Gate (Machine 0x8664, Magic 0x20B) | PE-Header | Report | Gate | ja |
+| PE-Timestamp, SizeOfImage | PE-Header | Report | nur Diagnose | ja |
+| `CameraSignatureMatches == 1` | 32-Byte-Signatur, nur `MEM_EXECUTE`-Sections | Report | Gate | **ja** (identischer Scan im Proxy, RVA 0x38E0) |
+| `CameraLayoutMatches == 1` | FNV-1a-64 über 4 Blöcke (Runtime: memcmp gegen 362-Byte-Referenz) | Report | Gate | **ja** |
+| `GetProcAddressImports == 1` | Import-Directory-Walk | Report | Gate | **ja** (Proxy RVA 0x3BC0) |
+
+**Ergebnis: Kein einziger Offline-Wert fließt in die Laufzeit ein.** Die JSONs werden von der
+Proxy-DLL nie gelesen (kein `.json`-String im Binary). Der Offline-Scan ist ein
+Pre-Flight-Gate, damit der Installer den Nutzer vor dem Kopieren warnen kann. Fail-Verhalten
+zur Laufzeit: kein Match → Stock-Forwarding, keine Aktivierung (fail-closed).
+
+## 6. Runtime Replacement Strategy
+
+1. **Offline-Scan ersetzen: bereits gelöst.** Die Scan-Logik existiert 1:1 im Proxy und
+   arbeitet auf dem gemappten Image (`GetModuleHandleW(nullptr)`; RVA == VA-Offset, kein
+   File-Offset-Mapping nötig). Unser eigener Scanner (`src/memory.cpp`) kann dasselbe:
+   section-aware, wildcardfähig, loggt `modul+rva` (ASLR-safe).
+2. **Camera-Signatur für WinGDK neu ableiten (der offene Kern):**
+   - Diagnose-Scan im laufenden WinGDK-Prozess mit der Steam-Signatur (Volltreffer =
+     Glücksfall) **und** mit wildcarded Varianten: Prolog
+     `48 89 5C 24 08 48 89 7C 24 18 55 48 8D 6C 24 A9 48 81 EC 90 00 00 00 80 BA ?? ?? ?? ?? 00 48 8B`
+     (der Struct-Offset `[rdx+0x1AF9]` ist buildabhängig → 4 Wildcard-Bytes).
+   - Zusätzlich Fuzzy-Match gegen den 362-Byte-Referenz-Body (liegt im Klartext in der
+     Proxy-`.rdata`), mit ausmaskierten `E8 rel32`-Slots und toleranten Displacement-Feldern.
+   - Treffer + RVAs + Umgebungs-Hexdump loggen → daraus die WinGDK-Signatur fixieren.
+   - Plausibilitätscheck: genau 1 Treffer, Funktion in `.text`, Prolog-Form konsistent.
+3. **CVar-Bestand klären (FSR3-FI ja/nein):** Zwei sich ergänzende Diagnosen:
+   - **String-Scan** über `.rdata` des Hauptmoduls (UTF-16 + ASCII) nach CVar-Namen
+     (`r.FidelityFX.FI.*`, `r.FidelityFX.FSR3.*`, `r.NGX.*`, `r.Streamline.*`, `r.Reflex.*`,
+     `r.XeSS.*`, `r.TSR.*`, …). String vorhanden ⇒ Registrierungscode einkompiliert
+     (WAHRSCHEINLICH); String fehlt ⇒ Feature sicher nicht im Build.
+   - **Set-und-Readback-Probe** über das SDK: `ExecuteConsoleCommand("<cvar> <sentinel>")`
+     gefolgt von `GetConsoleVariable*Value` — Wert ändert sich ⇒ CVar registriert und
+     beschreibbar; unterscheidet sauber „nicht registriert" von „aktuell 0".
+4. **Modul-Beweis:** Loaded-Module-Dump (Name, Pfad, Basis, Größe, Version) beim Start,
+   nach Savegame-Load und nach Upscaler-Wechsel im Menü — beantwortet endgültig, welche
+   Runtimes der Build lädt (nvngx, ffx, sl., libxess, nvapi64).
+
+## 7. Existing Native Features
+
+Autoritative Quellen: `package.manifest` (Original-Dateiliste des GDK-Pakets) und das
+**unverschlüsselte** `global.ucas` (ScriptObjects-Namemap); Nutzer-Configs unter
+`%LOCALAPPDATA%\BeastOfReincarnation\Saved\Config\WinGDK\`.
+
+**BESTÄTIGT vorhanden:**
+
+| Feature | Nachweis |
+|---|---|
+| DLSS Super Resolution / DLAA | `Engine\Plugins\Marketplace\DLSS\Binaries\ThirdParty\Win64\nvngx_dlss.dll` im Manifest (ausgeliefert: 3.7.20; aktuell per DLSS-Swapper auf 310.7.0) + `/Script/DLSS`, `/Script/DLSSBlueprint` + Menü-Setter `SetDLSSQuality` |
+| NIS | `/Script/NISBlueprint` + `SetNISQuality` (Shader-Pass, keine DLL nötig) |
+| TSR / TAAU / DynRes | Engine-nativ + Setter `SetTSRQuality`/`SetTAAUQuality`/`SetDynamicResolution*` |
+| D3D12 Agility SDK 1.611.2 | `Binaries\WinGDK\D3D12\D3D12Core.dll` |
+
+**BESTÄTIGT nicht vorhanden:**
+
+| Feature | Begründung |
+|---|---|
+| DLSS Frame Generation (nativ) | Keine `sl.*.dll` im Manifest/auf Platte, kein `/Script/Streamline*`, kein `nvngx_dlssg.dll` im Manifest, kein FG-Setter in der Spiel-API. Streamline ist zwingend dynamisch → kann nicht „versteckt statisch" vorhanden sein. |
+| NVIDIA Reflex | kein Streamline, kein `nvapi64.dll`, 0 Reflex-Treffer in Reflection/Spiel-API |
+| XeSS (lauffähig) | `/Script/XeSS*` + `SetXeSSQuality` existieren, aber `libxess.dll` fehlt → Plugin meldet „unsupported" |
+| FFX-**nativer-DX12**-Pfad (FI-Swapchain) | keine `amd_fidelityfx_dx12.dll` im gesamten Baum → `r.FidelityFX.FSR3.UseNativeDX12` / `r.FidelityFX.FI.OverrideSwapChainDX12` können nicht greifen |
+
+**UNVERIFIED (nur Runtime entscheidet):**
+
+- Ob `FFXFrameInterpolation`/`FFXSharedBackend`/`FFXFSR3TemporalUpscaling` im
+  WinGDK-Shipping-Target **statisch gelinkt** sind. Wichtig: Diese Module enthalten keine
+  UObjects und können daher in `global.ucas` prinzipiell nicht auftauchen — ihr Fehlen dort
+  ist **kein** Negativbeweis (nur `FFXFSR3Settings` hat eine Settings-UClass und ist da).
+  Da `SetFFSR1Quality`/`SetFFSR3Quality` spielseitig existieren, ist FSR3-*Upscaling* über
+  den RHI-Backend wahrscheinlich gelinkt; ob der FI-Anteil (RHI-Custom-Present-Pfad) dabei
+  ist: offen → CVar-Probe `r.FidelityFX.FI.Enabled` (§6.3).
+- Die spielinterne Settings-API (`AibouGameSettingsSubsystem`) hat **keinerlei**
+  FG-/Reflex-Setter — selbst wenn FI-Code existiert, ist er nicht über das Menü erreichbar.
+- Konkrete registrierte CVars (`r.NGX.*` etc.) — EXE-Stringpool erst zur Laufzeit lesbar.
+
+**Hinweis zu bereits abgelegten Dateien:** Die nutzerseitig nach `Binaries\WinGDK` kopierten
+`nvngx_dlssg.dll`/`nvngx_dlssd.dll` sind ohne Streamline-Schicht bzw. RR-Anbindung **inert**.
+Die auskommentierten `;r.FidelityFX.FI.*`-Zeilen in der Nutzer-`Engine.ini` sind eigene
+Testeinträge, kein Feature-Nachweis.
+
+## 8. Proposed Architecture
+
+### 8.1 Bewertung der drei Varianten
+
+- **Variante A (native Features aktivieren): tot für FG/Reflex.** Kein Streamline, kein
+  DLSS-G, kein Reflex im Build (§7). Aktivierbar sind höchstens DLSS-RR-API-Reste (ohne
+  `nvngx_dlssd.dll` im Manifest und ohne Setter: praktisch nein) und ggf. FSR3-FI-Restcode
+  (UNVERIFIED).
+- **Variante C (Proxy-DLL unverändert + ASI liefert Adressen): nicht möglich.** Die
+  Proxy-DLL braucht die FFX-Host-DLL als Ladepunkt; die existiert im GDK-Build nicht.
+  Außerdem sind Signatur-Referenzbytes im Proxy einkompiliert (Steam-Build).
+- **Variante B (Runtime-Port der Bridge in unser ASI): der Weg.** Alle
+  Laufzeit-Mechanismen des Proxys sind dokumentiert und vom FFX-Forwarding unabhängig;
+  die NVIDIA-DLLs (Streamline 2.12, nvngx_dlssg 310.7) sind unveränderte Originale und
+  können unverändert mitgeliefert/geladen werden.
+
+### 8.2 Zielarchitektur (Variante B, DLSS-G-first)
+
+```
+WinGDK Game (BeastOfReincarnation-WinGDK-Shipping.exe, on-disk unantastbar)
+    |
+    +-- Ultimate ASI Loader (dsound.dll)          [vorhanden, sehr früher Ladezeitpunkt]
+            |
+            +-- BeastOfReincarnationFix.asi       [vorhanden]
+                    |
+                    +-- Diagnostics (P0):  Modul-Dump, CVar-Proben, PE-Sections,
+                    |                      Runtime-Signatur-Scan (Steam-Sig + Wildcards
+                    |                      + Fuzzy-Body-Match)
+                    |
+                    +-- DX12-Bootstrap (P2):
+                    |     IAT-Hook (Hook::HookIAT, vorhanden) auf CreateDXGIFactory1/2 +
+                    |     D3D12CreateDevice der EXE  →  Umleitung auf sl.interposer.dll
+                    |     (exportiert exakt diese Symbole)  →  Streamline interponiert
+                    |     Device + Swapchain selbst, wie in einem nativ integrierten Spiel
+                    |
+                    +-- NGX-Hook (P2): NVSDK_NGX_D3D12_CreateFeature/EvaluateFeature
+                    |     → Depth/MVec/Jitter/Subrect aus DLSS-SR-Parametern (DLSS im
+                    |     Spielmenü aktiv erforderlich)
+                    |
+                    +-- Camera-Hook (P3): Mid-Hook auf die per Runtime-Scan gefundene
+                    |     Camera-Funktion → View-/Projektionsdaten für slSetConstants
+                    |
+                    +-- Streamline Bootstrap (P2/P3):
+                          slInit(eUnreal, "5.4") → slSetD3DDevice → slIsFeatureSupported
+                          → slDLSSGSetOptions / slReflexSetOptions / slPCLSetMarker
+                                |
+                                +-- Reflex (sl.reflex.dll)
+                                +-- DLSS-G (sl.dlss_g.dll + nvngx_dlssg.dll)
+```
+
+Entscheidender Unterschied zum Nexus-Design: Statt die Swapchain über den FFX-FI-Kontext
+zu übernehmen (WinGDK: unmöglich), lassen wir **Streamline selbst interponieren**, indem
+die Factory-/Device-Erstellung der EXE per IAT-Hook auf `sl.interposer.dll` zeigt — das
+ist NVIDIAs regulärer Integrationspfad und deutlich robuster als eigene
+Present-/ResizeBuffers-Hooks. Unser ASI lädt dafür vor der D3D-Initialisierung
+(BESTÄTIGT möglich: DllMain-Zeitpunkt des ASI-Loaders). Risiko-Wechselwirkung: ReShade
+liegt bereits als `dxgi.dll` im Spielordner (§11).
+
+### 8.3 Unreal-native Alternativen (Phase 10/11)
+
+Für die **Frame-Daten** ist der NGX-Hook der Unreal-Struktur-Variante vorzuziehen:
+Die NGX-Parameter liefern exakt die Ressourcen, die die Engine selbst an DLSS SR
+übergibt (Depth, Dilated MVecs, Jitter, MV-Scale) — korrekt gejittert, korrekt skaliert,
+API-stabil über Builds. Die Camera-Signatur bleibt nötig, weil DLSS-G zusätzlich
+Kameramatrizen/Clip-Space-Infos über `slSetConstants` verlangt, die NGX-SR-Parameter
+nicht enthalten (deshalb hookt auch der Nexus-Mod die Camera-Funktion). Falls der
+Runtime-Scan scheitert, ist die Fallback-Quelle `FMinimalViewInfo` aus unserem
+vorhandenen `UCameraModifier`-Callback (FOV, Location, Rotation → Matrizen selbst bauen;
+Jitter kommt weiterhin aus NGX) — UNVERIFIED, ob das für artefaktfreies DLSS-G reicht.
+
+### 8.4 Fallback: OptiScaler (nicht Ziel, dokumentiert der Vollständigkeit halber)
+
+OptiScaler kann die nativen DLSS-SR-Inputs abgreifen und OptiFG (= FSR 3.1 FG) liefern —
+**kein DLSS-G**. Da der Nutzer explizit DLSS-FG will, nur Fallback, falls Variante B an
+der Camera-Signatur oder der Swapchain-Übernahme scheitert.
+
+## 9. Required Hooks
+
+| Target | Reason | Discovery | Calling Convention | Lifecycle | Risk |
+|---|---|---|---|---|---|
+| `CreateDXGIFactory1/2`, `D3D12CreateDevice` (IAT der EXE) | Streamline-Interposition (Device+Swapchain) | Import-Walk (`Hook::HookIAT`, vorhanden) | stdcall-artig (x64 default) | einmalig vor D3D-Init, nie entfernen | mittel: Koexistenz mit ReShade-`dxgi.dll`; Reihenfolge klären |
+| `NVSDK_NGX_D3D12_CreateFeature` / `EvaluateFeature(_C)` (nvngx) | Depth/MVec/Jitter/Subrect abgreifen | `GetModuleHandle("nvngx_dlss.dll"/"_nvngx.dll")` + Export; Modul lädt erst bei DLSS-Aktivierung → Load-Watch nötig | x64 default | ab DLSS-Aktivierung bis Prozessende | niedrig: dokumentierte API, buildunabhängig |
+| Camera-Funktion (`.text` der EXE) | View-/Kameramatrizen für `slSetConstants` | Runtime-Pattern (wildcarded Prolog) + Fuzzy-Body-Match (§6.2), genau-1-Treffer-Gate | x64 default, `rdx` = View-Struct | pro Frame | **hoch**: buildabhängig, Struct-Offset unbekannt → P0-Diagnose zuerst |
+| `IDXGISwapChain::Present/ResizeBuffers` (VMT) | nur Fallback, falls Interposition via IAT nicht greift | `vmt_hook` nach Swapchain-Erwerb | stdcall-artig | Device-Recreation beachten | mittel |
+| Reflex-Marker (`slPCLSetMarker`, `slReflexSleep`) | Latenz korrekt, PCL | Aufruf aus Frame-Tick (UCameraModifier-Callback = SimulationStart-Näherung) | — | pro Frame | mittel: Marker-Platzierung ohne Engine-Quellcode nur näherungsweise; keine Fake-Lösung — wenn Marker nicht sauber platzierbar, Reflex weglassen |
+
+## 10. Implementation Plan
+
+- **P0 — Diagnostics (risikoarm, keine Verhaltensänderung):** eigenes Diagnose-Modul im ASI,
+  per INI-Schalter, Ausgabe in separate Log-Datei (umgeht 1-MB-Cap):
+  `[BoR][Modules]` Loaded-Module-Dump (Start / nach Savegame / nach Upscaler-Wechsel),
+  `[BoR][UE]` CVar-String-Scan + Set/Readback-Proben (`r.FidelityFX.FI.*`, `r.NGX.*`,
+  `r.Streamline.*`, `r.Reflex.*`, `r.XeSS.*`, korrekte Schreibweise `AllowAsyncWorkloads`),
+  `[BoR][Pattern]` Camera-Signatur-Scan (exakt + wildcarded + Fuzzy-Body, RVA + Hexdump),
+  `[BoR][DX12]` PE-Sections + geladene D3D12/DXGI-Module.
+  Jeder Punkt separat testbar; beantwortet alle UNVERIFIED-Punkte.
+- **P1 — Auswertung:** WinGDK-Camera-Signatur fixieren; FSR3-FI-Frage schließen;
+  Go/No-Go für P2.
+- **P2 — Streamline-Bootstrap:** sl-DLLs neben ASI ausliefern; IAT-Umleitung auf
+  `sl.interposer.dll`; `slInit`/`slSetD3DDevice`; `slIsFeatureSupported(DLSS-G/Reflex)`
+  loggen. Noch ohne FG-Aktivierung — reiner „Streamline lebt im Prozess"-Nachweis.
+- **P3 — Datenpfad:** NGX-Hook (Buffer-Tags via `slSetTagForFrame`), Camera-Hook
+  (`slSetConstants`), dann `slDLSSGSetOptions` (2x) hinter INI-Flag. HUD-Problematik:
+  ohne Hudless-Buffer taggt auch der Nexus-Mod das finale Color-Target — UI-Artefakte
+  wie beim Original möglich.
+- **P4 — Härtung:** ResizeBuffers/Device-Recreation, Alt-Tab/Fullscreen, HDR (Nutzer fährt
+  HDR10 mit 1000 Nits), Koexistenz ReShade/RenoDX, Fail-closed bei Signatur-Mehrdeutigkeit,
+  Versions-Gate über PE-TimeDateStamp (Logger loggt ihn bereits).
+
+## 11. Risks
+
+- **WinGDK vs. Steam Binary:** anderer Build (Größen 177 962 496 vs. 182 713 424 B);
+  Camera-Signatur/Layout-Bytes und Struct-Offset `0x1AF9` sehr wahrscheinlich abweichend.
+  Mitigation: Wildcard-/Fuzzy-Scan + genau-1-Treffer-Gate, sonst fail-closed.
+- **Game-Updates:** jede neue Version kann Signatur brechen → PE-TimeDateStamp-Gate,
+  Diagnose-Modus als Dauerausstattung.
+- **Anti-Cheat:** keines beobachtet (ReShade/UE4SS/ASI laufen bereits) — WAHRSCHEINLICH
+  unkritisch, UNVERIFIED für Online-Anteile.
+- **MS-Store-Paketschutz:** betrifft nur die EXE auf Disk; Runtime-Ansatz umgeht ihn
+  vollständig. Keine ACL-/takeown-Aktionen (Vorgabe).
+- **Swapchain-Ownership:** Dreieck Streamline-Interposer ↔ ReShade-`dxgi.dll` ↔ ggf.
+  RenoDX-Addon. Ladereihenfolge/Kompatibilität muss in P2 explizit getestet werden;
+  schlimmstenfalls ReShade temporär deaktivieren.
+- **FidelityFX/Streamline-Koexistenz:** entfällt weitgehend, da kein FFX-DX12-Pfad im
+  Build; falls P0 statisch gelinktes FI findet, darf es nicht gleichzeitig aktiviert werden.
+- **UI/HUD-Artefakte:** kein Hudless-Tag verfügbar → gleiche Einschränkung wie der
+  Nexus-Mod (Docs erwähnen UI-bezogene Artefakte).
+- **HDR:** DLSS-G + HDR10-Swapchain (Nutzer: `HDRDisplayOutputNits=1000`) ist ein bekannter
+  Artefakt-/Crash-Kandidat bei Format-Mismatch — in P4 explizit testen.
+- **Device-Recreation/ResizeBuffers:** Streamline-Interposition deckt das normalerweise ab;
+  eigene VMT-Fallback-Hooks müssten Recreation selbst behandeln.
+- **Reflex ohne echte Marker:** Ohne saubere SimulationStart/RenderSubmit-Marker nur
+  Näherung über Game-Thread-Callback — wenn Qualität nicht belegbar, Reflex nicht
+  aktivieren (keine Fake-CVar-Lösung).
+
+---
+
+## Addendum: P0/P1-Ergebnisse aus den Diagnose-Läufen (2026-08-07)
+
+Drei Spielstarts mit aktiviertem `[Diagnostics]`-Block; Quelle: `BeastOfReincarnationFix.diag.log`.
+
+**WinGDK-Build-Identität:** `SizeOfImage 0xB0E7000`, `TimeDateStamp 0x71FB0449`, 9 Sections,
+`.text` RVA 0x1000 / 0x75A06AC Bytes.
+
+**FSR3 Frame Interpolation: NICHT im Build (jetzt BESTÄTIGT).** `r.FidelityFX.FI.Enabled`
+existiert als String nicht im Image (`none`), während die FSR3-Settings-Strings
+(`FSR3.UseNativeDX12`, `FSR3.QualityMode`: `wide`) vorhanden sind. Dreifach-Beleg
+zusammen mit fehlender FFX-DLL und fehlender Menü-API. Reflex-/Streamline-Strings: keine.
+
+**NGX-Stack lebt:** `_nvngx.dll` (Treiber), `nvngx_dlss.dll` 310.7 laden bei Renderer-Init
+(~22 s); `r.NGX.Enable = 1`. Bemerkenswert: die seitlich abgelegten `nvngx_dlssg.dll`
+(DLSS-G MFGLW) und `nvngx_dlssd.dll` werden vom NGX-Loader **bereits in den Prozess
+geladen** — es fehlt nur der Streamline-Treiber dazu. ReShade-`dxgi.dll` lädt bei +0 ms,
+System-DXGI/D3D12Core bei ~22 s, RenoDX danach; UE4SS ist deaktiviert.
+
+**CVar-Probe:** Readback über `GetConsoleVariable*Value` funktioniert (echte Werte:
+`r.ScreenPercentage = 77`, `r.NGX.Enable = 1`); der Schreibpfad über
+`ExecuteConsoleCommand` griff dagegen nicht (auch Positiv-Kontrolle unverändert) —
+für P2 muss ein funktionierender Set-Pfad gebaut werden (offen, vermutlich
+IConsoleManager-Pattern oder Game-Thread-Dispatch).
+
+**Camera-Signatur — Strategie-Wechsel war nötig und hat funktioniert:**
+- Steam-Signatur exakt und wildcarded: 0 Treffer. 14 Prolog-Kandidaten: alle Fehltreffer
+  (1–6 % Body-Übereinstimmung). Der WinGDK-Build ist mit anderem Codegen/Inlining gebaut.
+- **Die Klassen-Layouts sind dagegen identisch:** Feld-Offsets `0x1AF9` (Flag), `0x25D0`,
+  `0x3C0/0x3C8/0x3E0/0x3E8` (Zeit-Doubles) tauchen im WinGDK-Code unverändert auf,
+  inkl. eines ausgelagerten Helpers `cmp byte [rdx+0x1AF9],0 → cmovne(+0xBC90 / +0x370)`
+  bei `exe+0x266c8f0`.
+- **Eindeutiger Hook-Anker gefunden:** der movsd-Cluster
+  `F2 0F 10 ?? E8 03 00 00 F2 0F 10 ?? C0 03 00 00 F2 0F 5C ?? E0 03 00 00 F2 0F 5C ?? C8 03 00 00`
+  matcht **genau 1×** (`exe+0x39ff8e8`, dieser Build). Basis-Register dort: `rbx` =
+  Kamera-Objekt (Steam: `rdx`). Der Cluster liegt am Funktionsende (danach
+  Cookie-Check/Epilog; Stores nach `[rbx+0x1860..0x1890]`) — für einen safetyhook-
+  **Mid-Hook** irrelevant, Instruktionsgrenze genügt.
+- Konsequenz für §9: Der Camera-Hook wird als Mid-Hook auf den movsd-Cluster gebaut
+  (Signatur versionstolerant, genau-1-Treffer-Gate), Objektzugriff danach über das
+  geteilte Layout. Risiko des Hooks sinkt von „hoch" auf „mittel".
+
+## Addendum 2: Datenfluss des Proxy-Hooks (vollständig disassembliert)
+
+Callback = Proxy-RVA `0x2040` (der 16-Byte-Patch springt dorthin, Installer `0x1E60`).
+Er ist **reiner Datensammler** und ruft selbst keine Streamline-API.
+
+**Was der Callback aus dem Kamera-Objekt (`rdx`) liest — das ist die Layout-Spezifikation
+für unseren Port:**
+
+| Offset | Typ | Bedeutung | Ziel |
+|---|---|---|---|
+| `+0x1AF9` | uint8 | Gate-Flag, muss != 0 sein | — |
+| `+0x25D0..0x25DC` | 4× int32 | `FIntRect` Viewport (left/top/right/bottom), Gültigkeit 1..0x4000 | Render-Extent |
+| `+0x3F0` | 128 B = FMatrix44**d** | **ProjectionMatrix** (LWC/double) | `cameraViewToClip`, daraus FOV/Aspect/Near |
+| `+0x4F0` | 128 B = FMatrix44d | **ViewMatrix** (Orthonormalitäts-Check) | `cameraUp/Right/Fwd`, `clipToPrevClip` |
+| `+0xB08` | 3× double | **Kamera-Weltposition** | `cameraPos` |
+| `+0xBC8` | float | Skalenfaktor (WorldToMeters?), 1.0..1e6 — **im Constants-Build ungenutzt** (UNVERIFIED) | — |
+| `+0x10`, `+0xBC60`, `+0xBC68` | ptr/double | nur Validitäts-Checks | — |
+
+Objektgröße wird per `VirtualQuery` bis `+0xBC70` geprüft → das Objekt ist mit hoher
+Wahrscheinlichkeit **`FViewInfo`/`FSceneView`** (Render-Thread, kein UObject; deshalb
+nicht im Dumper-7-SDK). **Korrektur zur Anker-Analyse:** Die Felder `0x3C0/0x3C8/0x3E0/0x3E8`
+(Zeit-Deltas), auf die unsere movsd-Signatur ankert, werden von der *gehookten
+Spielfunktion* benutzt, **nicht** vom Callback. Für den Port zählt allein, dass wir einen
+Zeiger auf dasselbe Objekt bekommen — die Feldliste oben ist die eigentliche Schnittstelle.
+
+**Ablage:** Der Callback schreibt einen Snapshot unter SRWLock nach `.data 0x64320`
+(Proj, camera-to-world, camPos, fovY, aspect, frameIndex, pixelCount) und sichert bei
+Frame-Wechsel den Vorgänger nach `0x64460` (für `prevClipToClip`). Bei mehreren Views pro
+Frame gewinnt der mit der größten `pixelCount` — so werden Shadow-/Reflection-Views
+ausgesiebt. Das müssen wir 1:1 nachbauen.
+
+**`sl::Constants`-Herkunft** (Aufbau in Proxy-Funktion `0x5B00`, `structVersion = 2`):
+- **Aus dem Camera-Hook:** `cameraViewToClip`, `clipToPrevClip`, `cameraPos`,
+  `cameraUp/Right/Fwd`, `cameraFOV` (`2·atan(1/Proj[1][1])`), `cameraAspectRatio`
+  (`Proj[1][1]/Proj[0][0]`), `cameraNear` (`|Proj[3][2]|`, Fallback 10.0).
+- **Aus NGX-Parametern:** `jitterOffset` (Jitter.Offset.X/Y), `mvecScale`
+  (MV.Scale.X/Y ÷ MVec-Auflösung, Fallback 1.0), `reset`.
+- **Lokal invertiert:** `clipToCameraView`, `prevClipToClip`.
+- **Hartkodiert:** `clipToLensClip` = Identität, `cameraFar` = 1e8, `depthInverted` = true
+  (Reversed-Z), `cameraMotionIncluded` = true, `motionVectors3D/Jittered/orthographic` = false,
+  `motionVectorsInvalidValue` = 0, `cameraPinholeOffset` = 0.
+
+**Aufrufort:** `slGetNewFrameToken` + `slSetConstants` laufen **im NGX-`EvaluateFeature`-Hook**
+(Proxy `0x46A0`/`0x4740` → `0x4AF0` → `0x5B00`), nicht im Camera-Hook und nicht in Present.
+Dort werden auch die Buffer getaggt: `slSetTagForFrame` mit **3 Tags** — Depth
+(`kBufferTypeDepth`, NGX-Param "Depth"), MVec (NGX-Param "MotionVectors") und ein
+drittes mit `resource = nullptr` (BufferType 53, vermutlich HUDless — explizites
+„nicht vorhanden"). **Color/Output/HUDless werden nicht getaggt** → erklärt die
+bekannten UI-Artefakte.
+
+**DLSS-G-Aktivierung:** `slDLSSGSetOptions` mit `mode = eOn`, `numFramesToGenerate = 1`,
+`numBackBuffers = 3`, `colorBufferFormat = R10G10B10A2_UNORM` im **Present-/Swapchain-Pfad**
+(Proxy `0x7B80`), nicht im NGX-Pfad.
+
+**Konsequenz für unsere Architektur:** Der Port braucht drei Hook-Punkte, die alle bereits
+identifiziert sind — Camera-Mid-Hook (Anker `exe+0x39ff8e8`) als Datensammler,
+NGX-`EvaluateFeature`-Detour für Tagging + Constants, und den Present-/Swapchain-Pfad für
+DLSSG-Options. Die Reihenfolge und Arbeitsteilung übernehmen wir unverändert vom Proxy.
+
+## Addendum 3: P1b — Validierungs-Hook widerlegt den movsd-Anker
+
+Erster Validierungslauf (read-only Mid-Hook auf `exe+0x39ff8e8`, Basis `rbx`, 3 Dumps):
+**`layout verdict: MISMATCH`.** Konkret:
+
+- `+0x1AF9` gateFlag = **0** (erwartet != 0)
+- `+0x3F0` und `+0x4F0` exakt **Identitätsmatrizen**, `+0xB08` Position = 0,0,0
+- `+0x25D0` weder plausible `FIntRect` (Werte wie `left 288521790`) noch plausibler
+  Pointer (`0x3e11333711327e3e`) → **beide Lesarten falsch, weil das Objekt falsch ist**
+- Erster Hit bereits bei **+7,2 s**, also deutlich vor Renderer-Init (~22 s)
+- Nur `+0xBC8 = 100` sah plausibel aus (UE-Default `WorldToMeters`) — Zufall bei diesem
+  Objekt-Layout, kein Gegenbeweis.
+
+**Schlussfolgerung:** Die Funktion bei `exe+0x39ff8e8` benutzt zufällig dieselben
+Zeit-Delta-Offsets (`0x3C0/0x3E8`) wie die gehookte Steam-Funktion, operiert aber auf
+einem anderen Objekttyp. Der Anker ist verworfen. Die Methodik hat funktioniert wie
+beabsichtigt: Der Validierungs-Hook hat eine falsche Annahme in einem Testlauf
+aufgedeckt, statt sie in die Implementierung zu tragen.
+
+**Neues Ziel (P1c):** Der Getter bei `exe+0x266c8f0` (26 Bytes, sauberer Funktionsanfang):
+
+```asm
+80 BA F9 1A 00 00 00    cmp    byte ptr [rdx+0x1AF9], 0
+48 8D 8A 90 BC 00 00    lea    rcx, [rdx+0xBC90]
+48 8D 82 70 03 00 00    lea    rax, [rdx+0x370]
+48 0F 45 C1             cmovne rax, rcx
+C3                      ret
+```
+
+Das ist exakt das Flag-Auswahlmuster (`+0x1AF9` wählt zwischen `+0x370` und `+0xBC90`),
+das auch die vom Nexus-Mod gehookte Steam-Funktion verwendet — hier als eigenständiger
+Getter ausgelagert, mit `rdx` = View-Objekt. Signatur ist ohne Wildcards eindeutig und
+enthält alle drei charakteristischen Offsets.
+
+**Layout-Hypothese (UNVERIFIED, wird im nächsten Lauf geprüft):** Beginnt bei `+0x370`
+eine UE5-`FViewMatrices` (Matrizen als `FMatrix44d`, je 128 B), ergäbe die übliche
+Reihenfolge `+0x370` ProjectionMatrix, `+0x3F0` InvProjectionMatrix, `+0x470` ViewMatrix,
+`+0x4F0` InvViewMatrix. Das würde erklären, warum der Nexus-Callback ausgerechnet `+0x3F0`
+und `+0x4F0` liest — und die 4. Zeile der InvViewMatrix wäre unmittelbar die
+Kamera-Weltposition. Der erweiterte Dump prüft beide Substruktur-Varianten
+(`+0x370…` und `+0xBC90…`) und benennt die aktive anhand des Flags.
+
+## Addendum 4: View-Objekt BESTÄTIGT (P1d) — Layout vollständig verifiziert
+
+Methode: `.pdata`-gestützter Inline-Scan (603.930 Funktionseinträge, 1.992 Treffer über
+1.217 Funktionen) → Rangliste nach Anzahl *verschiedener* Muster → Top-Kandidat
+`exe+0x2697180` (Fragmente via chained unwind) mit fünf Mustern auf **`rdi`**.
+Anschließend read-only Mid-Hooks per konfigurierbarer RVA.
+
+**Ergebnis: TREFFER.** Beide `rdi`-Sites (`exe+0x26980b0`, `exe+0x2698223`) liefern
+dasselbe Objekt mit voll plausiblen Werten; die `rsi`-Gegenprobe (`exe+0x1a0afdf`)
+lieferte nichts. Gemessen bei aktivem DLSS auf 5120×1440 (32:9):
+
+| Feld | Wert | Bewertung |
+|---|---|---|
+| `+0x1AF9` gateFlag | **1** → aktive Substruktur ist `+0xBC90` | wie vom Proxy erwartet |
+| `+0x25D0` FIntRect | `0,0,3021,850` | **`FIntRect`-Lesart bestätigt** — DLSS-Renderauflösung (59 % von 5120×1440) |
+| Aspect aus Projektion | 3.5556 | deckt sich mit 3021/850 = 3.554 → **Haupt-View** |
+| fovY | 73.74° | plausibel |
+| `+0xB08` Position | finit, konsistent mit View-Translation | ✔ |
+
+**Der `+0x25D0`-Widerspruch aus Addendum 2 ist damit aufgelöst:** Es ist ein `FIntRect`.
+Die Pointer-Lesart der Steam-Spielfunktion bezog sich auf eine andere Codestelle.
+
+**Verifiziertes `FViewMatrices`-Layout** (Basis `+0x370`, zweite Kopie `+0xBC90`, Auswahl
+per Flag `+0x1AF9`) — hergeleitet aus den echten Zahlenwerten, nicht geraten:
+
+| Offset (Basis `+0x370`) | absolut | Inhalt | Beleg |
+|---|---|---|---|
+| `+0x000` | `0x370` | **ProjectionMatrix (gejittert)** | `M[2][0]/M[2][1]` = TAA-Jitter ≠ 0, `M[2][3]=1`, `M[3][2]=10` (Reversed-Z, Near=10) |
+| `+0x080` | **`0x3F0`** | **Projektion OHNE Jitter** | identisch, aber `M[2][0]=M[2][1]=0` |
+| `+0x100` | `0x470` | **InvProjectionMatrix** | exakte Kehrwerte: `1/0.375=2.6667`, `1/1.3333=0.75`, `1/10=0.1` |
+| `+0x180` | **`0x4F0`** | **ViewMatrix** (world→view) | orthonormal ✔, Translation passt zu `+0xB08` |
+
+**Damit ist die Datenversorgung des Nexus-Mods vollständig erklärt und bestätigt:**
+Er liest `+0x3F0` = **unjitterte** Projektion für `cameraViewToClip` (korrekt — Streamline
+will die Projektion ohne Jitter, der Jitter kommt separat als `jitterOffset` aus NGX) und
+`+0x4F0` = ViewMatrix, deren 3×3 er transponiert, um Kamera-Basisvektoren zu erhalten
+(= korrekte Inversion einer orthonormalen View-Matrix). Beide Offsets sind im WinGDK-Build
+identisch belegt.
+
+**Defekt in P1d (behoben in P1e):** Die Scan-Muster P6–P8 waren als `0F 10 ??` (`movups`)
+spezifiziert. Der Code an Site 1 nutzt aber `movsd` (`F2 0F 10 ??`) — das Muster matchte
+**innerhalb** der Instruktion, wodurch die Hook-Adresse einen Byte zu spät lag
+(`0x26980b0` statt `0x26980af`). Folge: safetyhook relozierte `movups` statt `movsd`,
+was die oberen 64 Bit von `xmm4` mit Fremddaten füllt statt zu nullen — praktisch
+folgenlos, aber ein echter Verhaltenseingriff und damit ein Verstoß gegen die
+Read-only-Zusage. Site 2 (`0x2698223`) ist korrekt ausgerichtet (echtes `movups`), und
+**beide Sites lieferten identische Daten** — der Befund oben ist davon unberührt.
+Konsequenz: Muster müssen präfixbewusst sein (`F2`/`F3`/`66`/REX vor `0F 10`).
+
+**Nächster Schritt (P2):** versionstolerante Signatur statt harter RVA, Snapshot-Sammler
+(global + Prev-Frame, Auswahl über größte Pixelzahl wie der Proxy), danach
+Streamline-Bootstrap. Weiterhin offen: CVar-Schreibpfad.
+
+**Testbedingung für alle Runtime-Läufe:** Das Spiel startet wegen eines Bugs immer mit
+FSR1. DLSS muss im Menü aktiviert werden, sonst laufen weder NGX-Pfad noch die
+DLSS-Renderauflösung — und ohne NGX gibt es später keine Depth/MVec/Jitter-Daten.
+
+## Addendum 5: P2 abgeschlossen — Streamline initialisiert, DLSS-G BESTÄTIGT verfügbar
+
+**Snapshot-Sammler (P2a/P2b) läuft stabil.** Signaturen (register-agnostisch, an
+Struktur-Offsets verankert) lösen mit genau 1 Treffer auf; Site B `exe+0x2698223`,
+Basisregister aus ModR/M dekodiert. Nach Behebung des Frame-Erkennungs-Bugs
+(Vergleich lag auf der Projektions- statt der View-Matrix, dadurch fror der Zustand bei
+konstantem FOV ein) fließen Live-Daten: Frame-Zähler 129 → 1440 in 20 s,
+Kameraposition folgt der Bewegung, `publishes/stored`-Zähler belegen den Durchsatz.
+
+**`slInit` erfolgreich** (`0 / eOk`) mit echten SL-2.12.0-Headern, Preferences als
+`eUnreal`/`5.4`/eigene projectId, Plugin-Pfad auf `NativeDLSSG_Streamline\`,
+Features DLSS-G + Reflex + PCL + DLSS. Streamlines eigenes Logging läuft in unser
+diag.log (`[BoR][SL-log]`).
+
+**Feature-Abfrage auf der echten GPU (Adapter 0, RTX 4070 Ti):**
+
+| Feature | `slIsFeatureSupported` |
+|---|---|
+| **DLSS-G (Frame Generation)** | **`0 (eOk)` → SUPPORTED** |
+| Reflex | `0 (eOk)` → SUPPORTED |
+| PCL | `0 (eOk)` → SUPPORTED |
+| DLSS (Super Resolution) | `0 (eOk)` → SUPPORTED |
+
+`slGetFeatureRequirements(DLSS-G)`: D3D12 = YES, OS 10.0.26200 (nötig 10.0.19041) OK,
+Treiber 610.74 (nötig 512.15) OK. Die Abfrage ohne Adapter meldet ebenfalls `eOk` —
+OS/Treiber sind also nicht der limitierende Faktor. Adapter 1 (zweite Enumeration
+derselben Karte) und der Software-Adapter melden erwartungsgemäß
+`eErrorAdapterNotSupported`; für die Bewertung zählt Adapter 0.
+
+**Damit ist die Machbarkeitsfrage der Executive Summary beantwortet:** Der WinGDK-Build
+bringt DLSS-G nicht mit, aber Hardware, Treiber, OS und die Streamline-Runtime sind im
+Prozess lauffähig, und die Kameradaten liegen validiert vor. Was fehlt, ist reine
+Integrationsarbeit.
+
+**Bekannte Einschränkungen / offene Punkte nach P2:**
+- `frameIndex` zählt derzeit View-Gruppen, nicht präsentierte Frames (Zwischenheuristik);
+  ersetzt durch `BeginFrame()` aus dem Present-Hook in P3.
+- SL-Warnung `Ignoring plugin 'sl.pcl' since it has duplicated unique id` — unkritisch,
+  aber beobachten.
+- `slIsFeatureLoaded` meldet erwartungsgemäß nichts Sinnvolles, solange
+  `slSetD3DDevice` nicht gerufen wurde.
+- CVar-Schreibpfad weiterhin offen (aus P0).
+
+**P3 — verbleibende Bausteine bis echter Frame Generation:**
+1. **`slSetD3DDevice`** mit dem echten `ID3D12Device` des Spiels. Problem: SL will das
+   Device unmittelbar nach seiner Erstellung; unser Diagnose-Thread läuft viel früher.
+2. **Swapchain-Interposition** — DLSS-G gibt generierte Frames ausschließlich über SLs
+   Proxy-Swapchain aus. Entweder IAT-Hook auf `CreateDXGIFactory*`/`D3D12CreateDevice`
+   **vor** der Factory-Erstellung des Spiels (zeitlich machbar: ASI lädt bei +0 ms,
+   DXGI/D3D12 erst bei ~22 s) oder `PreferenceFlags::eUseManualHooking` +
+   `slUpgradeInterface`. **Konflikt:** ReShade liegt als `dxgi.dll` im Spielordner und
+   proxyt dieselben Aufrufe; RenoDX hängt als ReShade-Addon daran. Die Ladereihenfolge
+   muss experimentell geklärt werden.
+3. **NGX-`EvaluateFeature`-Detour** für Depth/MotionVectors/Jitter/MV-Scale/Reset.
+4. **`slSetTagForFrame`** (setzt `PreferenceFlags::eUseFrameBasedResourceTagging`
+   voraus — im aktuellen Default NICHT gesetzt) und **`slSetConstants`** aus
+   ViewState + NGX-Daten.
+5. **`slDLSSGSetOptions`** (`eOn`, 1 generierter Frame, 3 BackBuffer) im Present-Pfad.
+
+## Anhang: Verifikationsstatus der Hauptquellen
+
+- ASI-Architektur: Code vollständig gelesen (Datei:Zeile-Belege in §2).
+- DLSSMOD: Installer-Quelltext + Disassembly der Proxy-DLL; Kernaussagen (Runtime-Scan
+  identisch, keine Disk-Patches, keine EXE-Namen im Binary, Streamline-API-Strings,
+  eingebettete Camera-Signatur 4×, UTF-16-Pfad-Strings) unabhängig nachgeprüft.
+- Game-Build: `package.manifest` + `global.ucas` + Dateisystem-Enumeration; Korrektur
+  gegenüber Erstbefund: Fehlen von FFX-Modulen in `global.ucas` ist für UObject-lose
+  Module beweisfrei → FI-Frage bleibt offen bis P0.

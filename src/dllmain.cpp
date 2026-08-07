@@ -5,6 +5,7 @@
 #include "memory.h"
 #include "screen.h"
 #include "camera.h"
+#include "diagnostics.h"
 
 #include "SDK/Basic.hpp"
 #include "SDK/Engine_classes.hpp"
@@ -244,6 +245,7 @@ DWORD __stdcall Main(void*)
 {
     Logger::Init();
     Config::Init();
+    Diagnostics::Init();
     Camera::Init();
 
     if (GetSDKOffsets()) {
