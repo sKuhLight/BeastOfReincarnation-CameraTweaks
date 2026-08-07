@@ -297,11 +297,13 @@ Runtime-Scan scheitert, ist die Fallback-Quelle `FMinimalViewInfo` aus unserem
 vorhandenen `UCameraModifier`-Callback (FOV, Location, Rotation → Matrizen selbst bauen;
 Jitter kommt weiterhin aus NGX) — UNVERIFIED, ob das für artefaktfreies DLSS-G reicht.
 
-### 8.4 Fallback: OptiScaler (nicht Ziel, dokumentiert der Vollständigkeit halber)
+### 8.4 OptiScaler — KORREKTUR, siehe Addendum 6
 
-OptiScaler kann die nativen DLSS-SR-Inputs abgreifen und OptiFG (= FSR 3.1 FG) liefern —
-**kein DLSS-G**. Da der Nutzer explizit DLSS-FG will, nur Fallback, falls Variante B an
-der Camera-Signatur oder der Swapchain-Übernahme scheitert.
+Die ursprüngliche Aussage hier lautete: „OptiScaler kann die nativen DLSS-SR-Inputs
+abgreifen und OptiFG (= FSR 3.1 FG) liefern — **kein DLSS-G**." **Das war falsch** und hat
+die Richtung dieser Untersuchung mitbestimmt. OptiScaler 0.10 kann über „OptiFG mit
+Upscaler-FG-Source" zusammen mit Streamline 2.12 **echtes DLSS Frame Generation**
+ansteuern. Auf dem Zielsystem läuft genau das — siehe Addendum 6.
 
 ## 9. Required Hooks
 
@@ -631,3 +633,82 @@ Integrationsarbeit.
 - Game-Build: `package.manifest` + `global.ucas` + Dateisystem-Enumeration; Korrektur
   gegenüber Erstbefund: Fehlen von FFX-Modulen in `global.ucas` ist für UObject-lose
   Module beweisfrei → FI-Frage bleibt offen bis P0.
+
+---
+
+## Addendum 6: Abschluss — Projekt eingestellt, OptiScaler ist die Lösung
+
+Stand 2026-08-07. Der Port wird **nicht weitergeführt**. Auf dem Zielsystem läuft DLSS
+Frame Generation inzwischen über **OptiScaler 0.10** (installiert als `dxgi.dll`,
+`Dx12Upscaler = dlss`, `HUDFix = true`) zusammen mit Streamline 2.12 — also über
+„OptiFG mit Upscaler-FG-Source", nicht über FSR3-FG.
+
+**Der Fehler, der diese Untersuchung in die falsche Richtung gelenkt hat:** In §8.4 stand
+ursprünglich, OptiScaler könne ausschließlich FSR-3.1-Frame-Generation erzeugen. Das galt
+für ältere Versionen und war zum Zeitpunkt der Untersuchung bereits überholt. Wäre das von
+Anfang an klar gewesen, wäre OptiScaler die erste Empfehlung gewesen und nicht der
+Fallback.
+
+### Wo der eigene Port steht
+
+Vollständig implementiert und im laufenden Spiel verifiziert:
+
+- Streamline geladen und initialisiert (`slInit` = `eOk`)
+- D3D12-Device und DXGI-Factory interposed (echte SL-Proxy-Objekte, alle 24
+  vtable-Einträge inkl. `CreateSwapChainForHwnd` in `sl.interposer.dll`)
+- `slSetD3DDevice` = `eOk`, DLSS-G/Reflex/PCL/DLSS auf der RTX 4070 Ti `SUPPORTED`
+- View-State-Sammler liefert live unjitterte Projektion, ViewMatrix, Position, Rect
+- NGX-`EvaluateFeature`-Detour liefert Depth, MotionVectors, Jitter, MV-Scale, Reset
+- Alle vier Pflicht-Tags akzeptiert (Depth, MotionVectors, HUDLessColor aus dem
+  NGX-`Output` nach dem Upscaler-Aufruf, Backbuffer/UI als explizites „nicht vorhanden")
+- `slSetConstants` akzeptiert, `slDLSSGSetOptions(eOn)` = `eOk`, Reflex-Optionen gesetzt
+
+**Blockiert bei:** DLSS-G generiert trotzdem keine Frames.
+`numFramesActuallyPresented` bleibt 1, `estimatedVRAMUsageInBytes` 0, `DLSSGStatus` = 0
+(keine Fehlerbits). Kein Fehlercode, dem man folgen könnte. Verbliebene Verdächtige, in
+dieser Reihenfolge:
+
+1. Die Swapchain hat **2 Backbuffer** (`Created swap-chain … buffers 2 (requested 3)`).
+   DLSS-G erwartet 3. Eine Korrektur würde eine eigene COM-Hülle um die
+   (bereits SL-eigene) Factory erfordern, um `BufferCount` bei der Swapchain-Erstellung
+   anzuheben.
+2. `eFailGetCurrentBackBufferIndexNotCalled` — laut `sl_dlss_g.h` müssen D3D-Integrationen
+   `IDXGISwapChain3::GetCurrentBackBufferIndex` aufrufen. Unreal tut das offenbar nicht.
+   Das Bit war nie gesetzt, könnte aber erst bei tatsächlichem FG-Anlauf gesetzt werden.
+   Wir kommen an die Proxy-Swapchain nicht heran (die Factory ist SLs eigener Proxy,
+   ihre `CreateSwapChain*`-Aufrufe laufen nicht durch unseren Wrapper) — offene Lücke.
+3. Präsentation läuft über DWM-Komposition (`fullscreen iFlip is 0`), nicht über
+   Independent Flip.
+
+**Widerlegte Hypothesen** (dokumentiert, damit sie niemand erneut verfolgt):
+Reihenfolge-Problem beim Einschalten (die FG-Puffer blieben nachweislich 83 s bestehen);
+Reflex fehlt (Plugin geladen, Optionen akzeptiert); `slDLSSGGetState` vom falschen Thread
+(die Abfrage lief immer schon aus dem NGX-Hook auf dem Render-Thread).
+
+### Warum eingestellt
+
+- OptiScaler erreicht das Ziel bereits und ist ausgereift.
+- Es löst mit seinem HUD-Fix ein Problem, das dieser Port **strukturell nicht lösen kann**:
+  Unreal komponiert das HUD direkt in den Backbuffer, es gibt keine separate UI-Ebene zum
+  Taggen. Selbst mit generierten Frames hätte der Port ein flimmerndes HUD.
+- Der verbliebene Weg ist offen, nicht kurz: COM-Hülle um die Factory, danach die nächste
+  Unbekannte.
+
+### Was aus dieser Arbeit weiterhin nützlich ist
+
+- Die Untersuchung selbst (Addenda 1–5): belastbares Wissen über den WinGDK-Build.
+- Die Diagnose-Werkzeuge in `src/diagnostics.cpp`, alle opt-in und default aus:
+  Modul-Dump mit Watcher, PE-Sections, CVar-String-Scan + Set/Readback-Sonde,
+  `.pdata`-gestützter Funktionsauflöser, Inline-Zugriffs-Scan mit Ranking und der
+  read-only Layout-Validierungs-Hook. Damit lässt sich in diesem Spiel jede
+  Engine-Struktur finden und verifizieren, statt sie zu raten.
+- `src/viewstate.cpp`: verifizierter Zugriff auf `FViewMatrices` des Haupt-Views.
+- Die reparierte `Hook::HookIATByName` (die alte `HookIAT` konnte per Konstruktion nie
+  treffen — siehe Commit-Historie).
+
+### Sicherheitshinweis
+
+`[Diagnostics] Enabled` ist der Hauptschalter für alles hier Beschriebene. Solange er
+`false` ist, wird nichts gehookt. **Wer ihn wieder einschaltet, während OptiScaler
+installiert ist, muss `RedirectGraphicsInit = false` und `[DLSSG] Enable = false` lassen** —
+sonst streiten sich zwei Systeme um denselben Streamline-Stack.

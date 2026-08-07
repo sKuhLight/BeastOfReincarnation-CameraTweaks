@@ -1,0 +1,126 @@
+#pragma once
+
+#include <functional>
+#include <string>
+#include <string_view>
+
+// P4 of the DLSS-G runtime port (docs/windgk_dlssg_investigation.md, Addendum 2).
+//
+// This is the last missing link between the two halves that already work:
+//
+//   ViewState  -> camera matrices, camera position, render rect  (live, verified)
+//   Streamline -> initialised SDK, device set, DLSS-G plugin loaded, proxy swapchain
+//
+// What was still missing is the per-frame payload Streamline needs and only the
+// renderer knows: the depth and motion vector RESOURCES, the TAA jitter, the motion
+// vector scale and the reset flag. Exactly like the NativeDLSSG proxy we take those
+// from the NGX parameters the game hands to DLSS Super Resolution, i.e. from
+// NVSDK_NGX_D3D12_EvaluateFeature - an API level source that does not depend on the
+// build (Addendum 2, "Aufrufort").
+//
+// Everything in here happens BEFORE the original EvaluateFeature call and can never
+// prevent it: the caller in gfxinit.cpp always forwards and always returns the
+// original result. This module is therefore free to fail; it just stops feeding SL.
+//
+// The header deliberately mentions neither NGX nor D3D nor Streamline types, so
+// gfxinit.cpp does not gain a single new include from it.
+namespace DlssG
+{
+    using LogSink = std::function<void(std::string_view)>;
+
+    // Everything the [DLSSG] INI section controls, in one place so adding a switch does not
+    // change the signature again.
+    struct Settings
+    {
+        // The [DLSSG] Enable switch. When false the whole data pipeline still runs (tags +
+        // constants are pushed to SL every frame) but slDLSSGSetOptions is never called with
+        // eOn, so no frame is ever generated. That is the state the pipeline is verified in.
+        bool enableFrameGeneration = false;
+
+        // [DLSSG] EarlyEnable. WHEN slDLSSGSetOptions(eOn) is called for the first time.
+        //
+        // Streamline creates its frame-generation buffers ("fake swapchain buffers") while it
+        // builds the proxy swapchain, and it keeps them only if DLSS-G is switched on at that
+        // moment. The swapchain is created seconds before the user can select DLSS in the
+        // menu, i.e. long before the first NGX EvaluateFeature - so a first eOn that waits for
+        // that call arrives after the decision has already been made.
+        //
+        //   true  (default) - eOn is sent as soon as slSetD3DDevice succeeded, before the
+        //                     swapchain exists, with only the mandatory fields set.
+        //   false           - the old behaviour: the first eOn is the fully specified one from
+        //                     the NGX path. Kept so the two orders can be compared.
+        //
+        // The fully specified call happens in BOTH cases; sl_dlss_g.h allows the options to
+        // change at runtime, and everything the early call leaves out is marked "Optional".
+        bool earlyEnable = true;
+
+        // [DLSSG] FrameTokenMode. "sl" (default) hands nullptr to slGetNewFrameToken so
+        // Streamline owns the frame index; "own" restores the pre-fix behaviour of passing
+        // our own monotonic counter. Anything else falls back to "sl" with a log line.
+        std::string frameTokenMode = "sl";
+
+        // [DLSSG] EnableReflex. NVIDIA requires Reflex to be active while DLSS-G runs.
+        bool enableReflex = true;
+
+        // [DLSSG] StatePollSeconds. How long slDLSSGGetState is reported unconditionally
+        // every two seconds. Afterwards it is still polled, but only changes are written.
+        int statePollSeconds = 600;
+
+        // [DLSSG] TagHudLess. Streamline registers FOUR required tags for kFeatureDLSS_G:
+        // Depth, MotionVectors, HUDLessColor and UIColorAndAlpha. We only ever supplied the
+        // first two, which is why DLSS-G accepted the options but never generated a frame.
+        // The NGX "Output" resource - the finished upscaled image before the UI is composed
+        // on top - is exactly what HUDLessColor asks for. This switch exists to turn that
+        // one tag off again for an A/B test.
+        bool tagHudLess = true;
+
+        // [DLSSG] HudLessAfterEvaluate. Where the HUDLessColor tag is set relative to the
+        // original NVSDK_NGX_D3D12_EvaluateFeature call.
+        //   true  (default) - AFTER. The tag then names a resource whose content is the
+        //                     upscaled image of THIS frame, and the eValidUntilPresent
+        //                     promise ("this resource does not change until Present") is
+        //                     actually true, because the only writer - the upscaler - has
+        //                     already run.
+        //   false           - BEFORE, bundled into the same slSetTagForFrame call as depth
+        //                     and motion vectors, the way the NativeDLSSG proxy does it.
+        bool hudLessAfterEvaluate = true;
+    };
+
+    // ngxLog     - "[BoR][NGX]"   : what we read out of the NGX parameters.
+    // dlssgLog   - "[BoR][DLSSG]" : what Streamline does with it.
+    void Configure(const LogSink& ngxLog, const LogSink& dlssgLog, const Settings& settings);
+
+    // True once Configure() has run. gfxinit only hands over the NGX entry points
+    // when this is true, so an unconfigured build behaves exactly as before.
+    bool Armed();
+
+    // Called from the D3D12CreateDevice wrapper the moment slSetD3DDevice has returned eOk,
+    // i.e. on the game's own thread and BEFORE the game creates its swapchain. This is the
+    // only window in which switching DLSS-G on can still influence how Streamline builds
+    // that swapchain. Does nothing unless [DLSSG] Enable and [DLSSG] EarlyEnable are both
+    // true; never throws, never reports anything the caller has to act on.
+    void OnStreamlineDeviceSet() noexcept;
+
+    // Every message Streamline emits through its own log callback, forwarded here before it
+    // is written out. Read-only observation: it counts the swapchain-buffer lifecycle lines
+    // ("cloneFakeBuffers: ENTRY", "vram free ... fake-swapchain-buffer") so the log can state
+    // afterwards whether the frame-generation buffers survived the swapchain creation.
+    // Called from Streamline's threads; never throws.
+    void OnStreamlineLogLine(std::string_view message) noexcept;
+
+    // Called from the NVSDK_NGX_D3D12_EvaluateFeature wrapper, on the render thread,
+    // before the original call. `commandList` is the ID3D12GraphicsCommandList and
+    // `ngxParameters` the NVSDK_NGX_Parameter* of that call. Never throws, never
+    // touches the parameters, never returns anything the caller has to act on.
+    void OnEvaluateFeature(void* commandList, const void* ngxParameters) noexcept;
+
+    // Called from the same wrapper immediately AFTER the original call returned, on the
+    // same thread. Everything it needs was stashed by OnEvaluateFeature; when that one
+    // bailed out, or [DLSSG] HudLessAfterEvaluate is false, this is a no-op.
+    //
+    // Its only job is the kBufferTypeHUDLessColor tag: the NGX "Output" resource only
+    // holds this frame's upscaled image once the original EvaluateFeature has recorded
+    // the upscaling pass into the command list. Depth and motion vectors are INPUTS and
+    // must stay where they are - before the original call.
+    void OnEvaluateFeatureDone() noexcept;
+}

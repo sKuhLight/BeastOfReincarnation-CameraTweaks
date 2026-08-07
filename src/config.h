@@ -205,6 +205,40 @@ namespace Config
     // successful Streamline init; this is the first switch that changes what the game gets.
     inline Item<bool> DiagRedirectGraphicsInit { "Diagnostics", "RedirectGraphicsInit", false };
 
+    // Frame generation. Its own section, because this is a feature and no longer a
+    // diagnostic. The NGX data pipeline (buffer tags + common constants) runs as soon as the
+    // graphics redirection is on; this switch decides only whether slDLSSGSetOptions is ever
+    // called with mode = eOn, i.e. whether frames are actually generated.
+    inline Item<bool> DlssgEnable { "DLSSG", "Enable", false };
+    // WHEN slDLSSGSetOptions(eOn) is called for the first time.
+    //   true  - immediately after slSetD3DDevice succeeded, i.e. BEFORE the game creates its
+    //           swapchain. Streamline allocates the frame-generation buffers while it builds
+    //           the proxy swapchain, and it only keeps them if DLSS-G is on at that moment.
+    //   false - only from the first NGX EvaluateFeature, i.e. once the user has switched DLSS
+    //           on in the menu. That is the old behaviour, kept so the two can be compared.
+    // The later, fully specified call happens in both cases.
+    inline Item<bool> DlssgEarlyEnable { "DLSSG", "EarlyEnable", true };
+    // Who owns the frame index behind slGetNewFrameToken.
+    //   "sl"  - frameIndex = nullptr, Streamline counts frames itself. Constants and buffer
+    //           tags then land on the same frame the DLSS-G present path reads them back on.
+    //   "own" - our own monotonic counter (the pre-fix behaviour), kept for A/B comparison.
+    inline Item<std::string> DlssgFrameTokenMode { "DLSSG", "FrameTokenMode", "sl" };
+    // Reflex is a hard requirement of DLSS-G. This switch exists to isolate it: with it off
+    // no slReflexSetOptions / slReflexSleep / slPCLSetMarker call is ever made.
+    inline Item<bool> DlssgEnableReflex { "DLSSG", "EnableReflex", true };
+    // How long the two-second slDLSSGGetState line keeps being written. After that the state
+    // is still polled, but a line is only written when something actually changes.
+    inline Item<int> DlssgStatePollSeconds { "DLSSG", "StatePollSeconds", 600, 0, 7200 };
+    // Streamline registers four REQUIRED buffer tags for DLSS-G: Depth, MotionVectors,
+    // HUDLessColor and UIColorAndAlpha. Only the first two were ever supplied, which is why
+    // DLSS-G accepted mode = eOn but never presented a generated frame. This tags the NGX
+    // "Output" resource - the upscaled image before the UI is composed onto it - as
+    // HUDLessColor, and submits the two buffers we do not have with a null resource.
+    inline Item<bool> DlssgTagHudLess { "DLSSG", "TagHudLess", true };
+    // Where that tag is set: true = after the original EvaluateFeature (the resource then
+    // really holds this frame's image), false = bundled into the pre-evaluate call.
+    inline Item<bool> DlssgHudLessAfterEvaluate { "DLSSG", "HudLessAfterEvaluate", true };
+
     inline Item<bool>  AdjustFinisherCamera { "Finisher Camera Adjustments", "Enabled", true };
     inline Item<bool>  FinisherUseGameplayValues { "Finisher Camera Adjustments", "UseGameplayValues", true };
     inline Item<float> FinisherFOVOffset { "Finisher Camera Adjustments", "FOVOffset", 0.0f, -60.0f, 60.0f };

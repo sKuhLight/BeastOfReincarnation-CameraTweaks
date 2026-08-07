@@ -18,6 +18,7 @@
 #include "viewstate.h"
 #include "streamline.h"
 #include "gfxinit.h"
+#include "dlssg.h"
 
 // Read-only diagnostics for the DLSS-G runtime port (docs/windgk_dlssg_investigation.md
 // §6/§10). Nothing here changes engine behaviour; the only write is the console-variable
@@ -47,6 +48,11 @@ namespace Diagnostics
         // The SL runtime state watch runs for a minute after the first factory and reports on
         // its own thread; its own tag keeps those lines greppable apart from the hook narration.
         constexpr const char* TagSlState    = "[BoR][SLState]";
+        // P4. What the NGX EvaluateFeature detour reads out of the game's DLSS parameters,
+        // and what Streamline makes of it. Two tags, because the first answers "does the
+        // renderer give us usable data" and the second "does DLSS-G accept it".
+        constexpr const char* TagNgx        = "[BoR][NGX]";
+        constexpr const char* TagDlssg      = "[BoR][DLSSG]";
 
         constexpr size_t MaxLoggedHits = 16;
         constexpr size_t HexDumpBytes = 0x1A0;
@@ -2383,6 +2389,31 @@ namespace Diagnostics
                 [](std::string_view message) { Emit(TagSlLog, message); });
 
             GfxInit::SetStateLogSink(SlStateSink);
+
+            // P4, armed before the loader detours go in so the NGX entry points are already
+            // covered the first time the game asks for them (~+11.6 s). Both switches are a
+            // precondition: without the GetProcAddress detour there is nothing to hook, and
+            // without the redirection there is no Streamline device and no proxy swapchain,
+            // so tags and constants would go nowhere.
+            if (Config::DiagObserveGraphicsInit && Config::DiagRedirectGraphicsInit) {
+                DlssG::Settings dlssgSettings{};
+                dlssgSettings.enableFrameGeneration = Config::DlssgEnable;
+                dlssgSettings.earlyEnable           = Config::DlssgEarlyEnable;
+                dlssgSettings.frameTokenMode        = Config::DlssgFrameTokenMode.Get();
+                dlssgSettings.enableReflex          = Config::DlssgEnableReflex;
+                dlssgSettings.statePollSeconds      = Config::DlssgStatePollSeconds;
+                dlssgSettings.tagHudLess            = Config::DlssgTagHudLess;
+                dlssgSettings.hudLessAfterEvaluate  = Config::DlssgHudLessAfterEvaluate;
+
+                DlssG::Configure(
+                    [](std::string_view message) { Emit(TagNgx, message); },
+                    [](std::string_view message) { Emit(TagDlssg, message); },
+                    dlssgSettings);
+            }
+            else if (Config::DlssgEnable) {
+                Emit(TagDlssg, "[DLSSG] Enable = true, but ObserveGraphicsInit and RedirectGraphicsInit are not BOTH on.");
+                Emit(TagDlssg, "  The NGX detour is not installed and nothing is fed to Streamline. Frame generation stays off.");
+            }
 
             if (Config::DiagObserveGraphicsInit)
                 GfxInit::Observe(GfxInitSink);

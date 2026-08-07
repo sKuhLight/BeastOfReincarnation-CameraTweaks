@@ -1,11 +1,16 @@
 #include "stdafx.h"
 #include "globals.h"
 #include "streamline.h"
+// Only for the read-only observation of SL's own log lines (DlssG::OnStreamlineLogLine).
+// dlssg.h deliberately names neither an SL nor a D3D type, so this costs no include.
+#include "dlssg.h"
 
 #include <winver.h>
 #include <dxgi.h>
 
 #include <chrono>
+#include <mutex>
+#include <unordered_map>
 
 // The official NVIDIA Streamline 2.12.0 headers (external/streamline/include, MIT).
 // They match the shipped sl.interposer.dll 2.12.0.0 exactly, so every structure below
@@ -270,13 +275,72 @@ namespace Streamline
         }
 
         //
+        // ------------------------------------------------------------- SL log deduplication
+        //
+        // Streamline at eVerbose writes several lines PER FRAME, and some of them repeat
+        // unchanged for the entire session - "missing common constants" is the one that
+        // matters here, because switching DLSS-G on before the first tag has ever been
+        // submitted produces exactly that, once per frame, until the user selects DLSS.
+        // Written out one by one those lines bury everything else in the log.
+        //
+        // The rule, chosen so nothing can be lost:
+        //   * the FIRST occurrence of a message is always written, verbatim;
+        //   * every repetition is counted and suppressed;
+        //   * at most once per RepeatSummaryMs a repeated message is written again, with the
+        //     number of suppressed occurrences appended.
+        //
+        // Two messages count as the same when they are equal after every run of digits has
+        // been collapsed to '#', so lines that differ only in a frame number, a pointer or a
+        // timestamp fold into one. The table is capped; beyond the cap nothing is folded and
+        // every line is written, because silently dropping is worse than a long log.
+        //
+        constexpr uint64_t RepeatSummaryMs = 5000;
+        constexpr size_t   RepeatMaxKeys   = 1024;
+
+        struct RepeatEntry
+        {
+            uint64_t suppressed   = 0;
+            uint64_t lastEmitTick = 0;
+        };
+
+        std::mutex                                  repeatMutex;
+        std::unordered_map<std::string, RepeatEntry> repeats;
+        uint64_t                                     repeatTableFull = 0;
+
+        // The swapchain-buffer lifecycle lines are the evidence the whole ordering question
+        // turns on, and consecutive ones differ only in numbers - exactly what the folding
+        // above collapses. They are therefore never folded: whoever reads the log has to see
+        // every single create and every single release, in order, with its timestamp.
+        bool NeverFold(std::string_view text)
+        {
+            return text.find("cloneFakeBuffers")      != std::string_view::npos
+                || text.find("fake-swapchain-buffer") != std::string_view::npos
+                || text.find("Created swap-chain")    != std::string_view::npos;
+        }
+
+        std::string CollapseDigits(std::string_view text)
+        {
+            std::string key;
+            key.reserve(text.size());
+
+            bool inDigits = false;
+            for (const char c : text) {
+                const bool digit = (c >= '0' && c <= '9');
+                if (!digit)          key += c;
+                else if (!inDigits)  key += '#';
+                inDigits = digit;
+            }
+            return key;
+        }
+
+        //
         // Streamline's own log callback. SL calls this from its own threads and keeps
         // calling it after Probe() has returned, so it must not touch anything with a
         // shorter lifetime than the process.
         //
         void SlLogCallback(sl::LogType type, const char* message)
         {
-            if (!slLogSink || !message) return;
+            if (!message) return;
 
             // SL terminates its messages with a newline; a log file with one message per
             // line is worth the two lines it costs to strip it.
@@ -285,11 +349,61 @@ namespace Streamline
                 text.remove_suffix(1);
             if (text.empty()) return;
 
+            // The observation comes FIRST and is never deduplicated: it counts swapchain
+            // buffer events, and a folded-up line is an event it would not see.
+            DlssG::OnStreamlineLogLine(text);
+
+            if (!slLogSink) return;
+
             const char* level = "info ";
             if (type == sl::LogType::eWarn)  level = "WARN ";
             if (type == sl::LogType::eError) level = "ERROR";
 
-            slLogSink(std::format("{} {}", level, text));
+            if (NeverFold(text)) {
+                slLogSink(std::format("{} {}", level, text));
+                return;
+            }
+
+            const uint64_t now = GetTickCount64();
+            std::string    line;
+            bool           tableJustFilled = false;
+
+            {
+                std::lock_guard<std::mutex> lock(repeatMutex);
+
+                std::string key = CollapseDigits(text);
+
+                const auto it = repeats.find(key);
+                if (it == repeats.end()) {
+                    if (repeats.size() < RepeatMaxKeys) {
+                        repeats.emplace(std::move(key), RepeatEntry{ 0, now });
+                    }
+                    else {
+                        // The cap is reached. Nothing is folded from here on, and that is
+                        // said once so a suddenly growing log is not mistaken for a change
+                        // in Streamline's behaviour.
+                        tableJustFilled = (repeatTableFull == 0);
+                        ++repeatTableFull;
+                    }
+                    line = std::format("{} {}", level, text);
+                }
+                else {
+                    ++it->second.suppressed;
+                    if (now - it->second.lastEmitTick < RepeatSummaryMs) return;
+
+                    line = std::format("{} {}   [this message repeated {} more time(s) in the last {} ms; identical "
+                                       "repetitions are folded up]",
+                        level, text, it->second.suppressed, now - it->second.lastEmitTick);
+                    it->second.suppressed   = 0;
+                    it->second.lastEmitTick = now;
+                }
+            }
+
+            if (tableJustFilled)
+                slLogSink(std::format("info  [BoR] the SL message table has reached its cap of {} distinct messages - "
+                                      "from here on nothing is folded up and every line is written.", RepeatMaxKeys));
+
+            slLogSink(line);
         }
 
         // Reads the version resource as a data file, without executing any code from it.

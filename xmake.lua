@@ -41,7 +41,7 @@ target(name)
     set_prefixname("")
     set_extension(".asi")
 
-    add_includedirs("src", "src/resources", "external/safetyhook/include", "external/mINI/src/mini", "external/streamline/include")
+    add_includedirs("src", "src/resources", "external/safetyhook/include", "external/mINI/src/mini", "external/streamline/include", "external/ngx/include")
     add_headerfiles("src/**.h")
     add_files("src/*.cpp", "src/resources/version.rc", "external/safetyhook/src/**.cpp", "src/SDK/Basic.cpp", "src/SDK/CoreUObject_functions.cpp", "src/SDK/Engine_functions.cpp", "src/SDK/UMG_functions.cpp")
 
