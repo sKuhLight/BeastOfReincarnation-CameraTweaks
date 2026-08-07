@@ -17,6 +17,7 @@
 
 #include "viewstate.h"
 #include "streamline.h"
+#include "gfxinit.h"
 
 // Read-only diagnostics for the DLSS-G runtime port (docs/windgk_dlssg_investigation.md
 // §6/§10). Nothing here changes engine behaviour; the only write is the console-variable
@@ -42,6 +43,10 @@ namespace Diagnostics
         // threads, keep arriving after the probe has finished, and have to be greppable
         // separately from our narration.
         constexpr const char* TagSlLog      = "[BoR][SL-log]";
+        constexpr const char* TagGfxInit    = "[BoR][GfxInit]";
+        // The SL runtime state watch runs for a minute after the first factory and reports on
+        // its own thread; its own tag keeps those lines greppable apart from the hook narration.
+        constexpr const char* TagSlState    = "[BoR][SLState]";
 
         constexpr size_t MaxLoggedHits = 16;
         constexpr size_t HexDumpBytes = 0x1A0;
@@ -2358,10 +2363,36 @@ namespace Diagnostics
             Emit(TagUE, "CVar survey finished.");
         }
 
+        const GfxInit::LogSink GfxInitSink  = [](std::string_view message) { Emit(TagGfxInit, message); };
+        const GfxInit::LogSink SlStateSink  = [](std::string_view message) { Emit(TagSlState, message); };
+
         DWORD __stdcall Run(void*)
         {
             Emit(TagPE, std::format("{} v{} diagnostics, exe {} at 0x{:016x}, timestamp {}",
                 FixName, FixVersion, ExeName, reinterpret_cast<uintptr_t>(ExeModule), Logger::GetModuleTimestamp(ExeModule)));
+
+            // First thing in the thread, before any scan that could take seconds: the loader
+            // detours have to be in place before the game touches D3D. Everything below is
+            // allowed to be slow, this is not.
+            //
+            // The Streamline sinks are handed over first: the redirection can trigger
+            // Streamline's initialisation from a game thread at any moment after it is armed,
+            // and that initialisation must not be silent.
+            Streamline::SetLogSinks(
+                [](std::string_view message) { Emit(TagStreamline, message); },
+                [](std::string_view message) { Emit(TagSlLog, message); });
+
+            GfxInit::SetStateLogSink(SlStateSink);
+
+            if (Config::DiagObserveGraphicsInit)
+                GfxInit::Observe(GfxInitSink);
+
+            // Armed IMMEDIATELY, before the (slow) Streamline probe. The game creates its
+            // device roughly 1.5 s into the process while slInit alone costs about 2 s, so
+            // arming after the init would always arm too late. The initialisation is lazy
+            // instead: the first redirected call performs it synchronously.
+            if (Config::DiagRedirectGraphicsInit)
+                GfxInit::ArmRedirection(GfxInitSink);
 
             if (Config::DiagDumpPESections)
                 DumpPESections();

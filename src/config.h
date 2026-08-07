@@ -198,6 +198,12 @@ namespace Config
     // Loads the Streamline runtime shipped next to the ASI and reports what it exposes.
     // It only loads and queries: no slInit, no frame generation, no swapchain interposition.
     inline Item<bool> DiagStreamlineProbe     { "Diagnostics", "StreamlineProbe", false };
+    // P3a mode 1: watches how the game reaches DXGI/D3D12 (import table + loader detours).
+    // Passes every call through unchanged and only logs.
+    inline Item<bool> DiagObserveGraphicsInit  { "Diagnostics", "ObserveGraphicsInit", false };
+    // P3a mode 2: hands the DXGI/D3D12 entry points to sl.interposer.dll. Needs mode 1 and a
+    // successful Streamline init; this is the first switch that changes what the game gets.
+    inline Item<bool> DiagRedirectGraphicsInit { "Diagnostics", "RedirectGraphicsInit", false };
 
     inline Item<bool>  AdjustFinisherCamera { "Finisher Camera Adjustments", "Enabled", true };
     inline Item<bool>  FinisherUseGameplayValues { "Finisher Camera Adjustments", "UseGameplayValues", true };

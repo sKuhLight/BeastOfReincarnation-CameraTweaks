@@ -84,5 +84,16 @@ namespace Hook
         static SafetyHookInline hook_name{}; \
         Hook::CreateInlineHook(hook_name, label, module, moduleName, pattern, offset, detour);
     
-    BOOL HookIAT(HMODULE callerModule, char const* targetModule, const void* targetFunction, void* detourFunction);
+    // Patches one entry of callerModule's import address table, located through the import
+    // NAME table (OriginalFirstThunk / IMAGE_IMPORT_BY_NAME) rather than by comparing the
+    // address the slot currently holds - see the comment in memory.cpp for why the address
+    // comparison the old HookIAT used could never match.
+    //
+    // targetModule: descriptor name to match case-insensitively, or nullptr to search all
+    //               descriptors (needed for api-ms-win-core-libraryloader-* API sets).
+    // originalOut:  receives the pre-patch slot value - the pointer the detour must forward to.
+    // matchedModuleOut: receives the descriptor name that matched (points into the PE image).
+    bool HookIATByName(HMODULE callerModule, const char* targetModule, const char* functionName,
+                       void* detourFunction, void** originalOut = nullptr,
+                       const char** matchedModuleOut = nullptr);
 }

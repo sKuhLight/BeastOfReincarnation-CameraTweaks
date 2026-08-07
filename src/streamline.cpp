@@ -5,6 +5,8 @@
 #include <winver.h>
 #include <dxgi.h>
 
+#include <chrono>
+
 // The official NVIDIA Streamline 2.12.0 headers (external/streamline/include, MIT).
 // They match the shipped sl.interposer.dll 2.12.0.0 exactly, so every structure below
 // is the real layout rather than something reconstructed from a disassembly.
@@ -91,6 +93,24 @@ namespace Streamline
 
         HMODULE interposerModule = nullptr;
         bool    probed = false;
+        // Set only when slInit returned eOk. Everything that wants to push work into SL has
+        // to check this, not just the module handle.
+        std::atomic<bool> initialised{ false };
+        // Set when an initialisation attempt ran and did not succeed. Without it every
+        // wrapper call would retry the two-second load again and again.
+        std::atomic<bool> initFailed{ false };
+        // Guards the one and only initialisation. timed_mutex, not mutex: a second thread
+        // must never be able to block the game indefinitely.
+        std::timed_mutex  initMutex;
+        std::atomic<unsigned long> initThread{ 0 };   // thread currently inside DoInitialise
+        constexpr int InitWaitSeconds = 30;
+
+        // The device slSetD3DDevice was called with, for the port steps after this one.
+        std::atomic<void*> deviceForSl{ nullptr };
+
+        // Default to a sink that swallows everything: every helper below calls this
+        // unconditionally, and an empty std::function would throw.
+        LogSink probeLog = [](std::string_view) {};
 
         // Everything sl::Preferences points at must outlive slInit, and SL keeps calling
         // the log callback long after Probe() returns. So all of it lives at namespace
@@ -515,7 +535,21 @@ namespace Streamline
             preferences.allocateCallback   = nullptr;
             preferences.releaseCallback    = nullptr;
             preferences.logMessageCallback = SlLogCallback;
-            // flags stays at the header default (see the log line below).
+
+            // Two flags on top of the header default (eDisableCLStateTracking | eAllowOTA |
+            // eLoadDownloadedPlugins):
+            //
+            //   eUseDXGIFactoryProxy          - without it SL does not hand back a new object
+            //     from CreateDXGIFactory*, it patches the v-table entries of the ORIGINAL dxgi
+            //     object in place. sl_core_types.h names injected overlays - i.e. exactly this
+            //     mod - as the case the flag exists for, and a real proxy object is both the
+            //     more robust and the far more verifiable of the two.
+            //   eUseFrameBasedResourceTagging - slSetTagForFrame (the next port step) requires
+            //     it, and it can only be set at slInit time. Setting it now saves a restart.
+            preferences.flags = preferences.flags
+                              | sl::PreferenceFlags::eUseDXGIFactoryProxy
+                              | sl::PreferenceFlags::eUseFrameBasedResourceTagging;
+
             preferences.featuresToLoad     = FeaturesToLoad;
             preferences.numFeaturesToLoad  = static_cast<uint32_t>(std::size(FeaturesToLoad));
             preferences.applicationId      = 0;         // we have no NVIDIA app id -> engine/project identify us
@@ -532,8 +566,14 @@ namespace Streamline
             log(std::format("  numPathsToPlugins  = {}", preferences.numPathsToPlugins));
             log("  pathToLogsAndData  = nullptr (SL writes no log file of its own; everything arrives through the callback)");
             log("  logMessageCallback = set -> every SL message is written with the [BoR][SL-log] tag");
-            log(std::format("  flags              = 0x{:016x} [{}]  (header default, unchanged)",
+            log(std::format("  flags              = 0x{:016x} [{}]",
                 static_cast<uint64_t>(preferences.flags), DescribePreferenceFlags(preferences.flags)));
+            log("    header default was eDisableCLStateTracking | eAllowOTA | eLoadDownloadedPlugins;");
+            log("    ADDED eUseDXGIFactoryProxy      -> SL returns a real proxy factory instead of patching the");
+            log("                                       v-table of the original dxgi object (the documented mode for");
+            log("                                       overlays that operate via injection, which is what we are).");
+            log("    ADDED eUseFrameBasedResourceTagging -> required by slSetTagForFrame in the next port step and");
+            log("                                       settable only here, at slInit time.");
             log(std::format("  numFeaturesToLoad  = {}", preferences.numFeaturesToLoad));
             for (const sl::Feature feature : FeaturesToLoad)
                 log(std::format("    feature {:<5} {}", feature, FeatureName(feature)));
@@ -588,6 +628,182 @@ namespace Streamline
             for (const sl::Feature feature : FeaturesToLoad)
                 QueryRequirements(log, feature);
         }
+
+        //
+        // ------------------------------------------------------------ the initialisation
+        //
+        // Everything that has to happen exactly once: load the interposer, resolve the
+        // exports, call slInit. Deliberately free of any diagnostic query, so it can also
+        // run on a game thread inside a graphics wrapper without doing more than necessary.
+        // Runs under initMutex; never call it directly.
+        //
+        bool DoInitialise()
+        {
+            const LogSink& log = probeLog;
+
+            const std::filesystem::path directory = PayloadDirectory();
+            if (directory.empty()) {
+                log("aborted: GetModuleFileNameW(ThisModule) failed, the payload directory cannot be derived.");
+                return false;
+            }
+
+            log(std::format("payload directory: {}", directory.string()));
+
+            std::error_code ec;
+            if (!std::filesystem::is_directory(directory, ec)) {
+                log("aborted: the payload directory does not exist. Copy the seven SL 2.12.0 DLLs there and re-run.");
+                return false;
+            }
+
+            // Inventory first, and deliberately without loading anything: if a file is missing
+            // or is the wrong version, that has to be visible in the log even when the load
+            // below succeeds by falling back to a copy somewhere else on the search path.
+            size_t present = 0;
+            for (const PayloadFile& file : PayloadFiles) {
+                const std::filesystem::path path = directory / file.name;
+                std::error_code sizeEc;
+                const uintmax_t bytes = std::filesystem::file_size(path, sizeEc);
+
+                if (sizeEc) {
+                    log(std::format("payload: {:<20} MISSING   - {}", WideToUtf8(file.name), file.role));
+                    continue;
+                }
+
+                ++present;
+                log(std::format("payload: {:<20} {:>10} bytes, version {:<16} - {}",
+                    WideToUtf8(file.name), bytes, FileVersion(path.wstring()), file.role));
+            }
+            log(std::format("payload: {} of {} expected files present.", present, std::size(PayloadFiles)));
+
+            if (const HMODULE existing = GetModuleHandleW(Interposer))
+                log(std::format("NOTE: an sl.interposer.dll is ALREADY loaded at 0x{:016x} ({}). LoadLibrary matches by module name, so the load below will return that one.",
+                    reinterpret_cast<uintptr_t>(existing), WideToUtf8(ModulePath(existing))));
+
+            const std::filesystem::path interposerPath = directory / Interposer;
+            const std::wstring interposerWide = interposerPath.wstring();
+
+            // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR lets the interposer find its plugins next to
+            // itself; DEFAULT_DIRS keeps the system DLLs resolvable. Nothing is added to the
+            // process-wide search path.
+            interposerModule = LoadLibraryExW(interposerWide.c_str(), nullptr,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+
+            if (!interposerModule) {
+                log(std::format("LoadLibraryExW({}) FAILED, GetLastError = {}.", interposerPath.string(), GetLastError()));
+                log("Without the interposer nothing else here can run; the remaining steps are skipped.");
+                return false;
+            }
+
+            const std::wstring loadedPath = ModulePath(interposerModule);
+            log(std::format("sl.interposer.dll loaded at 0x{:016x}, version {}",
+                reinterpret_cast<uintptr_t>(interposerModule), FileVersion(interposerWide)));
+            log(std::format("  requested: {}", interposerPath.string()));
+            log(std::format("  actually loaded: {}{}", WideToUtf8(loadedPath),
+                _wcsicmp(loadedPath.c_str(), interposerWide.c_str()) == 0
+                    ? "  (identical - this is our copy)"
+                    : "  !! DIFFERENT from the requested path, another copy was already loaded"));
+
+            size_t resolved = 0;
+            for (const ExportEntry& entry : Exports) {
+                const FARPROC address = GetProcAddress(interposerModule, entry.name);
+                *entry.slot = reinterpret_cast<void*>(address);
+
+                if (address) {
+                    ++resolved;
+                    log(std::format("export {:<26} OK      at 0x{:016x} (interposer+0x{:x}) - {}",
+                        entry.name, reinterpret_cast<uintptr_t>(address),
+                        reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(interposerModule),
+                        entry.purpose));
+                }
+                else {
+                    log(std::format("export {:<26} MISSING (GetLastError = {}) - {}", entry.name, GetLastError(), entry.purpose));
+                }
+            }
+            log(std::format("exports: {} of {} resolved.", resolved, std::size(Exports)));
+
+            if (!Sl.Init) {
+                log("aborted: slInit could not be resolved. Without it no feature query is possible.");
+                ReportSystemNgx(log);
+                return false;
+            }
+
+            const sl::Preferences preferences = BuildPreferences(log, directory);
+
+            log(std::format("calling slInit(preferences, sdkVersion = 0x{:x} = SL {}.{}.{} + magic 0x{:x}) ...",
+                sl::kSDKVersion, SL_VERSION_MAJOR, SL_VERSION_MINOR, SL_VERSION_PATCH, sl::kSDKVersionMagic));
+
+            const sl::Result initResult = Sl.Init(preferences, sl::kSDKVersion);
+
+            log(std::format("slInit returned {} ({}) - {}",
+                static_cast<int>(initResult), ResultName(initResult), ResultMeaning(initResult)));
+
+            if (initResult != sl::Result::eOk) {
+                log("slInit did NOT succeed, so slIsFeatureSupported / slIsFeatureLoaded / slGetFeatureVersion /");
+                log("slGetFeatureRequirements are skipped - they would all return eErrorInitNotCalled and tell us nothing.");
+                log("Read the [BoR][SL-log] lines above this one: they contain SL's own reason for the failure.");
+                ReportSystemNgx(log);
+                return false;
+            }
+
+            initialised.store(true, std::memory_order_release);
+            log("slInit succeeded. The four requested plugins should now be loaded.");
+            return true;
+        }
+    }
+
+    void SetLogSinks(const LogSink& log, const LogSink& slLog)
+    {
+        // The SL callback sink has to be live before slInit, because slInit is exactly the
+        // call that produces the interesting messages (plugin discovery, signature checks,
+        // NGX probing). It is stored, not referenced: SL keeps calling it afterwards, from
+        // its own threads, long after any of our functions returned.
+        if (log)   probeLog   = log;
+        if (slLog) slLogSink = slLog;
+    }
+
+    bool EnsureInitialised()
+    {
+        if (initialised.load(std::memory_order_acquire)) return true;
+        if (initFailed.load(std::memory_order_acquire))  return false;
+
+        const unsigned long self = GetCurrentThreadId();
+        if (initThread.load(std::memory_order_acquire) == self) {
+            // Can only happen if slInit itself came back through one of our wrappers. It
+            // must not deadlock and it must not recurse, so it degrades on the spot.
+            probeLog("!! EnsureInitialised was re-entered on the thread that is already initialising - "
+                     "returning failure instead of deadlocking.");
+            return false;
+        }
+
+        if (!initMutex.try_lock_for(std::chrono::seconds(InitWaitSeconds))) {
+            probeLog(std::format("!! EnsureInitialised gave up after {} s waiting for another thread's initialisation. "
+                                 "This call degrades to the real system function.", InitWaitSeconds));
+            return false;
+        }
+
+        // Plain scope guard - the body below must not leave the mutex locked, whatever it does.
+        struct Release
+        {
+            ~Release() { initThread.store(0, std::memory_order_release); initMutex.unlock(); }
+        } release;
+
+        initThread.store(self, std::memory_order_release);
+
+        // Re-check under the lock: the thread we waited for may have done the work already.
+        if (initialised.load(std::memory_order_acquire)) return true;
+        if (initFailed.load(std::memory_order_acquire))  return false;
+
+        bool ok = false;
+        try {
+            ok = DoInitialise();
+        }
+        catch (...) {
+            probeLog("!! the Streamline initialisation raised a C++ exception - treating it as failed.");
+            ok = false;
+        }
+
+        if (!ok) initFailed.store(true, std::memory_order_release);
+        return ok;
     }
 
     void Probe(const LogSink& log, const LogSink& slLog)
@@ -595,121 +811,21 @@ namespace Streamline
         if (probed) return;
         probed = true;
 
+        SetLogSinks(log, slLog);
+
         log("P2c: initialise Streamline for real and ask it honestly which features this system supports.");
         log("This step loads sl.interposer.dll, calls slInit and queries feature support. It does NOT enable frame");
-        log("generation, does not interpose the swapchain, installs no IAT hook and calls neither slSetTagForFrame");
-        log("nor slSetConstants nor slSetD3DDevice. Nothing here changes what the game renders.");
+        log("generation by itself and it evaluates no feature - it initialises, asks and reports.");
 
-        const std::filesystem::path directory = PayloadDirectory();
-        if (directory.empty()) {
-            log("aborted: GetModuleFileNameW(ThisModule) failed, the payload directory cannot be derived.");
-            return;
-        }
-
-        log(std::format("payload directory: {}", directory.string()));
-
-        std::error_code ec;
-        if (!std::filesystem::is_directory(directory, ec)) {
-            log("aborted: the payload directory does not exist. Copy the seven SL 2.12.0 DLLs there and re-run.");
-            return;
-        }
-
-        // Inventory first, and deliberately without loading anything: if a file is missing or
-        // is the wrong version, that has to be visible in the log even when the load below
-        // succeeds by falling back to a copy somewhere else on the search path.
-        size_t present = 0;
-        for (const PayloadFile& file : PayloadFiles) {
-            const std::filesystem::path path = directory / file.name;
-            std::error_code sizeEc;
-            const uintmax_t bytes = std::filesystem::file_size(path, sizeEc);
-
-            if (sizeEc) {
-                log(std::format("payload: {:<20} MISSING   - {}", WideToUtf8(file.name), file.role));
-                continue;
-            }
-
-            ++present;
-            log(std::format("payload: {:<20} {:>10} bytes, version {:<16} - {}",
-                WideToUtf8(file.name), bytes, FileVersion(path.wstring()), file.role));
-        }
-        log(std::format("payload: {} of {} expected files present.", present, std::size(PayloadFiles)));
-
-        if (const HMODULE existing = GetModuleHandleW(Interposer))
-            log(std::format("NOTE: an sl.interposer.dll is ALREADY loaded at 0x{:016x} ({}). LoadLibrary matches by module name, so the load below will return that one.",
-                reinterpret_cast<uintptr_t>(existing), WideToUtf8(ModulePath(existing))));
-
-        const std::filesystem::path interposerPath = directory / Interposer;
-        const std::wstring interposerWide = interposerPath.wstring();
-
-        // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR lets the interposer find its plugins next to
-        // itself; DEFAULT_DIRS keeps the system DLLs resolvable. Nothing is added to the
-        // process-wide search path.
-        interposerModule = LoadLibraryExW(interposerWide.c_str(), nullptr,
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-
-        if (!interposerModule) {
-            log(std::format("LoadLibraryExW({}) FAILED, GetLastError = {}.", interposerPath.string(), GetLastError()));
-            log("Without the interposer nothing else in this probe can run; the remaining steps are skipped.");
-            return;
-        }
-
-        const std::wstring loadedPath = ModulePath(interposerModule);
-        log(std::format("sl.interposer.dll loaded at 0x{:016x}, version {}",
-            reinterpret_cast<uintptr_t>(interposerModule), FileVersion(interposerWide)));
-        log(std::format("  requested: {}", interposerPath.string()));
-        log(std::format("  actually loaded: {}{}", WideToUtf8(loadedPath),
-            _wcsicmp(loadedPath.c_str(), interposerWide.c_str()) == 0
-                ? "  (identical - this is our copy)"
-                : "  !! DIFFERENT from the requested path, another copy was already loaded"));
-
-        size_t resolved = 0;
-        for (const ExportEntry& entry : Exports) {
-            const FARPROC address = GetProcAddress(interposerModule, entry.name);
-            *entry.slot = reinterpret_cast<void*>(address);
-
-            if (address) {
-                ++resolved;
-                log(std::format("export {:<26} OK      at 0x{:016x} (interposer+0x{:x}) - {}",
-                    entry.name, reinterpret_cast<uintptr_t>(address),
-                    reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(interposerModule),
-                    entry.purpose));
-            }
-            else {
-                log(std::format("export {:<26} MISSING (GetLastError = {}) - {}", entry.name, GetLastError(), entry.purpose));
-            }
-        }
-        log(std::format("exports: {} of {} resolved.", resolved, std::size(Exports)));
-
-        if (!Sl.Init) {
-            log("aborted: slInit could not be resolved. Without it no feature query is possible.");
+        if (!EnsureInitialised()) {
+            log("Streamline is NOT initialised, so the feature queries are skipped - they would all return");
+            log("eErrorInitNotCalled and tell us nothing. The reason is in the lines above.");
             ReportSystemNgx(log);
             return;
         }
 
-        // The callback sink has to be live before slInit, because slInit is exactly the
-        // call that produces the interesting messages (plugin discovery, signature checks,
-        // NGX probing). It is stored, not referenced: SL keeps calling it afterwards.
-        slLogSink = slLog;
-
-        const sl::Preferences preferences = BuildPreferences(log, directory);
-
-        log(std::format("calling slInit(preferences, sdkVersion = 0x{:x} = SL {}.{}.{} + magic 0x{:x}) ...",
-            sl::kSDKVersion, SL_VERSION_MAJOR, SL_VERSION_MINOR, SL_VERSION_PATCH, sl::kSDKVersionMagic));
-
-        const sl::Result initResult = Sl.Init(preferences, sl::kSDKVersion);
-
-        log(std::format("slInit returned {} ({}) - {}",
-            static_cast<int>(initResult), ResultName(initResult), ResultMeaning(initResult)));
-
-        if (initResult != sl::Result::eOk) {
-            log("slInit did NOT succeed, so slIsFeatureSupported / slIsFeatureLoaded / slGetFeatureVersion /");
-            log("slGetFeatureRequirements are skipped - they would all return eErrorInitNotCalled and tell us nothing.");
-            log("Read the [BoR][SL-log] lines above this one: they contain SL's own reason for the failure.");
-            ReportSystemNgx(log);
-            return;
-        }
-
-        log("slInit succeeded. The four requested plugins should now be loaded; the module list below shows which of them really are.");
+        log("(if the initialisation lines above are missing, a graphics wrapper had already done the work on a game");
+        log(" thread - the narration for it is then further up in this log.)");
 
         RunFeatureQuery(log);
 
@@ -717,15 +833,114 @@ namespace Streamline
 
         // slShutdown is deliberately NOT called. Two reasons: the whole point of the port
         // is to keep DLSS-G alive later, and a shutdown here would unload the plugins that
-        // the very next step needs. There is also nothing to clean up - no device was
-        // handed to SL, no resource was tagged and no feature was evaluated.
-        log("slShutdown is deliberately NOT called: SL stays initialised for the following steps, and this probe");
-        log("owns no SL resources that would need releasing (no device set, no tags, no evaluated feature).");
+        // the very next step needs.
+        log("slShutdown is deliberately NOT called: SL stays initialised for the following steps.");
 
         log("HOW TO READ THIS BLOCK: the answer to \"does DLSS-G run on this system\" is the");
         log("  slIsFeatureSupported(DLSS-G (Frame Generation) (id 1000)) line for the real GPU adapter.");
         log("  0 (eOk) = yes. Anything else is a no, and the text after the arrow names the reason.");
         log("  The slGetFeatureRequirements(DLSS-G ...) block right below states the required driver and OS");
         log("  version against the detected one, which is what distinguishes \"driver too old\" from \"wrong GPU\".");
+    }
+
+    void* InterposerModule()
+    {
+        return interposerModule;
+    }
+
+    bool InterposerFilePresent()
+    {
+        const std::filesystem::path directory = PayloadDirectory();
+        if (directory.empty()) return false;
+
+        std::error_code ec;
+        return std::filesystem::exists(directory / Interposer, ec);
+    }
+
+    bool IsInitialised()
+    {
+        return initialised.load(std::memory_order_acquire);
+    }
+
+    bool SetD3DDevice(void* device, int& resultCode, const char*& resultName)
+    {
+        if (!device || !Sl.SetD3DDevice || !IsInitialised())
+            return false;
+
+        const sl::Result result = Sl.SetD3DDevice(device);
+        resultCode = static_cast<int>(result);
+        resultName = ResultName(result);
+
+        if (result == sl::Result::eOk)
+            deviceForSl.store(device, std::memory_order_release);
+
+        return true;
+    }
+
+    void* Device()
+    {
+        return deviceForSl.load(std::memory_order_acquire);
+    }
+
+    void ReportDlssgRuntimeState(const LogSink& log)
+    {
+        if (!log) return;
+
+        if (!IsInitialised()) {
+            log("slIsFeatureLoaded / slGetFeatureVersion skipped: slInit has not (yet) succeeded.");
+            return;
+        }
+
+        const void* device = deviceForSl.load(std::memory_order_acquire);
+        log(device
+            ? std::format("device known to SL: 0x{:016x} - the two answers below are therefore meaningful.",
+                reinterpret_cast<uintptr_t>(device))
+            : std::string("device known to SL: NONE. slIsFeatureLoaded then answers about a feature manager that has "
+                          "never seen a device, which says nothing about DLSS-G being usable."));
+
+        if (Sl.IsFeatureLoaded) {
+            bool loaded = false;
+            const sl::Result result = Sl.IsFeatureLoaded(sl::kFeatureDLSS_G, loaded);
+            log(std::format("slIsFeatureLoaded(kFeatureDLSS_G) = {} ({}), loaded = {}",
+                static_cast<int>(result), ResultName(result), loaded ? "YES" : "no"));
+        }
+        else {
+            log("slIsFeatureLoaded is not exported by this interposer.");
+        }
+
+        if (Sl.GetFeatureVersion) {
+            sl::FeatureVersion version{};
+            const sl::Result result = Sl.GetFeatureVersion(sl::kFeatureDLSS_G, version);
+            log(std::format("slGetFeatureVersion(kFeatureDLSS_G) = {} ({}), SL plugin {}, NGX {}",
+                static_cast<int>(result), ResultName(result),
+                version.versionSL.toStr(), version.versionNGX.toStr()));
+        }
+        else {
+            log("slGetFeatureVersion is not exported by this interposer.");
+        }
+    }
+
+    bool CheckDlssgSupport(const void* luid, unsigned luidSize,
+                           int& resultCode, const char*& resultName, const char*& meaning)
+    {
+        if (!Sl.IsFeatureSupported || !IsInitialised())
+            return false;
+
+        // sl::AdapterInfo::deviceLUID is a non-const uint8_t*, so the caller's LUID needs a
+        // mutable copy that lives for the duration of the call.
+        LUID copy{};
+        const unsigned size = (luid && luidSize == sizeof(LUID)) ? luidSize : 0;
+        if (size) memcpy(&copy, luid, size);
+
+        sl::AdapterInfo adapterInfo{};
+        adapterInfo.deviceLUID            = size ? reinterpret_cast<uint8_t*>(&copy) : nullptr;
+        adapterInfo.deviceLUIDSizeInBytes = size;
+        adapterInfo.vkPhysicalDevice      = nullptr;
+
+        const sl::Result result = Sl.IsFeatureSupported(sl::kFeatureDLSS_G, adapterInfo);
+        resultCode = static_cast<int>(result);
+        resultName = ResultName(result);
+        meaning    = ResultMeaning(result);
+        return true;
     }
 }
