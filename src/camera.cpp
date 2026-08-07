@@ -154,6 +154,7 @@ namespace Camera
         SDK::FName DialogueWidgetClassName{};
         SDK::FName TelopStartEventName{};
         SDK::FName DialoguePlayEventName{};
+        SDK::FName RichTextStyleRowStructName{};
         SDK::FName FillrateParamName{};
         SDK::FName DiffFillrateParamName{};
         SDK::FName DiffGaugeBodyColorParamName{};
@@ -948,6 +949,78 @@ namespace Camera
             return 0.0f;
         }
 
+        // The dialogue window's text blocks have neither a resolvable default
+        // style nor a style class: their styles live in the rows of a
+        // TextStyleSet data table, which the rich text runs reference by
+        // name. Scaling the row styles - with the shipped size remembered per
+        // row - makes every style such a block can use come out scaled.
+        struct KnownStyleRow
+        {
+            SDK::UDataTable* Table = nullptr;
+            int TableIndex = -1;
+            SDK::FName RowName{};
+            float OriginalSize = 0.0f;
+        };
+        KnownStyleRow KnownStyleRows[64]{};
+        int KnownStyleRowCount = 0;
+
+        void ScaleTextStyleTable(SDK::UDataTable* table, float scale)
+        {
+            int newRows = 0;
+            for (auto& pair : table->RowMap) {
+                auto* row = reinterpret_cast<SDK::FRichTextStyleRow*>(pair.Value());
+                if (!row)
+                    continue;
+                if (!row->TextStyle.Font.FontObject || !(row->TextStyle.Font.Size > 0.0f))
+                    continue;
+
+                float originalSize = row->TextStyle.Font.Size;
+                bool known = false;
+                for (int i = 0; i < KnownStyleRowCount; ++i) {
+                    if (KnownStyleRows[i].Table == table && KnownStyleRows[i].TableIndex == table->Index
+                        && KnownStyleRows[i].RowName == pair.Key()) {
+                        originalSize = KnownStyleRows[i].OriginalSize;
+                        known = true;
+                        break;
+                    }
+                }
+                if (!known) {
+                    if (KnownStyleRowCount >= static_cast<int>(std::size(KnownStyleRows))) {
+                        // Compact entries whose table has been unloaded.
+                        int alive = 0;
+                        for (int i = 0; i < KnownStyleRowCount; ++i) {
+                            if (IsUsableObject(KnownStyleRows[i].Table, KnownStyleRows[i].TableIndex))
+                                KnownStyleRows[alive++] = KnownStyleRows[i];
+                        }
+                        KnownStyleRowCount = alive;
+                        if (KnownStyleRowCount >= static_cast<int>(std::size(KnownStyleRows)))
+                            continue; // fail safe: leave this row at its original size
+                    }
+                    KnownStyleRows[KnownStyleRowCount++] = {table, table->Index, pair.Key(), originalSize};
+                    ++newRows;
+                }
+                row->TextStyle.Font.Size = originalSize * scale;
+            }
+            if (newRows > 0)
+                LOG_INFO("Subtitles: Scaling style table {} ({} rows registered).", table->GetName(), newRows);
+        }
+
+        void RestoreKnownStyleRows()
+        {
+            for (int i = 0; i < KnownStyleRowCount; ++i) {
+                if (!IsUsableObject(KnownStyleRows[i].Table, KnownStyleRows[i].TableIndex))
+                    continue;
+                for (auto& pair : KnownStyleRows[i].Table->RowMap) {
+                    if (!(pair.Key() == KnownStyleRows[i].RowName))
+                        continue;
+                    if (auto* row = reinterpret_cast<SDK::FRichTextStyleRow*>(pair.Value()))
+                        row->TextStyle.Font.Size = KnownStyleRows[i].OriginalSize;
+                    break;
+                }
+            }
+            KnownStyleRowCount = 0;
+        }
+
         // Widgets whose fonts are (or must become) scaled. The dialogue
         // window receives no per-line ProcessEvent call - the game sets its
         // text through native functions - so unresolved styles, F5 changes
@@ -983,6 +1056,160 @@ namespace Camera
             if (KnownSubtitleWidgetCount >= static_cast<int>(std::size(KnownSubtitleWidgets)))
                 return; // fail safe: the per-event path still covers this widget
             KnownSubtitleWidgets[KnownSubtitleWidgetCount++] = {widget, widget->Index, resolved};
+        }
+
+        // The dialogue window's layout does not adapt to the font size: the
+        // text sits in SizeBoxes with fixed extents and the whole box hangs
+        // at a fixed offset from the screen edge. Scale the box extents and
+        // the canvas offsets along with the font so nothing clips and the
+        // margins keep their proportions.
+        struct KnownSizeBox
+        {
+            SDK::USizeBox* Box = nullptr;
+            int Index = -1;
+            float Width = 0.0f;
+            float Height = 0.0f;
+            float MinWidth = 0.0f;
+            float MinHeight = 0.0f;
+            float MaxWidth = 0.0f;
+            float MaxHeight = 0.0f;
+        };
+        KnownSizeBox KnownSizeBoxes[16]{};
+        int KnownSizeBoxCount = 0;
+
+        struct KnownCanvasSlot
+        {
+            SDK::UCanvasPanelSlot* Slot = nullptr;
+            int Index = -1;
+            SDK::FMargin Offsets{};
+        };
+        KnownCanvasSlot KnownCanvasSlots[8]{};
+        int KnownCanvasSlotCount = 0;
+
+        void ScaleSizeBox(SDK::USizeBox* box, float scale)
+        {
+            KnownSizeBox* entry = nullptr;
+            for (int i = 0; i < KnownSizeBoxCount; ++i) {
+                if (KnownSizeBoxes[i].Box == box && KnownSizeBoxes[i].Index == box->Index) {
+                    entry = &KnownSizeBoxes[i];
+                    break;
+                }
+            }
+            if (!entry) {
+                if (scale == 1.0f)
+                    return; // nothing to restore, nothing to remember
+                int alive = 0;
+                for (int i = 0; i < KnownSizeBoxCount; ++i) {
+                    if (IsUsableObject(KnownSizeBoxes[i].Box, KnownSizeBoxes[i].Index))
+                        KnownSizeBoxes[alive++] = KnownSizeBoxes[i];
+                }
+                KnownSizeBoxCount = alive;
+                if (KnownSizeBoxCount >= static_cast<int>(std::size(KnownSizeBoxes)))
+                    return; // fail safe: leave this box at its original extent
+                KnownSizeBoxes[KnownSizeBoxCount] = {
+                    box, box->Index,
+                    box->WidthOverride, box->HeightOverride,
+                    box->MinDesiredWidth, box->MinDesiredHeight,
+                    box->MaxDesiredWidth, box->MaxDesiredHeight,
+                };
+                entry = &KnownSizeBoxes[KnownSizeBoxCount++];
+                LOG_INFO(
+                    "Subtitles: SizeBox {}: {}x{} (min {}x{}, max {}x{}).",
+                    box->GetName(), entry->Width, entry->Height,
+                    entry->MinWidth, entry->MinHeight, entry->MaxWidth, entry->MaxHeight
+                );
+            }
+
+            if (box->bOverride_WidthOverride && entry->Width > 0.0f)
+                box->SetWidthOverride(entry->Width * scale);
+            if (box->bOverride_HeightOverride && entry->Height > 0.0f)
+                box->SetHeightOverride(entry->Height * scale);
+            if (box->bOverride_MinDesiredWidth && entry->MinWidth > 0.0f)
+                box->SetMinDesiredWidth(entry->MinWidth * scale);
+            if (box->bOverride_MinDesiredHeight && entry->MinHeight > 0.0f)
+                box->SetMinDesiredHeight(entry->MinHeight * scale);
+            if (box->bOverride_MaxDesiredWidth && entry->MaxWidth > 0.0f)
+                box->SetMaxDesiredWidth(entry->MaxWidth * scale);
+            if (box->bOverride_MaxDesiredHeight && entry->MaxHeight > 0.0f)
+                box->SetMaxDesiredHeight(entry->MaxHeight * scale);
+        }
+
+        void ScaleCanvasSlot(SDK::UCanvasPanelSlot* slot, float scale)
+        {
+            KnownCanvasSlot* entry = nullptr;
+            for (int i = 0; i < KnownCanvasSlotCount; ++i) {
+                if (KnownCanvasSlots[i].Slot == slot && KnownCanvasSlots[i].Index == slot->Index) {
+                    entry = &KnownCanvasSlots[i];
+                    break;
+                }
+            }
+            if (!entry) {
+                if (scale == 1.0f)
+                    return; // nothing to restore, nothing to remember
+                int alive = 0;
+                for (int i = 0; i < KnownCanvasSlotCount; ++i) {
+                    if (IsUsableObject(KnownCanvasSlots[i].Slot, KnownCanvasSlots[i].Index))
+                        KnownCanvasSlots[alive++] = KnownCanvasSlots[i];
+                }
+                KnownCanvasSlotCount = alive;
+                if (KnownCanvasSlotCount >= static_cast<int>(std::size(KnownCanvasSlots)))
+                    return; // fail safe: leave this slot at its original layout
+                KnownCanvasSlots[KnownCanvasSlotCount] = {slot, slot->Index, slot->LayoutData.Offsets};
+                entry = &KnownCanvasSlots[KnownCanvasSlotCount++];
+                LOG_INFO(
+                    "Subtitles: Canvas slot {}: offsets ({}, {}, {}, {}), anchors ({}, {})-({}, {}).",
+                    slot->GetName(),
+                    entry->Offsets.Left, entry->Offsets.Top, entry->Offsets.Right, entry->Offsets.Bottom,
+                    slot->LayoutData.Anchors.Minimum.X, slot->LayoutData.Anchors.Minimum.Y,
+                    slot->LayoutData.Anchors.Maximum.X, slot->LayoutData.Anchors.Maximum.Y
+                );
+            }
+
+            // With point anchors the offsets are position and size; scale
+            // both so the box grows and its distance to the screen edge
+            // keeps its proportion. A stretched axis uses its offsets as
+            // inner margins, where scaling up would shrink the box instead -
+            // leave that axis alone.
+            const SDK::FAnchors& anchors = slot->LayoutData.Anchors;
+            SDK::FMargin offsets = slot->LayoutData.Offsets;
+            if (anchors.Minimum.X == anchors.Maximum.X) {
+                offsets.Left = entry->Offsets.Left * scale;
+                offsets.Right = entry->Offsets.Right * scale;
+            }
+            if (anchors.Minimum.Y == anchors.Maximum.Y) {
+                offsets.Top = entry->Offsets.Top * scale;
+                offsets.Bottom = entry->Offsets.Bottom * scale;
+            }
+            slot->SetOffsets(offsets);
+        }
+
+        // Walks the dialogue widget and scales every fixed layout extent it
+        // contains (nested user widgets included).
+        void ScaleSubtitleLayout(SDK::UWidget* widget, float scale)
+        {
+            if (!widget)
+                return;
+
+            if (widget->Slot && widget->Slot->IsA(SDK::UCanvasPanelSlot::StaticClass()))
+                ScaleCanvasSlot(static_cast<SDK::UCanvasPanelSlot*>(widget->Slot), scale);
+
+            if (widget->IsA(SDK::USizeBox::StaticClass()))
+                ScaleSizeBox(static_cast<SDK::USizeBox*>(widget), scale);
+
+            if (widget->IsA(SDK::UUserWidget::StaticClass())) {
+                auto* userWidget = static_cast<SDK::UUserWidget*>(widget);
+                if (userWidget->WidgetTree && userWidget->WidgetTree->RootWidget)
+                    ScaleSubtitleLayout(userWidget->WidgetTree->RootWidget, scale);
+                return;
+            }
+
+            if (widget->IsA(SDK::UPanelWidget::StaticClass())) {
+                auto* panel = static_cast<SDK::UPanelWidget*>(widget);
+                for (SDK::UPanelSlot* slot : panel->Slots) {
+                    if (slot)
+                        ScaleSubtitleLayout(slot->Content, scale);
+                }
+            }
         }
 
         // Scales a text block's font size. Slate re-renders the glyphs at the
@@ -1023,8 +1250,17 @@ namespace Camera
                 // Never trust an unresolved font as the original: a default
                 // FSlateFontInfo has no font asset, and pinning its size
                 // would make the text invisible once the real font arrives.
-                if (!textBlock->Font.FontObject || !(originalSize > 0.0f))
+                if (!textBlock->Font.FontObject || !(originalSize > 0.0f)) {
+                    // Keep the style class defaults scaled anyway so a later
+                    // derivation comes out at the right size (see the rich
+                    // text path).
+                    if (styleClass) {
+                        auto* styleDefaults = static_cast<SDK::UCommonTextStyle*>(styleClass->ClassDefaultObject);
+                        if (styleDefaults && styleDefaults->Font.FontObject && styleDefaults->Font.Size > 0.0f)
+                            ScaleTextStyleDefaults(styleClass, scale);
+                    }
                     return false;
+                }
                 // A block first seen after its style class was already
                 // scaled presents the scaled size as its current value; the
                 // class registry still knows the shipped size. Without this,
@@ -1105,6 +1341,34 @@ namespace Camera
             static KnownRichBlock knownBlocks[32]{};
             static int knownCount = 0;
 
+            // Blocks styled purely through a TextStyleSet data table; tracks
+            // which scale their Slate style instance was last rebuilt for.
+            struct TableStyledBlock
+            {
+                SDK::URichTextBlock* Block = nullptr;
+                int Index = -1;
+                float RefreshedScale = 1.0f;
+            };
+            static TableStyledBlock tableBlocks[16]{};
+            static int tableCount = 0;
+
+            const auto findTableBlock = [&]() -> TableStyledBlock* {
+                for (int i = 0; i < tableCount; ++i) {
+                    if (tableBlocks[i].Block == richBlock && tableBlocks[i].Index == richBlock->Index)
+                        return &tableBlocks[i];
+                }
+                return nullptr;
+            };
+            // Setting the same table is a no-op in the engine, so bounce it
+            // through null: the second call rebuilds the block's Slate style
+            // instance from the (re)scaled rows and refreshes the layout.
+            const auto refreshTableStyles = [&]() {
+                if (SDK::UDataTable* table = richBlock->TextStyleSet) {
+                    richBlock->SetTextStyleSet(nullptr);
+                    richBlock->SetTextStyleSet(table);
+                }
+            };
+
             const SDK::FTextBlockStyle& resolved = richBlock->DefaultTextStyle;
 
             float originalSize = resolved.Font.Size;
@@ -1122,9 +1386,16 @@ namespace Camera
                     // Push the original size so visible text reverts
                     // immediately, then drop the override so future style
                     // updates re-derive from the (restored) original source.
-                    if (resolved.Font.FontObject)
-                        PushRichTextStyleSize(richBlock, resolved, originalSize);
+                    const SDK::FTextBlockStyle& base =
+                        resolved.Font.FontObject ? resolved : richBlock->DefaultTextStyleOverride;
+                    if (base.Font.FontObject)
+                        PushRichTextStyleSize(richBlock, base, originalSize);
                     richBlock->ClearAllDefaultStyleOverrides();
+                }
+                if (TableStyledBlock* entry = findTableBlock(); entry && entry->RefreshedScale != 1.0f) {
+                    RestoreKnownStyleRows();
+                    refreshTableStyles();
+                    entry->RefreshedScale = 1.0f;
                 }
                 return true;
             }
@@ -1138,8 +1409,95 @@ namespace Camera
                 // before the widget has built its Slate content, and an
                 // unresolved default style has no font asset yet. A later
                 // event on the same block retries.
-                if (!resolved.Font.FontObject || !(originalSize > 0.0f))
+                if (!resolved.Font.FontObject || !(originalSize > 0.0f)) {
+                    // Blueprint designers can style a block through the
+                    // serialized override without the transient default style
+                    // ever resolving. If that override carries a real font,
+                    // it is the authoritative original look: push a scaled
+                    // copy of it (SetDefaultTextStyle replaces whatever style
+                    // the game installed at the Slate level).
+                    const SDK::FTextBlockStyle& overrideStyle = richBlock->DefaultTextStyleOverride;
+                    if (overrideStyle.Font.FontObject && overrideStyle.Font.Size > 0.0f) {
+                        originalSize = overrideStyle.Font.Size;
+                        int alive = 0;
+                        for (int i = 0; i < knownCount; ++i) {
+                            if (IsUsableObject(knownBlocks[i].Block, knownBlocks[i].Index))
+                                knownBlocks[alive++] = knownBlocks[i];
+                        }
+                        knownCount = alive;
+                        if (knownCount >= static_cast<int>(std::size(knownBlocks)))
+                            return true; // fail safe: leave this block alone
+                        knownBlocks[knownCount++] = {richBlock, richBlock->Index, originalSize};
+                        LOG_INFO(
+                            "Subtitles: Rich text {} ({}): base size {:.1f} from serialized override, font {}.",
+                            richBlock->GetName(),
+                            richBlock->Class->GetName(),
+                            originalSize,
+                            overrideStyle.Font.FontObject->GetName()
+                        );
+                        PushRichTextStyleSize(richBlock, overrideStyle, originalSize * scale);
+                        return true;
+                    }
+                    // The block may derive its style from a class the moment
+                    // its Slate content builds. Scale the class defaults now
+                    // (the registry records the pristine size) so that
+                    // derivation comes out scaled even if this block never
+                    // reports a resolved style of its own.
+                    if (styleClass) {
+                        auto* styleDefaults = static_cast<SDK::UCommonTextStyle*>(styleClass->ClassDefaultObject);
+                        if (styleDefaults && styleDefaults->Font.FontObject && styleDefaults->Font.Size > 0.0f)
+                            ScaleTextStyleDefaults(styleClass, scale);
+                    }
+                    // Without a style class the block styles its runs from a
+                    // TextStyleSet data table and its default style never
+                    // resolves (no "Default" row). Scale the rows instead and
+                    // rebuild this block's style instance from them.
+                    SDK::UDataTable* table = richBlock->TextStyleSet;
+                    if (!styleClass && table && table->RowStruct
+                        && table->RowStruct->IsSubclassOf(RichTextStyleRowStructName)) {
+                        ScaleTextStyleTable(table, scale);
+                        TableStyledBlock* entry = findTableBlock();
+                        if (!entry) {
+                            // Compact on every add, same as the other registries.
+                            int alive = 0;
+                            for (int i = 0; i < tableCount; ++i) {
+                                if (IsUsableObject(tableBlocks[i].Block, tableBlocks[i].Index))
+                                    tableBlocks[alive++] = tableBlocks[i];
+                            }
+                            tableCount = alive;
+                            if (tableCount >= static_cast<int>(std::size(tableBlocks)))
+                                return false; // fail safe: retry once an entry frees up
+                            tableBlocks[tableCount] = {richBlock, richBlock->Index, 1.0f};
+                            entry = &tableBlocks[tableCount++];
+                            LOG_INFO(
+                                "Subtitles: {} ({}) styled by table {}.",
+                                richBlock->GetName(),
+                                richBlock->Class->GetName(),
+                                table->GetName()
+                            );
+                        }
+                        if (entry->RefreshedScale != scale) {
+                            refreshTableStyles();
+                            entry->RefreshedScale = scale;
+                        }
+                        return true;
+                    }
+                    static ULONGLONG lastUnresolvedLog = 0;
+                    const ULONGLONG now = GetTickCount64();
+                    if (now - lastUnresolvedLog > 5000) {
+                        lastUnresolvedLog = now;
+                        LOG_INFO(
+                            "Subtitles: {} ({}) style not resolved yet (size {:.1f}, font {}, style class {}, table {}).",
+                            richBlock->GetName(),
+                            richBlock->Class->GetName(),
+                            resolved.Font.Size,
+                            resolved.Font.FontObject ? "set" : "null",
+                            styleClass ? styleClass->GetName() : "none",
+                            table ? table->GetName() : "none"
+                        );
+                    }
                     return false;
+                }
                 // A block first seen after its style class was already
                 // scaled presents the scaled size as its current value; the
                 // class registry still knows the shipped size. Without this,
@@ -1167,8 +1525,17 @@ namespace Camera
                 );
             }
 
-            if (!resolved.Font.FontObject)
+            if (!resolved.Font.FontObject) {
+                // Known block whose transient style still is not resolved:
+                // keep working through the serialized override if it renders.
+                const SDK::FTextBlockStyle& overrideStyle = richBlock->DefaultTextStyleOverride;
+                if (overrideStyle.Font.FontObject && overrideStyle.Font.Size > 0.0f) {
+                    if (std::fabs(overrideStyle.Font.Size - originalSize * scale) >= 0.05f)
+                        PushRichTextStyleSize(richBlock, overrideStyle, originalSize * scale);
+                    return true;
+                }
                 return false; // never push a style that cannot render
+            }
 
             // CommonUI rich blocks may re-derive their default style from a
             // style class; keep that class's defaults scaled so any
@@ -1232,6 +1599,12 @@ namespace Camera
                     resolved &= ScaleRichTextBlockFont(dialogue->Text_Speaker, scale);
                 else
                     resolved = false;
+
+                // The dialogue window's fixed extents and screen offset must
+                // follow the font, or two lines at higher scales clip inside
+                // the retainer boxes. The telop items are left alone: the
+                // game manages their height itself (UpdateTelopHeight).
+                ScaleSubtitleLayout(widget, scale);
             }
             return resolved;
         }
@@ -1260,6 +1633,87 @@ namespace Camera
             LOG_INFO("Subtitles: Applied font scale {:.2f} to {} ({}).", scale, widget->GetName(), widget->Class->GetName());
         }
 
+        // One-shot diagnostics for a subtitle widget that refuses to resolve:
+        // dumps its widget tree and every live rich text block with its full
+        // object path, to identify which widget actually renders the visible
+        // dialogue text.
+        void DumpSubtitleTree(SDK::UWidget* widget, int depth, int& lines)
+        {
+            if (!widget || lines >= 96)
+                return;
+            ++lines;
+            std::string details;
+            if (widget->IsA(SDK::URichTextBlock::StaticClass())) {
+                auto* block = static_cast<SDK::URichTextBlock*>(widget);
+                details = std::format(
+                    " [size {:.1f}, font {}, table {}, override {} (size {:.1f}, font {}), decorators {}/{}]",
+                    block->DefaultTextStyle.Font.Size,
+                    block->DefaultTextStyle.Font.FontObject ? block->DefaultTextStyle.Font.FontObject->GetName() : "null",
+                    block->TextStyleSet ? block->TextStyleSet->GetName() : "none",
+                    block->bOverrideDefaultStyle ? "on" : "off",
+                    block->DefaultTextStyleOverride.Font.Size,
+                    block->DefaultTextStyleOverride.Font.FontObject ? block->DefaultTextStyleOverride.Font.FontObject->GetName() : "null",
+                    block->DecoratorClasses.Num(),
+                    block->InstanceDecorators.Num()
+                );
+            }
+            else if (widget->IsA(SDK::UTextBlock::StaticClass())) {
+                auto* block = static_cast<SDK::UTextBlock*>(widget);
+                details = std::format(
+                    " [size {:.1f}, font {}]",
+                    block->Font.Size,
+                    block->Font.FontObject ? block->Font.FontObject->GetName() : "null"
+                );
+            }
+            LOG_INFO("Subtitles[tree]: {}{} ({}){}", std::string(static_cast<size_t>(depth) * 2, ' '), widget->GetName(), widget->Class->GetName(), details);
+
+            if (widget->IsA(SDK::UUserWidget::StaticClass())) {
+                auto* userWidget = static_cast<SDK::UUserWidget*>(widget);
+                if (userWidget->WidgetTree && userWidget->WidgetTree->RootWidget)
+                    DumpSubtitleTree(userWidget->WidgetTree->RootWidget, depth + 1, lines);
+                return;
+            }
+            if (widget->IsA(SDK::UPanelWidget::StaticClass())) {
+                auto* panel = static_cast<SDK::UPanelWidget*>(widget);
+                for (SDK::UPanelSlot* slot : panel->Slots) {
+                    if (slot)
+                        DumpSubtitleTree(slot->Content, depth + 1, lines);
+                }
+            }
+        }
+
+        void DumpLiveRichTextBlocks()
+        {
+            constexpr auto destroyedFlags = SDK::EObjectFlags::BeginDestroyed | SDK::EObjectFlags::FinishDestroyed;
+            const int num = SDK::UObject::GObjects->Num();
+            int logged = 0;
+            for (int i = 0; i < num && logged < 48; ++i) {
+                SDK::UObject* object = SDK::UObject::GObjects->GetByIndex(i);
+                if (!object || !object->Class)
+                    continue;
+                // Skip class defaults and asset templates; only live widget
+                // instances say anything about what is on screen.
+                if (object->Flags
+                    & (destroyedFlags | SDK::EObjectFlags::ClassDefaultObject | SDK::EObjectFlags::ArchetypeObject))
+                    continue;
+                if (!object->IsA(SDK::URichTextBlock::StaticClass()))
+                    continue;
+                auto* block = static_cast<SDK::URichTextBlock*>(object);
+                LOG_INFO(
+                    "Subtitles[scan]: {} [size {:.1f}, font {}, table {}, override {} (size {:.1f}, font {})]",
+                    object->GetFullName(),
+                    block->DefaultTextStyle.Font.Size,
+                    block->DefaultTextStyle.Font.FontObject ? block->DefaultTextStyle.Font.FontObject->GetName() : "null",
+                    block->TextStyleSet ? block->TextStyleSet->GetName() : "none",
+                    block->bOverrideDefaultStyle ? "on" : "off",
+                    block->DefaultTextStyleOverride.Font.Size,
+                    block->DefaultTextStyleOverride.Font.FontObject ? block->DefaultTextStyleOverride.Font.FontObject->GetName() : "null"
+                );
+                ++logged;
+            }
+            LOG_INFO("Subtitles[scan]: {} live rich text blocks listed.", logged);
+        }
+
         // Re-applies the scale outside the subtitle trigger events: retries
         // widgets whose styles were not resolved yet, picks up F5 changes for
         // widgets that fire no further events, and restores everything -
@@ -1284,10 +1738,15 @@ namespace Camera
             const ULONGLONG now = GetTickCount64();
             if (LastSubtitleMaintenance != 0 && now - LastSubtitleMaintenance < 250)
                 return;
-            // UMG widgets only receive events on the game thread; other
-            // contexts give no such guarantee, and widgets must not be
-            // touched from anywhere else.
-            if (!context || !context->IsA(SDK::UUserWidget::StaticClass()))
+            // Widgets must only be touched from the game thread. UMG widgets
+            // receive their events there, and so does the mod's own camera
+            // modifier, whose per-frame Blueprint event keeps the sweep
+            // running during dialogue and cutscene scenes where no other
+            // widget may fire an event at all.
+            if (!context)
+                return;
+            if (!(CameraModifier && context == CameraModifier)
+                && !context->IsA(SDK::UUserWidget::StaticClass()))
                 return;
             LastSubtitleMaintenance = now;
 
@@ -1302,9 +1761,30 @@ namespace Camera
                 KnownSubtitleWidgets[i].Resolved =
                     ScaleSubtitleWidget(KnownSubtitleWidgets[i].Widget, scale) || scale == 1.0f;
             }
-            if (scale == 1.0f)
+            if (scale == 1.0f) {
                 RestoreKnownTextStyles();
+                RestoreKnownStyleRows();
+            }
             AppliedSubtitleScale = scale;
+
+            // A widget that stays unresolved across ~3 s of retries needs
+            // asset-level insight: dump diagnostics once per session.
+            static int unresolvedSweeps = 0;
+            static bool dumped = false;
+            if (scale != 1.0f && !dumped) {
+                bool anyUnresolved = false;
+                for (int i = 0; i < KnownSubtitleWidgetCount && !anyUnresolved; ++i)
+                    anyUnresolved = !KnownSubtitleWidgets[i].Resolved;
+                if (anyUnresolved && ++unresolvedSweeps >= 12) {
+                    dumped = true;
+                    int lines = 0;
+                    for (int i = 0; i < KnownSubtitleWidgetCount; ++i) {
+                        if (!KnownSubtitleWidgets[i].Resolved)
+                            DumpSubtitleTree(KnownSubtitleWidgets[i].Widget, 0, lines);
+                    }
+                    DumpLiveRichTextBlocks();
+                }
+            }
         }
 
         bool IsSwapTargetGauge(const SDK::UObject* object)
@@ -1725,6 +2205,7 @@ namespace Camera
             DialogueWidgetClassName = SDK::UAibouDialogueWidget::StaticName();
             TelopStartEventName = SDK::BasicFilesImplUtils::StringToName(L"PlayStartTelop");
             DialoguePlayEventName = SDK::BasicFilesImplUtils::StringToName(L"BP_OnPlayDialogue");
+            RichTextStyleRowStructName = SDK::BasicFilesImplUtils::StringToName(L"RichTextStyleRow");
             FillrateParamName = SDK::BasicFilesImplUtils::StringToName(L"Fillrate");
             DiffFillrateParamName = SDK::BasicFilesImplUtils::StringToName(L"DiffFillrate");
             DiffGaugeBodyColorParamName = SDK::BasicFilesImplUtils::StringToName(L"DiffGaugeBodyColor");
