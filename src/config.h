@@ -127,6 +127,9 @@ namespace Config
     inline Item<float> StaggerFillScaleX   { "Enemy Gauge Fix",          "StaggerFillScaleX", 0.92f, 0.05f, 2.0f };
     inline Item<float> StaggerFillScaleY   { "Enemy Gauge Fix",          "StaggerFillScaleY", 0.4f, 0.05f, 2.0f };
 
+    inline Item<bool>  DisableCameraLag   { "Camera Smoothing",         "DisableCameraLag", false };
+    inline Item<bool>  DisableMouseSmoothing { "Camera Smoothing",      "DisableMouseSmoothing", false };
+
     inline Item<bool>  AdjustCamera       { "Camera Adjustments",       "Enabled", true };
     inline Item<float> CameraFOVOffset     { "Camera Adjustments",       "FOVOffset", 0.0f, -60.0f, 60.0f };
     inline Item<float> CameraDistanceOffset { "Camera Adjustments",     "CameraDistanceOffset", 0.0f, -500.0f, 2000.0f };

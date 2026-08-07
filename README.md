@@ -29,6 +29,7 @@ Based on the excellent [BeastOfReincarnationFix by Lyall](https://codeberg.org/L
   - **Finisher** — applies during finishing-move killcams.
 - Every profile can either follow the current gameplay values (`UseGameplayValues = true`) or use its own separately configured offsets.
 - Runtime hotkeys for tuning every profile without affecting cutscenes.
+- Optional removal of the game's camera smoothing ("camera lag") and of the engine's mouse smoothing, so the camera follows input 1:1 instead of swaying behind fast mouse turns.
 
 ### General
 - Enable the developer console.
@@ -52,6 +53,12 @@ Based on the excellent [BeastOfReincarnationFix by Lyall](https://codeberg.org/L
 - `HorizontalPositionOffset` moves the subject right when positive.
 - `VerticalPositionOffset` moves the subject up when positive.
 - The position values use normalized screen-layout units from -10 to 10. Values beyond ±1 allow deliberately extreme framing. All camera values default to zero, which preserves the original game behavior.
+
+### Camera smoothing
+- The game eases the third-person camera toward its target instead of moving it 1:1 with your input ("camera lag"). Especially with the mouse this reads as the camera swaying or dragging behind fast turns.
+- Set `DisableCameraLag = true` in `[Camera Smoothing]` to turn the smoothing off so the camera follows 1:1. The game's original behavior is restored when the value is set back to `false` (also via F5 at runtime).
+- Applies to the gameplay, buddy, and vehicle cameras; cutscenes are not affected.
+- The engine additionally smooths raw mouse deltas over frames before they reach the camera (Unreal's "Enable Mouse Smoothing", which the game ships enabled). Set `DisableMouseSmoothing = true` to disable that as well for a fully raw 1:1 mouse response. This only affects the mouse; gamepads are never smoothed.
 
 ### Hotkeys
 | Key | Action |

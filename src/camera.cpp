@@ -1857,6 +1857,73 @@ namespace Camera
             LOG_INFO("Camera Adjustments: Created camera modifier {}.", CameraModifierIndex);
         }
 
+        // One-shot dump of the engine's input settings plus a transition log of
+        // the process's raw-input mouse registration. Unreal registers the
+        // mouse for raw input only while the viewport captures it, so a
+        // registration that appears during gameplay proves the game reads
+        // WM_INPUT deltas (raw input) instead of legacy WM_MOUSEMOVE.
+        ULONGLONG LastRawInputPoll = 0;
+        int LastRawInputMouseState = -1;
+        bool InputSettingsLogged = false;
+
+        void LogInputDiagnostics()
+        {
+            const ULONGLONG now = GetTickCount64();
+            if (LastRawInputPoll != 0 && now - LastRawInputPoll < 500)
+                return;
+            LastRawInputPoll = now;
+
+            if (!InputSettingsLogged) {
+                if (const auto* inputSettings = SDK::UInputSettings::GetDefaultObj()) {
+                    InputSettingsLogged = true;
+                    LOG_INFO(
+                        "Input Diagnostics: InputSettings: MouseSmoothing={}, FOVScaling={} (FOVScale={:.5f}), "
+                        "CaptureMouseOnLaunch={}, ViewportCaptureMode={}, ViewportLockMode={}.",
+                        inputSettings->bEnableMouseSmoothing != 0,
+                        inputSettings->bEnableFOVScaling != 0,
+                        inputSettings->FOVScale,
+                        inputSettings->bCaptureMouseOnLaunch != 0,
+                        static_cast<int>(inputSettings->DefaultViewportMouseCaptureMode),
+                        static_cast<int>(inputSettings->DefaultViewportMouseLockMode)
+                    );
+                }
+            }
+
+            RAWINPUTDEVICE devices[16]{};
+            UINT deviceCount = static_cast<UINT>(std::size(devices));
+            const UINT result = GetRegisteredRawInputDevices(devices, &deviceCount, sizeof(RAWINPUTDEVICE));
+            if (result == static_cast<UINT>(-1))
+                return; // more than 16 registrations or an API error; skip this poll
+
+            int mouseState = 0;
+            DWORD mouseFlags = 0;
+            for (UINT i = 0; i < result; ++i) {
+                // HID usage page 0x01 (Generic Desktop), usage 0x02 (Mouse).
+                if (devices[i].usUsagePage == 0x01 && devices[i].usUsage == 0x02) {
+                    mouseState = 1;
+                    mouseFlags = devices[i].dwFlags;
+                    break;
+                }
+            }
+
+            if (mouseState == LastRawInputMouseState)
+                return;
+            LastRawInputMouseState = mouseState;
+            if (mouseState == 1) {
+                LOG_INFO(
+                    "Input Diagnostics: Raw input mouse registration is ACTIVE (flags=0x{:X}); "
+                    "the game reads raw WM_INPUT mouse deltas.",
+                    mouseFlags
+                );
+            }
+            else {
+                LOG_INFO(
+                    "Input Diagnostics: No raw input mouse registration; "
+                    "the game is currently using legacy mouse input."
+                );
+            }
+        }
+
         bool IsGameWindowForeground()
         {
             const HWND foregroundWindow = GetForegroundWindow();
@@ -1976,6 +2043,11 @@ namespace Camera
             BlendInitialized = false;
             BlendPaceObstructed = false;
             LastObstructedTick = 0;
+
+            if (Config::DisableCameraLag)
+                LOG_INFO("Camera Smoothing ({}): Camera lag will be disabled; the camera follows input 1:1.", reason);
+            if (Config::DisableMouseSmoothing)
+                LOG_INFO("Camera Smoothing ({}): The engine's mouse smoothing will be disabled.", reason);
 
             if (!Config::AdjustCamera) {
                 LOG_INFO("Camera Adjustments ({}): Disabled.", reason);
@@ -2377,6 +2449,160 @@ namespace Camera
             PlayerInVehicleInterior = params.ReturnValue;
         }
 
+        // The engine's global mouse smoothing lives on the UInputSettings CDO;
+        // PlayerInput re-reads the flag every input tick, so flipping the CDO
+        // bit applies immediately. The original value is kept for the F5
+        // toggle back to false.
+        SDK::UInputSettings* MouseSmoothingSettings = nullptr;
+        int MouseSmoothingSettingsIndex = -1;
+        bool OriginalMouseSmoothing = false;
+        bool MouseSmoothingOverridden = false;
+
+        void UpdateMouseSmoothingOverride()
+        {
+            const bool settingsUsable = MouseSmoothingOverridden
+                && IsUsableObjectOfClass(
+                    MouseSmoothingSettings,
+                    MouseSmoothingSettingsIndex,
+                    SDK::UInputSettings::StaticClass()
+                );
+
+            if (!Config::DisableMouseSmoothing) {
+                if (settingsUsable) {
+                    MouseSmoothingSettings->bEnableMouseSmoothing = OriginalMouseSmoothing;
+                    LOG_INFO("Camera Smoothing: Restored the game's mouse smoothing setting.");
+                }
+                MouseSmoothingOverridden = false;
+                MouseSmoothingSettings = nullptr;
+                MouseSmoothingSettingsIndex = -1;
+                return;
+            }
+
+            if (settingsUsable) {
+                // Reassert every poll in case the game rewrites its settings.
+                MouseSmoothingSettings->bEnableMouseSmoothing = false;
+                return;
+            }
+
+            auto* settings = SDK::UInputSettings::GetDefaultObj();
+            if (!settings)
+                return;
+
+            MouseSmoothingSettings = settings;
+            MouseSmoothingSettingsIndex = settings->Index;
+            OriginalMouseSmoothing = settings->bEnableMouseSmoothing != 0;
+            MouseSmoothingOverridden = true;
+            LOG_INFO(
+                "Camera Smoothing: Disabled the engine's mouse smoothing (was {}).",
+                OriginalMouseSmoothing
+            );
+            settings->bEnableMouseSmoothing = false;
+        }
+
+        // Spring arms whose lag flags are overridden, with the game's original
+        // flag values so an F5 toggle back to false restores them exactly.
+        struct LagOverrideEntry
+        {
+            SDK::USpringArmComponent* Arm = nullptr;
+            int Index = -1;
+            bool OriginalCameraLag = false;
+            bool OriginalRotationLag = false;
+        };
+        LagOverrideEntry LagOverrides[4]{};
+        int LagOverrideCount = 0;
+
+        void OverrideSpringArmLag(SDK::USpringArmComponent* arm)
+        {
+            if (!arm)
+                return;
+
+            for (int i = 0; i < LagOverrideCount; ++i) {
+                if (LagOverrides[i].Arm == arm && LagOverrides[i].Index == arm->Index) {
+                    // Reassert every poll: the game re-enables lag on its own
+                    // (e.g. after lift rides via SetPlayerCameraLagEnabled).
+                    arm->bEnableCameraLag = false;
+                    arm->bEnableCameraRotationLag = false;
+                    return;
+                }
+            }
+
+            // Compact on every add so a recycled object slot cannot restore
+            // flags captured from a previous arm.
+            int alive = 0;
+            for (int i = 0; i < LagOverrideCount; ++i) {
+                if (IsUsableObject(LagOverrides[i].Arm, LagOverrides[i].Index))
+                    LagOverrides[alive++] = LagOverrides[i];
+            }
+            LagOverrideCount = alive;
+            if (LagOverrideCount >= static_cast<int>(std::size(LagOverrides)))
+                return;
+
+            LagOverrides[LagOverrideCount++] = {
+                arm,
+                arm->Index,
+                arm->bEnableCameraLag != 0,
+                arm->bEnableCameraRotationLag != 0,
+            };
+            LOG_INFO(
+                "Camera Smoothing: Disabled camera lag on {} (position lag was {}, rotation lag was {}).",
+                arm->GetName(),
+                arm->bEnableCameraLag != 0,
+                arm->bEnableCameraRotationLag != 0
+            );
+            arm->bEnableCameraLag = false;
+            arm->bEnableCameraRotationLag = false;
+        }
+
+        void RestoreSpringArmLag()
+        {
+            if (LagOverrideCount == 0)
+                return;
+
+            for (int i = 0; i < LagOverrideCount; ++i) {
+                if (!IsUsableObject(LagOverrides[i].Arm, LagOverrides[i].Index))
+                    continue;
+                LagOverrides[i].Arm->bEnableCameraLag = LagOverrides[i].OriginalCameraLag;
+                LagOverrides[i].Arm->bEnableCameraRotationLag = LagOverrides[i].OriginalRotationLag;
+            }
+            LagOverrideCount = 0;
+            LOG_INFO("Camera Smoothing: Restored the game's camera lag settings.");
+        }
+
+        // Clears the spring-arm lag flags so the camera follows input 1:1
+        // instead of easing behind it (the "sway" that is most noticeable
+        // with mouse input). Runs from the input poll on the game thread.
+        void UpdateCameraLagOverride()
+        {
+            if (!Config::DisableCameraLag) {
+                RestoreSpringArmLag();
+                return;
+            }
+
+            if (IsUsablePlayerCamera() && PlayerCamera->CameraBoom)
+                OverrideSpringArmLag(PlayerCamera->CameraBoom);
+
+            if (!IsUsableCameraManager())
+                return;
+
+            // The buddy and vehicle cameras render through their own booms
+            // while they hold the view target.
+            auto* target = PlayerCameraManager->ViewTarget.Target;
+            if (!target)
+                return;
+            if (const auto* buddyClass = SDK::AAibouAIBuddy::StaticClass();
+                buddyClass && target->IsA(buddyClass)) {
+                const auto* buddy = static_cast<const SDK::AAibouAIBuddy*>(target);
+                if (buddy->BuddyCamera)
+                    OverrideSpringArmLag(buddy->BuddyCamera->CameraBoom);
+            }
+            else if (const auto* vehicleClass = SDK::AAibouVehicle::StaticClass();
+                vehicleClass && target->IsA(vehicleClass)) {
+                const auto* vehicle = static_cast<const SDK::AAibouVehicle*>(target);
+                if (vehicle->VehicleCamera)
+                    OverrideSpringArmLag(vehicle->VehicleCamera->CameraBoom);
+            }
+        }
+
         void FindActiveGameplayCamera()
         {
             const ULONGLONG now = GetTickCount64();
@@ -2479,20 +2705,24 @@ namespace Camera
         LastInputPoll = now;
 
         const bool gameWindowForeground = IsGameWindowForeground();
+        LogInputDiagnostics();
         HandleConfigHotkeys(gameWindowForeground);
         UpdateVehicleInteriorState();
         UpdateGaugePredictions();
+        UpdateMouseSmoothingOverride();
 
         if (!Config::AdjustCamera) {
             ClearHotkeyState();
-            // The finisher suppression's ability check needs the active player
-            // even while camera adjustments are disabled.
-            if (Config::DisableFinisherConcentrationBlur)
+            // The finisher suppression's ability check and the lag override
+            // need the active player even while camera adjustments are disabled.
+            if (Config::DisableFinisherConcentrationBlur || Config::DisableCameraLag)
                 FindActiveGameplayCamera();
+            UpdateCameraLagOverride();
             return;
         }
 
         HandleHotkeys(gameWindowForeground);
         FindActiveGameplayCamera();
+        UpdateCameraLagOverride();
     }
 }
