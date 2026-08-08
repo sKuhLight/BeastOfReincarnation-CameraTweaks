@@ -67,11 +67,12 @@ Based on the excellent [BeastOfReincarnationFix by Lyall](https://codeberg.org/L
 - The engine additionally smooths raw mouse deltas over frames before they reach the camera (Unreal's "Enable Mouse Smoothing", which the game ships enabled). Set `DisableMouseSmoothing = true` to disable that as well for a fully raw 1:1 mouse response. This only affects the mouse; gamepads are never smoothed.
 
 ### Alt-Tab behaviour
-- Set `KeepRunningWhenUnfocused = true` in `[Background Behaviour]` to keep the game running and audible while another window has focus. The engine polls the foreground window every frame to decide whether to mute and pause; the fix answers that poll with the game's own window while the game is in the background.
-- This game hangs its pause on the window's own deactivation, so `IgnoreWindowDeactivation = true` (the default) is required for the option above to have any effect. Set it to false if input or the mouse cursor ever ends up in an odd state; the cursor is released and kept free while the game is in the background either way.
+- Set `KeepRunningWhenUnfocused = true` in `[Background Behaviour]` to keep the game running and audible while another window has focus. The game hangs its pause on its window being deactivated, so the window is simply never told that it lost focus; the engine's foreground poll is answered with the game's own window as well, which is what keeps the audio alive.
+- Input is unaffected: Windows only delivers keyboard and mouse messages to the focused window, and the mouse cursor is released and kept free for as long as another window is really in front.
 - A minimized window is deliberately left alone and pauses as before. Alt-Tab out of exclusive fullscreen minimizes the game, so use borderless or windowed mode.
-- The game also opens its pause menu by itself when the window goes to the background. `SuppressPauseMenu = true` (the default) drops that event while the window is unfocused; opening the menu yourself is unaffected.
-- `LogEventsWhileUnfocused = true` is a diagnostic: it logs every game event that fires while the window is in the background, once per event.
+
+### DLSS startup fix
+- `FixDLSSStartup = true` in `[Upscaler]` (the default) keeps the game from coming up on FSR 1. On startup the game asks the DLSS plugin whether DLSS may be used before that plugin has finished initialising, gets a no, falls back to FSR 1 and saves that as your choice. The fix answers that one check with yes. Ported from the upstream fix by Lyall.
 
 ### Hotkeys
 | Key | Action |

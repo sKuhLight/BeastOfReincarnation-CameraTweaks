@@ -17,12 +17,6 @@ namespace Focus
         constexpr ULONGLONG PollIntervalMs = 8;
         constexpr ULONGLONG WindowSearchIntervalMs = 2000;
         constexpr ULONGLONG EngineSearchIntervalMs = 2000;
-        constexpr ULONGLONG NameResolveIntervalMs = 1000;
-
-        // Diagnostic dedupe table. Sized well above the cap so a repeat sighting
-        // is found in the first probe or two.
-        constexpr int MaxLoggedEvents = 1000;
-        constexpr std::size_t LoggedEventSlots = 2048; // power of two
 
         HWND GameWindow = nullptr;
         ULONGLONG LastWindowSearch = 0;
@@ -45,25 +39,10 @@ namespace Focus
         bool ForegroundSpoofInstalled = false;
         bool ForegroundSpoofFailed = false;
 
-        // One frame old at worst; the pause events re-check on their own.
-        bool CachedForeground = true;
-
         // The engine's own pause-on-focus-loss flag, remembered so turning the
         // option off again through F5 restores the shipped behaviour.
         SDK::UEngine* PatchedEngine = nullptr;
         bool PatchedEnginePausedOnFocusLoss = false;
-
-        // The pause events are matched by FName in ShouldSuppressEvent.
-        // Unresolved names stay None and can never equal a real UFunction name.
-        SDK::FName BackgroundPauseName{};
-        SDK::FName BackgroundPauseActionName{};
-        SDK::FName BackgroundPauseInvalidName{};
-        SDK::FName HudClassName{};
-        bool NamesResolved = false;
-        ULONGLONG LastNameResolve = 0;
-
-        const void* LoggedEvents[LoggedEventSlots]{};
-        int LoggedEventCount = 0;
 
         HWND RealForegroundWindow()
         {
@@ -246,14 +225,14 @@ namespace Focus
                 // A minimized window is left alone: Alt+Tab out of exclusive
                 // fullscreen minimizes, and rendering on into a minimized window
                 // is not what anyone wants.
-                if (message == WM_ACTIVATEAPP && wParam == FALSE && !IsIconic(window)) {
-                    LOG_INFO("Background Behaviour: Swallowed the application deactivation message.");
-                    return 0;
-                }
-
-                // Second lever for builds where the pause rides on the window's
-                // own deactivation instead of the application's.
-                if (Config::IgnoreWindowDeactivation && !IsIconic(window)) {
+                if (!IsIconic(window)) {
+                    if (message == WM_ACTIVATEAPP && wParam == FALSE) {
+                        LOG_INFO("Background Behaviour: Swallowed the application deactivation message.");
+                        return 0;
+                    }
+                    // This game hangs its pause on the window's own
+                    // deactivation rather than the application's, so these two
+                    // have to go as well for the option to have any effect.
                     if (message == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE)
                         return 0;
                     if (message == WM_KILLFOCUS)
@@ -364,61 +343,6 @@ namespace Focus
             PatchedEngine = nullptr;
         }
 
-        void ResolveEventNames()
-        {
-            if (NamesResolved)
-                return;
-
-            const ULONGLONG now = GetTickCount64();
-            if (LastNameResolve != 0 && now - LastNameResolve < NameResolveIntervalMs)
-                return;
-            LastNameResolve = now;
-
-            // FName pool lookups: unlike a StaticClass()/GetFunction() lookup
-            // these never scan the object array and work before the HUD exists.
-            BackgroundPauseName = SDK::BasicFilesImplUtils::StringToName(L"OnOpenBackgroundPause");
-            BackgroundPauseActionName = SDK::BasicFilesImplUtils::StringToName(L"OnOpenBackgroundPauseAction");
-            BackgroundPauseInvalidName = SDK::BasicFilesImplUtils::StringToName(L"OnOpenBackgroundPauseInvalid");
-            HudClassName = SDK::BasicFilesImplUtils::StringToName(L"AibouHUD");
-
-            NamesResolved = !BackgroundPauseName.IsNone() && !HudClassName.IsNone();
-            if (NamesResolved)
-                LOG_INFO("Background Behaviour: Pause event match names resolved.");
-            else
-                LOG_WARN("Background Behaviour: Pause event match names were not resolved; retrying.");
-        }
-
-        void LogUnfocusedEvent(const SDK::UObject* context, const SDK::UFunction* function)
-        {
-            if (LoggedEventCount >= MaxLoggedEvents)
-                return;
-
-            // Open addressing over the UFunction pointer: the diagnostic sees
-            // every ProcessEvent call while the window is in the background, so
-            // a repeat sighting has to cost a single probe.
-            std::size_t slot = (reinterpret_cast<std::uintptr_t>(function) >> 4) & (LoggedEventSlots - 1);
-            for (int probe = 0; probe < 16; ++probe) {
-                const void* entry = LoggedEvents[slot];
-                if (entry == function)
-                    return;
-
-                if (!entry) {
-                    LoggedEvents[slot] = function;
-                    ++LoggedEventCount;
-                    LOG_INFO(
-                        "Background Behaviour (unfocused): {} -> {}",
-                        context->GetName(),
-                        function->GetName()
-                    );
-                    if (LoggedEventCount >= MaxLoggedEvents)
-                        LOG_WARN("Background Behaviour: Reached the unfocused event log cap; no further events are logged.");
-                    return;
-                }
-
-                slot = (slot + 1) & (LoggedEventSlots - 1);
-            }
-            // Crowded table: skip rather than spam the log with repeats.
-        }
     }
 
     bool IsGameWindowForeground()
@@ -430,46 +354,6 @@ namespace Focus
         DWORD processId = 0;
         GetWindowThreadProcessId(foregroundWindow, &processId);
         return processId == GetCurrentProcessId();
-    }
-
-    bool ShouldSuppressEvent(const SDK::UObject* context, SDK::UFunction* function)
-    {
-        if (!context || !function)
-            return false;
-
-        const bool logging = Config::LogEventsWhileUnfocused;
-        const bool suppressing = Config::SuppressBackgroundPauseMenu && Config::KeepRunningWhenUnfocused;
-        if (!logging && !suppressing)
-            return false;
-
-        // The FName comparison comes first because this runs for every
-        // ProcessEvent call in the game and costs only two integer compares,
-        // where any window query would be orders of magnitude more expensive.
-        const bool nameMatches = suppressing && NamesResolved
-            && (function->Name == BackgroundPauseName
-                || function->Name == BackgroundPauseActionName
-                || function->Name == BackgroundPauseInvalidName);
-
-        if (!nameMatches && !logging)
-            return false;
-
-        // A matching event fires in the same frame as the focus loss, so it
-        // asks for the current state instead of the cached one.
-        if (nameMatches ? IsGameWindowForeground() : CachedForeground)
-            return false;
-
-        if (logging)
-            LogUnfocusedEvent(context, function);
-
-        if (!nameMatches || !context->IsA(HudClassName))
-            return false;
-
-        LOG_INFO(
-            "Background Behaviour: Suppressed {} on {} while the window is in the background.",
-            function->GetName(),
-            context->GetName()
-        );
-        return true;
     }
 
     void Init()
@@ -493,13 +377,7 @@ namespace Focus
 
         UpdateEnginePauseFlag();
 
-        if (Config::KeepRunningWhenUnfocused || Config::LogEventsWhileUnfocused)
+        if (Config::KeepRunningWhenUnfocused)
             LogForegroundChange();
-
-        if (Config::LogEventsWhileUnfocused
-            || (Config::SuppressBackgroundPauseMenu && Config::KeepRunningWhenUnfocused))
-            ResolveEventNames();
-
-        CachedForeground = IsGameWindowForeground();
     }
 }

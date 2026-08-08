@@ -3,7 +3,6 @@
 #include "config.h"
 #include "focus.h"
 #include "screen.h"
-#include "upscaler.h"
 
 #include <cmath>
 #include <cstring>
@@ -2118,12 +2117,9 @@ namespace Camera
         {
             using ProcessEventFn = void (*)(const SDK::UObject*, SDK::UFunction*, void*);
 
-            // This runs for every ProcessEvent call in the game. Both the check
-            // below and the FName comparisons that follow lead with the most
-            // selective test, which costs only two integer compares.
-            if (Focus::ShouldSuppressEvent(context, function))
-                return;
-
+            // This runs for every ProcessEvent call in the game. The FName
+            // comparison comes first because it is the most selective check and
+            // costs only two integer compares.
             if (context && function) {
                 if (function->Name == KuRadialBlurStartName
                     && Config::DisableKuAttackRadialBlur
@@ -2145,8 +2141,6 @@ namespace Camera
             }
 
             ProcessEventHook.original<ProcessEventFn>()(context, function, params);
-
-            Upscaler::OnProcessEvent(context, function);
 
             // After the widget's own Construct logic so the swap wins. A swap
             // at construct time lets the game build its dynamic material on
@@ -3251,20 +3245,11 @@ namespace Camera
         if (!Initialized)
             Init();
 
-        const bool cameraNeedsProcessEvent = Config::DisableKuAttackRadialBlur
-            || Config::DisableFinisherConcentrationBlur
-            || Config::FixEnemyGauge
-            || Config::SubtitleScale.Get() != 1.0f;
-
-        // The background-pause suppression, its diagnostic and the upscaler
-        // override run through the same hook, so they keep it alive themselves.
-        const bool focusNeedsProcessEvent = Config::LogEventsWhileUnfocused
-            || (Config::SuppressBackgroundPauseMenu && Config::KeepRunningWhenUnfocused);
-
-        if (cameraNeedsProcessEvent || focusNeedsProcessEvent || Upscaler::WantsProcessEventHook())
+        if (Config::DisableKuAttackRadialBlur || Config::DisableFinisherConcentrationBlur
+            || Config::FixEnemyGauge || Config::SubtitleScale.Get() != 1.0f) {
             EnsureProcessEventHook();
-        if (cameraNeedsProcessEvent)
             ResolveCameraEffectNames();
+        }
 
         // The mid-hook driving Tick can fire more than once per frame. Input and
         // window-focus polling never needs to run faster than the frame rate.

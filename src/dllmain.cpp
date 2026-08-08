@@ -85,7 +85,6 @@ void Resolution()
     MAKE_MIDHOOK(AspectRatioAxisConstraint_sh, "AspectRatioAxisConstraint", "48 ?? ?? ?? ?? 00 00 4C ?? ?? 4D ?? ?? E8 ?? ?? ?? ?? 48 8B ?? ?? ?? ?? ??", 0, [](SafetyHookContext& ctx) {          
         Camera::Tick();
         Focus::Tick();
-        Upscaler::Tick();
 
         if (!Config::FixAspect) return;
 
