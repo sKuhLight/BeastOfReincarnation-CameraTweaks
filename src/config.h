@@ -129,6 +129,12 @@ namespace Config
 
     inline Item<bool>  KeepRunningWhenUnfocused { "Background Behaviour", "KeepRunningWhenUnfocused", false };
 
+    // Master switch for the in-game overlay (hooks are only installed when
+    // enabled), and whether F12 (the overlay toggle) also freezes game time
+    // while the overlay is open.
+    inline Item<bool>  OverlayEnabled           { "Overlay", "Enabled", true };
+    inline Item<bool>  OverlayFreeze            { "Overlay", "FreezeOnF12", true };
+
     inline Item<bool>  FixDLSSStartup           { "Upscaler", "FixDLSSStartup", true };
 
     inline Item<bool>  DisableCameraLag   { "Camera Smoothing",         "DisableCameraLag", false };

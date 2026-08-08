@@ -3,6 +3,7 @@
 #include "config.h"
 #include "globals.h"
 #include "memory.h"
+#include "overlay.h"
 
 #include <cstring>
 
@@ -172,6 +173,12 @@ namespace Focus
         // the background. Import table only: the mod's own calls are unaffected.
         BOOL WINAPI HookedClipCursor(const RECT* rect)
         {
+            // The overlay needs the cursor free to reach its own window; the
+            // game keeps clipping it to the viewport while it believes it has
+            // mouse capture.
+            if (rect && Overlay::IsOpen())
+                return ::ClipCursor(nullptr);
+
             if (rect && Config::KeepRunningWhenUnfocused && !IsGameWindowForeground())
                 return ::ClipCursor(nullptr);
 
@@ -180,6 +187,11 @@ namespace Focus
 
         BOOL WINAPI HookedSetCursorPos(int x, int y)
         {
+            // Mouse-look recenters the cursor every frame; that would pin the
+            // overlay cursor to the screen center.
+            if (Overlay::IsOpen())
+                return TRUE;
+
             if (Config::KeepRunningWhenUnfocused && !IsGameWindowForeground())
                 return TRUE;
 
@@ -221,23 +233,32 @@ namespace Focus
         {
             WNDPROC original = OriginalWndProc;
 
-            if (Config::KeepRunningWhenUnfocused) {
+            // The overlay sees input first and swallows what its UI captures;
+            // everything else keeps flowing to the game (so the camera stays
+            // controllable next to the open overlay).
+            if (Overlay::HandleWindowMessage(window, message, wParam, lParam))
+                return message == WM_SETCURSOR ? TRUE : 0;
+
+            // The message id filters first: this proc sees every window message
+            // (raw input alone can be thousands per second), and IsIconic is a
+            // user32 call that only matters for these three.
+            if (Config::KeepRunningWhenUnfocused
+                && (message == WM_ACTIVATEAPP || message == WM_ACTIVATE || message == WM_KILLFOCUS)
                 // A minimized window is left alone: Alt+Tab out of exclusive
                 // fullscreen minimizes, and rendering on into a minimized window
                 // is not what anyone wants.
-                if (!IsIconic(window)) {
-                    if (message == WM_ACTIVATEAPP && wParam == FALSE) {
-                        LOG_INFO("Background Behaviour: Swallowed the application deactivation message.");
-                        return 0;
-                    }
-                    // This game hangs its pause on the window's own
-                    // deactivation rather than the application's, so these two
-                    // have to go as well for the option to have any effect.
-                    if (message == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE)
-                        return 0;
-                    if (message == WM_KILLFOCUS)
-                        return 0;
+                && !IsIconic(window)) {
+                if (message == WM_ACTIVATEAPP && wParam == FALSE) {
+                    LOG_INFO("Background Behaviour: Swallowed the application deactivation message.");
+                    return 0;
                 }
+                // This game hangs its pause on the window's own
+                // deactivation rather than the application's, so these two
+                // have to go as well for the option to have any effect.
+                if (message == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE)
+                    return 0;
+                if (message == WM_KILLFOCUS)
+                    return 0;
             }
 
             if (message == WM_NCDESTROY && original) {
@@ -369,11 +390,13 @@ namespace Focus
             return;
         LastPoll = now;
 
-        if (Config::KeepRunningWhenUnfocused) {
+        if (Config::KeepRunningWhenUnfocused)
             InstallForegroundSpoof();
-            InstallCursorHooks();
-            InstallWindowSubclass(ResolveGameWindow());
-        }
+
+        // The subclass and the cursor hooks also carry the overlay's input
+        // path, so they are installed regardless of the background option.
+        InstallCursorHooks();
+        InstallWindowSubclass(ResolveGameWindow());
 
         UpdateEnginePauseFlag();
 

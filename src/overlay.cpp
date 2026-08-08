@@ -1,0 +1,1033 @@
+#include "stdafx.h"
+#include "overlay.h"
+#include "globals.h"
+#include "config.h"
+#include "camera.h"
+
+#include <d3d12.h>
+#include <dxgi1_4.h>
+
+#include <imgui.h>
+#include <imgui_impl_dx12.h>
+#include <imgui_impl_win32.h>
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+// In-game settings overlay, toggled with F12. Rendering rides the game's own
+// swapchain through inline hooks on the DXGI/D3D12 vtable functions (resolved
+// once via a throwaway device, so the hooks catch the game's objects no matter
+// which proxy - OptiScaler, ReShade, platform overlays - sits in front).
+//
+// Defensive posture, learned the hard way: frame-generation proxies own the
+// real swapchain, resize or recreate it through paths that never reach our
+// hooks, and present from their own threads. Therefore:
+//  - nothing is initialized until the overlay is opened the first time, so a
+//    closed overlay leaves presentation completely untouched;
+//  - no back-buffer reference outlives a frame (GetBuffer/RTV/Release every
+//    frame) - a cached reference would fail any resize we cannot see;
+//  - all renderer state is guarded by a mutex, presents can be concurrent.
+//
+// Threading contract: everything here runs on a present thread (Present hook)
+// or the window thread (HandleWindowMessage). It must never call into the
+// engine - no SDK object lookups, no ProcessEvent. The UI only reads/writes
+// Config::Item values and the plain-data accessors Camera exposes; engine-side
+// effects (freeze, INI save/reload) travel through request flags that
+// Camera::Tick drains on the game thread.
+namespace Overlay
+{
+    namespace
+    {
+        constexpr int FramesInFlight = 3;
+        constexpr int SrvHeapSize = 64;
+
+        SafetyHookInline PresentHook{};
+        SafetyHookInline Present1Hook{};
+        SafetyHookInline ResizeBuffersHook{};
+        SafetyHookInline ExecuteCommandListsHook{};
+
+        std::atomic<ID3D12CommandQueue*> GameQueue{nullptr};
+        // The last queue that submitted on THIS thread. Frame-generation
+        // runtimes compose the final image on their own present queue and then
+        // call Present from the same thread, so the presenting thread's last
+        // queue is - by construction - the queue the flip is ordered against.
+        // The globally captured first direct queue would be the game's
+        // graphics queue, whose work has no ordering against the flip at all
+        // (the overlay then races the FG composition and loses: invisible).
+        thread_local ID3D12CommandQueue* TlsLastQueue = nullptr;
+        std::atomic<bool> HooksInstalled{false};
+        std::atomic<bool> OverlayOpen{false};
+        std::atomic<bool> RendererReady{false};
+        // Capture decisions for the window thread, published once per frame.
+        std::atomic<bool> WantCaptureMouse{false};
+        std::atomic<bool> WantCaptureKeyboard{false};
+
+        // Renderer state, guarded by StateMutex (presents and resizes can come
+        // from different threads in a frame-generation stack).
+        std::mutex StateMutex;
+        IDXGISwapChain* KnownSwapChain = nullptr;   // identity only, never dereferenced
+        IDXGISwapChain3* SwapChain3 = nullptr;      // owned reference
+        ID3D12Device* Device = nullptr;             // owned reference
+        ID3D12CommandQueue* BoundQueue = nullptr;   // unowned; the queue the flip is ordered against
+        ID3D12DescriptorHeap* RtvHeap = nullptr;
+        ID3D12DescriptorHeap* SrvHeap = nullptr;
+        ID3D12GraphicsCommandList* CommandList = nullptr;
+        HANDLE FenceEvent = nullptr;
+        HWND WindowHandle = nullptr;
+        DXGI_FORMAT SwapChainFormat = DXGI_FORMAT_UNKNOWN;
+        DXGI_FORMAT RtvFormat = DXGI_FORMAT_UNKNOWN;
+        UINT RtvDescriptorSize = 0;
+        UINT SrvDescriptorSize = 0;
+        int ForeignPresentStreak = 0;
+
+        struct FrameContext
+        {
+            ID3D12CommandAllocator* Allocator = nullptr;
+            ID3D12Fence* Fence = nullptr;
+            UINT64 FenceValue = 0;
+        };
+        FrameContext Frames[FramesInFlight]{};
+        int FrameIndex = 0;
+
+        bool ImGuiInitialized = false;
+        bool PermanentFailure = false;
+        bool QueueMismatchLogged = false;
+        thread_local bool InPresentCall = false;
+
+        // Queues whose fences timed out or whose device did not match: they
+        // are never captured again, so the capture walks on to the queue that
+        // actually drives presentation (frame-generation stacks run several
+        // direct queues on the same device).
+        constexpr int MaxBlockedQueues = 8;
+        ID3D12CommandQueue* BlockedQueues[MaxBlockedQueues]{};
+        std::atomic<int> BlockedQueueCount{0};
+
+        bool IsQueueBlocked(ID3D12CommandQueue* queue)
+        {
+            const int count = BlockedQueueCount.load(std::memory_order_acquire);
+            for (int i = 0; i < count; ++i) {
+                if (BlockedQueues[i] == queue)
+                    return true;
+            }
+            return false;
+        }
+
+        void BlockQueue(ID3D12CommandQueue* queue)
+        {
+            const int count = BlockedQueueCount.load(std::memory_order_relaxed);
+            if (count < MaxBlockedQueues) {
+                BlockedQueues[count] = queue;
+                BlockedQueueCount.store(count + 1, std::memory_order_release);
+            }
+            GameQueue.store(nullptr, std::memory_order_release);
+        }
+
+        // Free-list for the SRV slots the ImGui backend allocates its font and
+        // texture descriptors from.
+        bool SrvSlotUsed[SrvHeapSize]{};
+
+        // Input from the window thread, replayed into ImGui on the render
+        // thread so the two never touch the ImGui context concurrently. Mouse
+        // position and buttons are polled instead (robust against raw-input
+        // configurations that suppress legacy mouse messages); the queue only
+        // carries wheel, key, and character messages.
+        struct QueuedMessage
+        {
+            HWND Window;
+            UINT Message;
+            WPARAM WParam;
+            LPARAM LParam;
+        };
+        std::mutex MessageMutex;
+        std::vector<QueuedMessage> QueuedMessages;
+
+        template <typename T>
+        void SafeRelease(T*& object)
+        {
+            if (object) {
+                object->Release();
+                object = nullptr;
+            }
+        }
+
+        DXGI_FORMAT NonSrgbFormat(DXGI_FORMAT format)
+        {
+            switch (format) {
+            case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+                return DXGI_FORMAT_R8G8B8A8_UNORM;
+            case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+            case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+                return DXGI_FORMAT_B8G8R8A8_UNORM;
+            case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+                return DXGI_FORMAT_R10G10B10A2_UNORM;
+            default:
+                return format;
+            }
+        }
+
+        void SrvAlloc(ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE* outCpu, D3D12_GPU_DESCRIPTOR_HANDLE* outGpu)
+        {
+            const D3D12_CPU_DESCRIPTOR_HANDLE cpuStart = SrvHeap->GetCPUDescriptorHandleForHeapStart();
+            const D3D12_GPU_DESCRIPTOR_HANDLE gpuStart = SrvHeap->GetGPUDescriptorHandleForHeapStart();
+            for (int i = 0; i < SrvHeapSize; ++i) {
+                if (SrvSlotUsed[i])
+                    continue;
+                SrvSlotUsed[i] = true;
+                outCpu->ptr = cpuStart.ptr + static_cast<SIZE_T>(i) * SrvDescriptorSize;
+                outGpu->ptr = gpuStart.ptr + static_cast<UINT64>(i) * SrvDescriptorSize;
+                return;
+            }
+            // Out of slots: hand out slot 0 rather than crash; 64 slots is far
+            // beyond what the backend requests for a text-only overlay.
+            outCpu->ptr = cpuStart.ptr;
+            outGpu->ptr = gpuStart.ptr;
+        }
+
+        void SrvFree(ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE cpu, D3D12_GPU_DESCRIPTOR_HANDLE)
+        {
+            const D3D12_CPU_DESCRIPTOR_HANDLE cpuStart = SrvHeap->GetCPUDescriptorHandleForHeapStart();
+            const SIZE_T index = (cpu.ptr - cpuStart.ptr) / SrvDescriptorSize;
+            if (index < SrvHeapSize)
+                SrvSlotUsed[index] = false;
+        }
+
+        // Never INFINITE: a fence on a queue that turns out to be stalled (or
+        // fence-waiting on the very present this code runs inside of) would
+        // otherwise hang the presentation thread and freeze the game.
+        bool WaitForFrame(FrameContext& frame)
+        {
+            if (!frame.Fence || frame.Fence->GetCompletedValue() >= frame.FenceValue)
+                return true;
+            frame.Fence->SetEventOnCompletion(frame.FenceValue, FenceEvent);
+            return WaitForSingleObject(FenceEvent, 2000) == WAIT_OBJECT_0;
+        }
+
+        bool DrainGpu()
+        {
+            bool drained = true;
+            for (auto& frame : Frames)
+                drained &= WaitForFrame(frame);
+            return drained;
+        }
+
+        // Caller holds StateMutex.
+        void TeardownRenderer(const char* reason)
+        {
+            if (ImGuiInitialized) {
+                DrainGpu();
+                ImGui_ImplDX12_Shutdown();
+                ImGui_ImplWin32_Shutdown();
+                ImGui::DestroyContext();
+                ImGuiInitialized = false;
+            }
+            for (auto& frame : Frames) {
+                SafeRelease(frame.Allocator);
+                SafeRelease(frame.Fence);
+                frame.FenceValue = 0;
+            }
+            SafeRelease(CommandList);
+            SafeRelease(RtvHeap);
+            SafeRelease(SrvHeap);
+            SafeRelease(SwapChain3);
+            SafeRelease(Device);
+            if (FenceEvent) {
+                CloseHandle(FenceEvent);
+                FenceEvent = nullptr;
+            }
+            for (auto& used : SrvSlotUsed)
+                used = false;
+            KnownSwapChain = nullptr;
+            BoundQueue = nullptr;
+            WindowHandle = nullptr;
+            SwapChainFormat = DXGI_FORMAT_UNKNOWN;
+            RtvFormat = DXGI_FORMAT_UNKNOWN;
+            FrameIndex = 0;
+            ForeignPresentStreak = 0;
+            RendererReady.store(false, std::memory_order_release);
+            WantCaptureMouse.store(false, std::memory_order_relaxed);
+            WantCaptureKeyboard.store(false, std::memory_order_relaxed);
+            if (reason)
+                LOG_INFO("Overlay: Renderer torn down ({}).", reason);
+        }
+
+        bool InitializeImGui(const DXGI_SWAP_CHAIN_DESC1& desc)
+        {
+            ImGui::CreateContext();
+            ImGuiIO& io = ImGui::GetIO();
+            io.IniFilename = nullptr; // no imgui.ini next to the game exe
+            ImGui::StyleColorsDark();
+
+            // Readable at 4K without being huge at 1080p.
+            const float scale = desc.Height > 1200 ? desc.Height / 1200.0f : 1.0f;
+            ImGuiStyle& style = ImGui::GetStyle();
+            style.ScaleAllSizes(scale);
+            style.FontScaleMain = scale;
+            style.Colors[ImGuiCol_WindowBg].w = 0.94f;
+
+            if (!ImGui_ImplWin32_Init(WindowHandle))
+                return false;
+
+            ImGui_ImplDX12_InitInfo info{};
+            info.Device = Device;
+            info.CommandQueue = BoundQueue;
+            info.NumFramesInFlight = FramesInFlight;
+            info.RTVFormat = RtvFormat;
+            info.SrvDescriptorHeap = SrvHeap;
+            info.SrvDescriptorAllocFn = &SrvAlloc;
+            info.SrvDescriptorFreeFn = &SrvFree;
+            if (!ImGui_ImplDX12_Init(&info)) {
+                ImGui_ImplWin32_Shutdown();
+                return false;
+            }
+
+            ImGuiInitialized = true;
+            return true;
+        }
+
+        // Caller holds StateMutex. Binds to the first swapchain that presents
+        // while the overlay is open; nothing runs before the first F12.
+        bool EnsureRenderer(IDXGISwapChain* swapchain, ID3D12CommandQueue* queue)
+        {
+            if (RendererReady.load(std::memory_order_relaxed))
+                return true;
+            if (PermanentFailure)
+                return false;
+
+            IDXGISwapChain3* swapchain3 = nullptr;
+            if (FAILED(swapchain->QueryInterface(IID_PPV_ARGS(&swapchain3)))) {
+                PermanentFailure = true;
+                LOG_WARN("Overlay: The swapchain does not expose IDXGISwapChain3; the overlay stays disabled.");
+                return false;
+            }
+
+            ID3D12Device* device = nullptr;
+            if (FAILED(swapchain3->GetDevice(IID_PPV_ARGS(&device)))) {
+                swapchain3->Release();
+                PermanentFailure = true;
+                LOG_WARN("Overlay: The swapchain is not backed by a D3D12 device; the overlay stays disabled.");
+                return false;
+            }
+
+            // The captured queue must belong to the presenting device, or the
+            // overlay would render on a foreign timeline. Not permanent: the
+            // right queue may simply not have been captured yet.
+            ID3D12Device* queueDevice = nullptr;
+            if (FAILED(queue->GetDevice(IID_PPV_ARGS(&queueDevice))) || queueDevice != device) {
+                if (queueDevice)
+                    queueDevice->Release();
+                device->Release();
+                swapchain3->Release();
+                BlockQueue(queue);
+                if (!QueueMismatchLogged) {
+                    QueueMismatchLogged = true;
+                    LOG_WARN("Overlay: Discarded a command queue from another device; waiting for the game's queue.");
+                }
+                return false;
+            }
+            queueDevice->Release();
+
+            DXGI_SWAP_CHAIN_DESC1 desc{};
+            if (FAILED(swapchain3->GetDesc1(&desc))) {
+                device->Release();
+                swapchain3->Release();
+                return false;
+            }
+
+            HWND window = nullptr;
+            if (FAILED(swapchain3->GetHwnd(&window)) || !window) {
+                DXGI_SWAP_CHAIN_DESC legacyDesc{};
+                if (SUCCEEDED(swapchain3->GetDesc(&legacyDesc)))
+                    window = legacyDesc.OutputWindow;
+            }
+            if (!window) {
+                device->Release();
+                swapchain3->Release();
+                PermanentFailure = true;
+                LOG_WARN("Overlay: Could not resolve the swapchain's window; the overlay stays disabled.");
+                return false;
+            }
+
+            SwapChain3 = swapchain3;
+            Device = device;
+            BoundQueue = queue;
+            WindowHandle = window;
+            SwapChainFormat = desc.Format;
+            RtvFormat = NonSrgbFormat(desc.Format);
+            RtvDescriptorSize = Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+            SrvDescriptorSize = Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+            if (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+                LOG_WARN("Overlay: HDR (scRGB) swapchain detected; overlay colors will look washed out.");
+
+            // One RTV slot per frame in flight: the view is re-created from the
+            // live back buffer every frame, no buffer reference is cached.
+            D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{};
+            rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+            rtvHeapDesc.NumDescriptors = FramesInFlight;
+
+            D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc{};
+            srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            srvHeapDesc.NumDescriptors = SrvHeapSize;
+            srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+
+            bool ok = SUCCEEDED(Device->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&RtvHeap)))
+                && SUCCEEDED(Device->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&SrvHeap)));
+
+            for (auto& frame : Frames) {
+                ok = ok
+                    && SUCCEEDED(Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&frame.Allocator)))
+                    && SUCCEEDED(Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&frame.Fence)));
+            }
+            ok = ok
+                && SUCCEEDED(Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, Frames[0].Allocator, nullptr, IID_PPV_ARGS(&CommandList)))
+                && SUCCEEDED(CommandList->Close());
+
+            FenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            ok = ok && FenceEvent && InitializeImGui(desc);
+
+            if (!ok) {
+                LOG_ERROR("Overlay: Failed to build the D3D12 renderer; the overlay stays disabled.");
+                TeardownRenderer(nullptr);
+                PermanentFailure = true;
+                return false;
+            }
+
+            KnownSwapChain = swapchain;
+            RendererReady.store(true, std::memory_order_release);
+            // WARN so the line hits the disk immediately (diagnosis in a stack
+            // that can hang within the logger's one-second flush window).
+            LOG_WARN(
+                "Overlay: Renderer ready ({}x{}, format {}, {} back buffers, queue 0x{:X}).",
+                desc.Width, desc.Height, static_cast<int>(desc.Format), desc.BufferCount,
+                reinterpret_cast<std::uintptr_t>(queue)
+            );
+            return true;
+        }
+
+        void ReplayQueuedMessages()
+        {
+            std::vector<QueuedMessage> messages;
+            {
+                std::lock_guard lock(MessageMutex);
+                messages.swap(QueuedMessages);
+            }
+            for (const auto& m : messages)
+                ImGui_ImplWin32_WndProcHandler(m.Window, m.Message, m.WParam, m.LParam);
+        }
+
+        void PollMouseButtons(ImGuiIO& io)
+        {
+            // Buttons are polled because a raw-input mouse configuration may
+            // suppress the legacy button messages entirely.
+            static bool lastDown[3]{};
+            constexpr int keys[3]{VK_LBUTTON, VK_RBUTTON, VK_MBUTTON};
+            for (int i = 0; i < 3; ++i) {
+                const bool down = (GetAsyncKeyState(keys[i]) & 0x8000) != 0;
+                if (down != lastDown[i]) {
+                    lastDown[i] = down;
+                    io.AddMouseButtonEvent(i, down);
+                }
+            }
+
+            POINT cursor{};
+            if (GetCursorPos(&cursor) && ScreenToClient(WindowHandle, &cursor))
+                io.AddMousePosEvent(static_cast<float>(cursor.x), static_cast<float>(cursor.y));
+        }
+
+        // ---- UI ------------------------------------------------------------
+
+        constexpr ImVec4 ActiveGreen{0.35f, 0.9f, 0.35f, 1.0f};
+        constexpr ImVec4 HintGray{0.6f, 0.6f, 0.6f, 1.0f};
+
+        bool FeatureCheckbox(const char* label, Config::Item<bool>& item)
+        {
+            bool value = item.Get();
+            if (ImGui::Checkbox(label, &value))
+                item.Set(value);
+            return item.Get();
+        }
+
+        void SliderFloatItem(const char* label, Config::Item<float>& item, float min, float max, const char* format = "%.2f")
+        {
+            float value = item.Get();
+            if (ImGui::SliderFloat(label, &value, min, max, format))
+                item.Set(value);
+        }
+
+        void Hint(const char* text)
+        {
+            ImGui::SameLine();
+            ImGui::TextColored(HintGray, "%s", text);
+        }
+
+        void ProfileValueSliders(Camera::OverlayProfile profile)
+        {
+            Camera::OverlayProfileValues values = Camera::GetProfileValues(profile);
+            bool changed = false;
+            changed |= ImGui::SliderFloat("FOV Offset", &values.FOVOffset, -60.0f, 60.0f, "%.1f");
+            changed |= ImGui::SliderFloat("Distance Offset", &values.DistanceOffset, -500.0f, 2000.0f, "%.0f");
+            changed |= ImGui::SliderFloat("Horizontal Offset", &values.HorizontalOffset, -1.0f, 1.0f, "%.3f");
+            changed |= ImGui::SliderFloat("Vertical Offset", &values.VerticalOffset, -1.0f, 1.0f, "%.3f");
+            if (changed)
+                Camera::SetProfileValues(profile, values);
+        }
+
+        // A main option: checkbox first, the profile's own settings indented
+        // underneath and only visible while the box is ticked. The label turns
+        // green with an "(Active)" suffix while the profile drives the camera.
+        void CameraProfileSection(
+            const char* name,
+            Camera::OverlayProfile profile,
+            Config::Item<bool>& enabled,
+            Config::Item<float>* transitionTime,
+            Config::Item<bool>* effectToggle,
+            const char* effectLabel)
+        {
+            ImGui::PushID(name);
+            const bool active = Camera::GetActiveProfile() == static_cast<int>(profile);
+            const std::string label = std::format("{} Camera{}###profile", name, active ? "  (Active)" : "");
+
+            if (active)
+                ImGui::PushStyleColor(ImGuiCol_Text, ActiveGreen);
+            bool value = enabled.Get();
+            if (ImGui::Checkbox(label.c_str(), &value))
+                enabled.Set(value);
+            if (active)
+                ImGui::PopStyleColor();
+
+            if (enabled.Get()) {
+                ImGui::Indent();
+                bool useGameplay = Camera::GetUseGameplayValues(profile);
+                if (ImGui::Checkbox("Use gameplay values", &useGameplay))
+                    Camera::SetUseGameplayValues(profile, useGameplay);
+                if (!useGameplay)
+                    ProfileValueSliders(profile);
+                if (transitionTime)
+                    SliderFloatItem("Transition Time (s)", *transitionTime, 0.0f, 5.0f);
+                if (effectToggle)
+                    FeatureCheckbox(effectLabel, *effectToggle);
+                ImGui::Unindent();
+            }
+            ImGui::PopID();
+        }
+
+        void BuildUI()
+        {
+            const ImGuiViewport* viewport = ImGui::GetMainViewport();
+            ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + 40.0f, viewport->WorkPos.y + 40.0f), ImGuiCond_FirstUseEver);
+            ImGui::SetNextWindowSize(ImVec2(560.0f, viewport->WorkSize.y * 0.85f), ImGuiCond_FirstUseEver);
+
+            bool open = true;
+            if (!ImGui::Begin("Beast of Reincarnation Fix", &open, ImGuiWindowFlags_NoCollapse)) {
+                ImGui::End();
+                if (!open)
+                    SetOpen(false);
+                return;
+            }
+
+            FeatureCheckbox("Freeze game while overlay is open (F12)", Config::OverlayFreeze);
+            if (Camera::IsTimeFreezeActive())
+                ImGui::TextColored(ActiveGreen, "Game time is frozen. Camera controls stay active.");
+            else
+                ImGui::TextColored(HintGray, "Game time is running.");
+
+            ImGui::SeparatorText("Display & HUD");
+
+            FeatureCheckbox("Fix Aspect Ratio", Config::FixAspect);
+            FeatureCheckbox("Fix HUD", Config::FixHUD);
+
+            if (FeatureCheckbox("Enemy Gauge Fix", Config::FixEnemyGauge)) {
+                ImGui::Indent();
+                ImGui::TextColored(HintGray, "Only applies above 2560x1440.");
+                SliderFloatItem("Fill Scale X", Config::GaugeFillScaleX, 0.05f, 2.0f);
+                SliderFloatItem("Fill Scale Y", Config::GaugeFillScaleY, 0.05f, 2.0f);
+                SliderFloatItem("Boss Fill Scale X", Config::BossFillScaleX, 0.05f, 2.0f);
+                SliderFloatItem("Boss Fill Scale Y", Config::BossFillScaleY, 0.05f, 2.0f);
+                SliderFloatItem("Stagger Fill Scale X", Config::StaggerFillScaleX, 0.05f, 2.0f);
+                SliderFloatItem("Stagger Fill Scale Y", Config::StaggerFillScaleY, 0.05f, 2.0f);
+                ImGui::Unindent();
+            }
+
+            {
+                // The subtitle feature has no Enabled flag; scale 1.0 is "off".
+                static float lastActiveScale = 1.5f;
+                const float scale = Config::SubtitleScale.Get();
+                if (scale != 1.0f)
+                    lastActiveScale = scale;
+                bool scalingOn = scale != 1.0f;
+                if (ImGui::Checkbox("Subtitle Scaling", &scalingOn))
+                    Config::SubtitleScale.Set(scalingOn ? lastActiveScale : 1.0f);
+                if (scalingOn) {
+                    ImGui::Indent();
+                    SliderFloatItem("Scale", Config::SubtitleScale, 0.5f, 3.0f);
+                    ImGui::TextColored(HintGray, "Applies from the next subtitle line on.");
+                    ImGui::Unindent();
+                }
+            }
+
+            ImGui::SeparatorText("Behaviour");
+
+            FeatureCheckbox("Keep Running When Unfocused", Config::KeepRunningWhenUnfocused);
+            FeatureCheckbox("Fix DLSS Startup", Config::FixDLSSStartup);
+            Hint("(next game start)");
+            FeatureCheckbox("Developer Console", Config::EnableConsole);
+            Hint("(requires restart)");
+
+            ImGui::SeparatorText("Camera");
+
+            FeatureCheckbox("Disable Camera Lag", Config::DisableCameraLag);
+            FeatureCheckbox("Disable Mouse Smoothing", Config::DisableMouseSmoothing);
+
+            {
+                const bool active = Camera::GetActiveProfile() == static_cast<int>(Camera::OverlayProfile::Gameplay);
+                const std::string label = std::format("Camera Adjustments{}###gameplay", active ? "  (Active)" : "");
+                if (active)
+                    ImGui::PushStyleColor(ImGuiCol_Text, ActiveGreen);
+                bool value = Config::AdjustCamera.Get();
+                if (ImGui::Checkbox(label.c_str(), &value))
+                    Config::AdjustCamera.Set(value);
+                if (active)
+                    ImGui::PopStyleColor();
+
+                if (Config::AdjustCamera.Get()) {
+                    ImGui::Indent();
+                    ImGui::PushID("gameplay");
+                    ProfileValueSliders(Camera::OverlayProfile::Gameplay);
+                    ImGui::PopID();
+                    if (FeatureCheckbox("Camera Hotkeys (F6-F10, Numpad, Arrows)", Config::CameraHotkeys)) {
+                        ImGui::Indent();
+                        SliderFloatItem("FOV Step", Config::CameraFOVStep, 0.1f, 10.0f, "%.1f");
+                        SliderFloatItem("Distance Step", Config::CameraDistanceStep, 1.0f, 100.0f, "%.0f");
+                        SliderFloatItem("Position Step", Config::CameraPositionStep, 0.001f, 1.0f, "%.3f");
+                        ImGui::Unindent();
+                    }
+                    ImGui::Unindent();
+                }
+            }
+
+            CameraProfileSection("Combat", Camera::OverlayProfile::Combat,
+                Config::AdjustCombatCamera, &Config::CombatTransitionTime, nullptr, nullptr);
+            CameraProfileSection("Vehicle", Camera::OverlayProfile::Vehicle,
+                Config::AdjustVehicleCamera, nullptr, nullptr, nullptr);
+            CameraProfileSection("Obstructed", Camera::OverlayProfile::Obstructed,
+                Config::AdjustObstructedCamera, &Config::ObstructedTransitionTime, nullptr, nullptr);
+            CameraProfileSection("Ku Attack", Camera::OverlayProfile::KuAttack,
+                Config::AdjustKuAttackCamera, nullptr, &Config::DisableKuAttackRadialBlur, "Disable Radial Blur");
+            CameraProfileSection("Finisher", Camera::OverlayProfile::Finisher,
+                Config::AdjustFinisherCamera, nullptr, &Config::DisableFinisherConcentrationBlur, "Disable Concentration Blur");
+
+            ImGui::SeparatorText("Config");
+
+            if (ImGui::Button("Save camera profiles to INI"))
+                Camera::RequestConfigSave();
+            ImGui::SameLine();
+            if (ImGui::Button("Reload INI"))
+                Camera::RequestConfigReload();
+            ImGui::TextColored(HintGray, "Same as F11 / F5; runs on the game thread.");
+
+            if (ImGui::CollapsingHeader("Hotkey Reference")) {
+                ImGui::TextUnformatted(
+                    "F5   Reload INI\n"
+                    "F6/F7   FOV -/+\n"
+                    "F8/F9   Camera distance -/+\n"
+                    "F10  Reset profile to INI values\n"
+                    "F11  Save camera profiles to INI\n"
+                    "F12  Toggle this overlay\n"
+                    "Numpad 4/6, 2/8   Position offsets\n"
+                    "Hold Ctrl: Ku profile, Alt: Finisher,\n"
+                    "Ctrl+Alt (AltGr): Combat, Shift: Vehicle,\n"
+                    "Ctrl+Shift: Obstructed (Arrows for position)"
+                );
+            }
+
+            ImGui::End();
+            if (!open)
+                SetOpen(false);
+        }
+
+        // Caller holds StateMutex. Acquires the live back buffer for exactly
+        // this frame; no reference survives, so resizes and swapchain
+        // recreations that bypass our hooks cannot be broken by us. Submits on
+        // BoundQueue - the queue the renderer was initialized against.
+        void RenderFrame()
+        {
+            ID3D12CommandQueue* queue = BoundQueue;
+            DXGI_SWAP_CHAIN_DESC1 desc{};
+            if (FAILED(SwapChain3->GetDesc1(&desc)))
+                return;
+            if (desc.Format != SwapChainFormat) {
+                // The pipeline state bakes the RTV format; rebuild lazily.
+                TeardownRenderer("swapchain format changed");
+                return;
+            }
+
+            const UINT backBufferIndex = SwapChain3->GetCurrentBackBufferIndex();
+            ID3D12Resource* backBuffer = nullptr;
+            if (FAILED(SwapChain3->GetBuffer(backBufferIndex, IID_PPV_ARGS(&backBuffer))))
+                return;
+
+            FrameContext& frame = Frames[FrameIndex];
+            if (!WaitForFrame(frame)) {
+                // The queue never executed our submission: wrong queue (idle,
+                // or fence-waiting on this very present). Drop it and rebuild
+                // against the next one instead of hanging the present thread.
+                LOG_WARN(
+                    "Overlay: Fence timeout on command queue 0x{:X}; discarding it and rebuilding.",
+                    reinterpret_cast<std::uintptr_t>(queue)
+                );
+                backBuffer->Release();
+                BlockQueue(queue);
+                TeardownRenderer("stalled command queue");
+                return;
+            }
+            frame.Allocator->Reset();
+            CommandList->Reset(frame.Allocator, nullptr);
+
+            D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
+            rtvDesc.Format = RtvFormat;
+            rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            const D3D12_CPU_DESCRIPTOR_HANDLE rtv{
+                RtvHeap->GetCPUDescriptorHandleForHeapStart().ptr
+                + static_cast<SIZE_T>(FrameIndex) * RtvDescriptorSize
+            };
+            Device->CreateRenderTargetView(backBuffer, &rtvDesc, rtv);
+
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition.pResource = backBuffer;
+            barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            CommandList->ResourceBarrier(1, &barrier);
+
+            CommandList->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+            CommandList->SetDescriptorHeaps(1, &SrvHeap);
+            ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), CommandList);
+
+            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+            CommandList->ResourceBarrier(1, &barrier);
+            CommandList->Close();
+
+            ID3D12CommandList* lists[]{CommandList};
+            // Through the trampoline so the submission does not re-enter the
+            // queue-capture hook.
+            ExecuteCommandListsHook.stdcall<void>(queue, 1u, lists);
+            queue->Signal(frame.Fence, ++frame.FenceValue);
+            FrameIndex = (FrameIndex + 1) % FramesInFlight;
+
+            // The swapchain owns its buffers; this reference must not outlive
+            // the frame.
+            backBuffer->Release();
+        }
+
+        void RenderOverlay(IDXGISwapChain* swapchain)
+        {
+            // Closed overlay: presentation stays completely untouched.
+            if (!OverlayOpen.load(std::memory_order_relaxed))
+                return;
+
+            static std::atomic<bool> presentSeenLogged{false};
+            if (!presentSeenLogged.exchange(true))
+                LOG_WARN("Overlay: Present hook is live (first present with the overlay open).");
+
+            // Prefer the queue that last submitted on THIS thread: the flip is
+            // ordered against it (frame generation composes on its present
+            // queue and presents from the same thread). The globally captured
+            // first direct queue is only the fallback for present paths that
+            // never submit on the presenting thread.
+            ID3D12CommandQueue* queue = TlsLastQueue;
+            if (queue
+                && (IsQueueBlocked(queue) || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT))
+                queue = nullptr;
+            if (!queue)
+                queue = GameQueue.load(std::memory_order_acquire);
+            if (!queue || IsQueueBlocked(queue))
+                return;
+
+            std::lock_guard lock(StateMutex);
+            if (!EnsureRenderer(swapchain, queue))
+                return;
+
+            // In a frame-generation stack more than one real swapchain can
+            // present. Stay bound to ours; if it stops presenting entirely the
+            // game recreated it - rebind to whoever presents instead.
+            if (swapchain != KnownSwapChain) {
+                if (++ForeignPresentStreak > 180)
+                    TeardownRenderer("bound swapchain stopped presenting");
+                return;
+            }
+            ForeignPresentStreak = 0;
+
+            ImGuiIO& io = ImGui::GetIO();
+            io.MouseDrawCursor = true; // the game hides/warps the OS cursor
+
+            ReplayQueuedMessages();
+            PollMouseButtons(io);
+
+            ImGui_ImplDX12_NewFrame();
+            ImGui_ImplWin32_NewFrame();
+            ImGui::NewFrame();
+
+            // Escape closes; polled because raw-input configurations can starve
+            // the WNDPROC of key messages.
+            static bool escapeWasDown = false;
+            const bool escapeDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+            if (escapeDown && !escapeWasDown && !io.WantTextInput)
+                SetOpen(false);
+            escapeWasDown = escapeDown;
+
+            BuildUI();
+
+            ImGui::Render();
+            WantCaptureMouse.store(io.WantCaptureMouse, std::memory_order_relaxed);
+            WantCaptureKeyboard.store(io.WantCaptureKeyboard, std::memory_order_relaxed);
+            RenderFrame();
+        }
+
+        // ---- Hooks -----------------------------------------------------------
+
+        HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swapchain, UINT syncInterval, UINT flags)
+        {
+            // DXGI_PRESENT_TEST is an occlusion probe, not a real present; and
+            // dxgi implements Present over Present1 internally, so the nested
+            // call must not render a second time.
+            if (!InPresentCall && !(flags & DXGI_PRESENT_TEST))
+                RenderOverlay(swapchain);
+
+            const bool wasInPresent = std::exchange(InPresentCall, true);
+            const HRESULT result = PresentHook.stdcall<HRESULT>(swapchain, syncInterval, flags);
+            InPresentCall = wasInPresent;
+            return result;
+        }
+
+        HRESULT STDMETHODCALLTYPE HookedPresent1(
+            IDXGISwapChain1* swapchain,
+            UINT syncInterval,
+            UINT flags,
+            const DXGI_PRESENT_PARAMETERS* parameters)
+        {
+            if (!InPresentCall && !(flags & DXGI_PRESENT_TEST))
+                RenderOverlay(swapchain);
+
+            const bool wasInPresent = std::exchange(InPresentCall, true);
+            const HRESULT result = Present1Hook.stdcall<HRESULT>(swapchain, syncInterval, flags, parameters);
+            InPresentCall = wasInPresent;
+            return result;
+        }
+
+        HRESULT STDMETHODCALLTYPE HookedResizeBuffers(
+            IDXGISwapChain* swapchain,
+            UINT bufferCount,
+            UINT width,
+            UINT height,
+            DXGI_FORMAT newFormat,
+            UINT flags)
+        {
+            // No buffer references are cached, so the resize itself cannot be
+            // blocked by us; only in-flight GPU work must be done.
+            {
+                std::lock_guard lock(StateMutex);
+                if (RendererReady.load(std::memory_order_relaxed) && swapchain == KnownSwapChain)
+                    DrainGpu();
+            }
+            return ResizeBuffersHook.stdcall<HRESULT>(swapchain, bufferCount, width, height, newFormat, flags);
+        }
+
+        void STDMETHODCALLTYPE HookedExecuteCommandLists(
+            ID3D12CommandQueue* queue,
+            UINT count,
+            ID3D12CommandList* const* lists)
+        {
+            // No AddRef anywhere here: presentation queues outlive this mod.
+            TlsLastQueue = queue;
+
+            if (!GameQueue.load(std::memory_order_acquire) && !IsQueueBlocked(queue)) {
+                // Fallback capture only; the thread-local queue above is what
+                // the Present hook prefers.
+                if (queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    GameQueue.store(queue, std::memory_order_release);
+            }
+            ExecuteCommandListsHook.stdcall<void>(queue, count, lists);
+        }
+    }
+
+    void Install()
+    {
+        if (HooksInstalled.load(std::memory_order_relaxed))
+            return;
+
+        if (!Config::OverlayEnabled) {
+            LOG_INFO("Overlay: Disabled in the INI.");
+            return;
+        }
+
+        // Resolve the DXGI/D3D12 entry points from a throwaway device,
+        // explicitly through System32: the game folder ships a dxgi.dll proxy
+        // (OptiScaler), and a dummy swapchain created through a proxy both
+        // lands the hooks on wrapper code and lets the proxy latch onto a
+        // swapchain that is destroyed a moment later. The system DLL gives the
+        // real DXGI vtables, which every proxy eventually presents through.
+        // (D3D12 devices all share the process-wide Agility/D3D12Core runtime,
+        // so the queue vtable is the game's either way.)
+        wchar_t systemDirectory[MAX_PATH]{};
+        if (!GetSystemDirectoryW(systemDirectory, MAX_PATH)) {
+            LOG_ERROR("Overlay: Could not resolve the system directory; the overlay stays disabled.");
+            return;
+        }
+        const std::wstring d3d12Path = std::wstring(systemDirectory) + L"\\d3d12.dll";
+        const std::wstring dxgiPath = std::wstring(systemDirectory) + L"\\dxgi.dll";
+        const HMODULE d3d12Module = LoadLibraryW(d3d12Path.c_str());
+        const HMODULE dxgiModule = LoadLibraryW(dxgiPath.c_str());
+        const auto createDevice = d3d12Module
+            ? reinterpret_cast<PFN_D3D12_CREATE_DEVICE>(GetProcAddress(d3d12Module, "D3D12CreateDevice"))
+            : nullptr;
+        using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+        const auto createFactory = dxgiModule
+            ? reinterpret_cast<CreateFactoryFn>(GetProcAddress(dxgiModule, "CreateDXGIFactory1"))
+            : nullptr;
+        if (!createDevice || !createFactory) {
+            LOG_ERROR("Overlay: Could not resolve the D3D12/DXGI entry points; the overlay stays disabled.");
+            return;
+        }
+
+        const HWND dummyWindow = CreateWindowExW(
+            0, L"STATIC", L"BoRFixOverlaySetup", WS_OVERLAPPED,
+            0, 0, 2, 2, nullptr, nullptr, nullptr, nullptr
+        );
+        if (!dummyWindow) {
+            LOG_ERROR("Overlay: Could not create the setup window; the overlay stays disabled.");
+            return;
+        }
+
+        ID3D12Device* device = nullptr;
+        ID3D12CommandQueue* queue = nullptr;
+        IDXGIFactory4* factory = nullptr;
+        IDXGISwapChain1* swapchain = nullptr;
+
+        const auto cleanup = [&]() {
+            SafeRelease(swapchain);
+            SafeRelease(factory);
+            SafeRelease(queue);
+            SafeRelease(device);
+            DestroyWindow(dummyWindow);
+        };
+
+        if (FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
+            LOG_ERROR("Overlay: D3D12CreateDevice failed; the overlay stays disabled.");
+            cleanup();
+            return;
+        }
+
+        D3D12_COMMAND_QUEUE_DESC queueDesc{};
+        queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        if (FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue)))
+            || FAILED(createFactory(IID_PPV_ARGS(&factory)))) {
+            LOG_ERROR("Overlay: Could not create the setup queue/factory; the overlay stays disabled.");
+            cleanup();
+            return;
+        }
+
+        DXGI_SWAP_CHAIN_DESC1 swapchainDesc{};
+        swapchainDesc.Width = 2;
+        swapchainDesc.Height = 2;
+        swapchainDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        swapchainDesc.SampleDesc.Count = 1;
+        swapchainDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        swapchainDesc.BufferCount = 2;
+        swapchainDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        if (FAILED(factory->CreateSwapChainForHwnd(queue, dummyWindow, &swapchainDesc, nullptr, nullptr, &swapchain))) {
+            LOG_ERROR("Overlay: Could not create the setup swapchain; the overlay stays disabled.");
+            cleanup();
+            return;
+        }
+
+        void** swapchainVtable = *reinterpret_cast<void***>(swapchain);
+        void** queueVtable = *reinterpret_cast<void***>(queue);
+        void* presentAddress = swapchainVtable[8];          // IDXGISwapChain::Present
+        void* resizeBuffersAddress = swapchainVtable[13];   // IDXGISwapChain::ResizeBuffers
+        void* present1Address = swapchainVtable[22];        // IDXGISwapChain1::Present1
+        void* executeCommandListsAddress = queueVtable[10]; // ID3D12CommandQueue::ExecuteCommandLists
+        cleanup();
+
+        ExecuteCommandListsHook = safetyhook::create_inline(executeCommandListsAddress, reinterpret_cast<void*>(&HookedExecuteCommandLists));
+        PresentHook = safetyhook::create_inline(presentAddress, reinterpret_cast<void*>(&HookedPresent));
+        Present1Hook = safetyhook::create_inline(present1Address, reinterpret_cast<void*>(&HookedPresent1));
+        ResizeBuffersHook = safetyhook::create_inline(resizeBuffersAddress, reinterpret_cast<void*>(&HookedResizeBuffers));
+
+        if (!PresentHook || !Present1Hook || !ResizeBuffersHook || !ExecuteCommandListsHook) {
+            LOG_ERROR(
+                "Overlay: Hook installation incomplete (Present: {}, Present1: {}, ResizeBuffers: {}, ExecuteCommandLists: {}).",
+                static_cast<bool>(PresentHook),
+                static_cast<bool>(Present1Hook),
+                static_cast<bool>(ResizeBuffersHook),
+                static_cast<bool>(ExecuteCommandListsHook)
+            );
+            return;
+        }
+
+        HooksInstalled.store(true, std::memory_order_release);
+        LOG_INFO("Overlay: Installed the DXGI/D3D12 presentation hooks.");
+    }
+
+    bool IsOpen()
+    {
+        return OverlayOpen.load(std::memory_order_relaxed);
+    }
+
+    void SetOpen(bool open)
+    {
+        // The hooks are only installed on the first open, so game startup
+        // never sees a single patched byte in the presentation path. Install
+        // runs on the game thread (F12 handler) and takes a few milliseconds.
+        if (open && !HooksInstalled.load(std::memory_order_relaxed)) {
+            static std::atomic<bool> installAttempted{false};
+            if (!installAttempted.exchange(true))
+                Install();
+            // Without hooks the overlay must not swallow input or engage the
+            // freeze through an "open" state nothing can ever show.
+            if (!HooksInstalled.load(std::memory_order_relaxed))
+                return;
+        }
+        OverlayOpen.store(open, std::memory_order_relaxed);
+        if (!open) {
+            WantCaptureMouse.store(false, std::memory_order_relaxed);
+            WantCaptureKeyboard.store(false, std::memory_order_relaxed);
+            std::lock_guard lock(MessageMutex);
+            QueuedMessages.clear();
+        }
+    }
+
+    bool Toggle()
+    {
+        const bool open = !IsOpen();
+        SetOpen(open);
+        return IsOpen();
+    }
+
+    bool HandleWindowMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+    {
+        if (!OverlayOpen.load(std::memory_order_relaxed) || !RendererReady.load(std::memory_order_relaxed))
+            return false;
+
+        const bool mouseMessage = (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST)
+            || message == WM_MOUSEHOVER
+            || message == WM_SETCURSOR;
+        const bool keyboardMessage = message >= WM_KEYFIRST && message <= WM_KEYLAST;
+
+        // Wheel, keys, and characters travel through the queue; mouse position
+        // and buttons are polled on the render thread instead.
+        if (keyboardMessage || message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) {
+            std::lock_guard lock(MessageMutex);
+            if (QueuedMessages.size() < 512)
+                QueuedMessages.push_back({window, message, wParam, lParam});
+        }
+
+        // Swallow only what the UI actually captures, so the camera stays
+        // controllable while the overlay is open (the point of the freeze).
+        if (WantCaptureMouse.load(std::memory_order_relaxed) && (mouseMessage || message == WM_INPUT))
+            return true;
+        if (WantCaptureKeyboard.load(std::memory_order_relaxed) && keyboardMessage)
+            return true;
+        return false;
+    }
+}

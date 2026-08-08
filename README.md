@@ -38,8 +38,9 @@ Based on the excellent [BeastOfReincarnationFix by Lyall](https://codeberg.org/L
 - Fixes DLSS resetting to FSR 1 on startup (upstream fix by Lyall).
 
 ### General
+- In-game overlay (F12) with every feature of the mod, grouped into checkboxes with their settings folded underneath; the camera profile currently driving the camera is highlighted in green with an "(Active)" tag.
+- Opening the overlay freezes game time (the near-freeze that F12 always toggled) while camera controls and rendering stay active; the freeze can be turned off in the overlay or via `FreezeOnF12` in `[Overlay]`.
 - Enable the developer console.
-- Near-freeze mode (F12) for inspecting camera angles and preparing screenshots.
 - Runtime INI hot reload (F5) and runtime saving of all profiles (F11).
 
 ## Installation
@@ -84,7 +85,7 @@ Based on the excellent [BeastOfReincarnationFix by Lyall](https://codeberg.org/L
 | Numpad 2 / 8 | Move the subject down / up |
 | F10 | Reset runtime adjustments to the INI values |
 | F11 | Save all current runtime camera profiles to the INI |
-| F12 | Toggle near-freeze for live camera tuning |
+| F12 | Open/close the in-game overlay (freezes game time while open, configurable) |
 
 The camera keys select the profile through the held modifier:
 
@@ -103,7 +104,7 @@ If a profile currently inherits gameplay values, its first adjustment copies the
 
 F5 reloads all runtime-safe settings and resets the current camera values to the newly read INI values. F10 resets the selected profile to those most recently loaded or saved values. F11 safely writes all current profile values—including their `UseGameplayValues` state—back to the INI while preserving its other settings and comments; INI files from older versions are upgraded automatically. MS Store/WinGDK installations automatically use an overwrite fallback when their package permissions prohibit atomic file replacement. F5, F11, and F12 remain available when camera adjustments or their regular hotkeys are disabled. Changes to `Developer Console` still require a game restart.
 
-F12 adds a removable `0.0001x` entry to the game's native slow-motion stack. This effectively freezes gameplay while keeping rendering, the active camera profile, camera hotkeys, and F11 saving operational. Press F12 again to remove only the mod's entry; menu pauses and authored combat slow motion can be added or removed in between without being captured as a new restore value.
+F12 opens the in-game overlay and, while it is open, adds a removable `0.0001x` entry to the game's native slow-motion stack. This effectively freezes gameplay while keeping rendering, the active camera profile, camera hotkeys, and F11 saving operational. Closing the overlay (F12 or Escape) removes only the mod's entry; menu pauses and authored combat slow motion can be added or removed in between without being captured as a new restore value. Set `FreezeOnF12 = false` in `[Overlay]` to keep game time running while the overlay is open.
 
 ### Combat, Vehicle, and Obstructed camera adjustments
 - Each profile has its own configuration section with `Enabled`, `UseGameplayValues`, and the four camera offsets.

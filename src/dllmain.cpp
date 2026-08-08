@@ -6,6 +6,7 @@
 #include "screen.h"
 #include "camera.h"
 #include "focus.h"
+#include "overlay.h"
 #include "upscaler.h"
 
 #include "SDK/Basic.hpp"
@@ -194,9 +195,13 @@ void ConstructConsole()
     if (Config::EnableConsole) {
         SDK::UEngine* Engine = nullptr;
 
-        // Wait for GEngine
-        for (int i = 0; i < 200 && (!Engine || !Engine->ConsoleClass || !Engine->GameViewport); ++i) { // 20s
+        // Wait for GEngine. Each failed GetEngine() walks the whole object
+        // array, so bail out of the loop the moment everything is ready
+        // instead of sleeping once more.
+        for (int i = 0; i < 200; ++i) { // 20s
             Engine = SDK::UEngine::GetEngine();
+            if (Engine && Engine->ConsoleClass && Engine->GameViewport)
+                break;
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
 
@@ -249,12 +254,19 @@ DWORD __stdcall Main(void*)
     Config::Init();
     Camera::Init();
     Focus::Init();
+    // Overlay hooks install themselves on the first F12 (Overlay::SetOpen):
+    // the game's fragile presentation stack (frame-generation proxies) must
+    // not see a single patched byte during startup.
 
     if (GetSDKOffsets()) {
         LOG_INFO("----------");
         Resolution();
         HUD();
         Upscaler::InstallStartupFix();
+        // The raised priority was for the pattern scans above; the console
+        // wait loop and everything after must not preempt the game's own
+        // loading threads.
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
         ConstructConsole();
         LOG_INFO("----------");
     }
