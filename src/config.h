@@ -127,6 +127,17 @@ namespace Config
     inline Item<float> StaggerFillScaleX   { "Enemy Gauge Fix",          "StaggerFillScaleX", 0.92f, 0.05f, 2.0f };
     inline Item<float> StaggerFillScaleY   { "Enemy Gauge Fix",          "StaggerFillScaleY", 0.4f, 0.05f, 2.0f };
 
+    inline Item<bool>  KeepRunningWhenUnfocused    { "Background Behaviour", "KeepRunningWhenUnfocused", false };
+    inline Item<bool>  IgnoreWindowDeactivation    { "Background Behaviour", "IgnoreWindowDeactivation", true };
+    inline Item<bool>  SuppressBackgroundPauseMenu { "Background Behaviour", "SuppressPauseMenu", true };
+    inline Item<bool>  LogEventsWhileUnfocused     { "Background Behaviour", "LogEventsWhileUnfocused", false };
+
+    inline Item<bool>        FixDLSSStartup  { "Upscaler", "FixDLSSStartup", true };
+    inline Item<std::string> UpscalerMethod  { "Upscaler", "Method", "Off" };
+    inline Item<std::string> UpscalerQuality { "Upscaler", "Quality", "Keep" };
+    inline Item<int>         UpscalerApplyDelay { "Upscaler", "ApplyDelaySeconds", 10, 0, 120 };
+    inline Item<int>         UpscalerApplyPasses { "Upscaler", "ApplyPasses", 3, 1, 10 };
+
     inline Item<bool>  DisableCameraLag   { "Camera Smoothing",         "DisableCameraLag", false };
     inline Item<bool>  DisableMouseSmoothing { "Camera Smoothing",      "DisableMouseSmoothing", false };
 

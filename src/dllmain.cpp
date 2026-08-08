@@ -5,6 +5,8 @@
 #include "memory.h"
 #include "screen.h"
 #include "camera.h"
+#include "focus.h"
+#include "upscaler.h"
 
 #include "SDK/Basic.hpp"
 #include "SDK/Engine_classes.hpp"
@@ -82,6 +84,8 @@ void Resolution()
     // Adjust AspectRatioAxisConstraint
     MAKE_MIDHOOK(AspectRatioAxisConstraint_sh, "AspectRatioAxisConstraint", "48 ?? ?? ?? ?? 00 00 4C ?? ?? 4D ?? ?? E8 ?? ?? ?? ?? 48 8B ?? ?? ?? ?? ??", 0, [](SafetyHookContext& ctx) {          
         Camera::Tick();
+        Focus::Tick();
+        Upscaler::Tick();
 
         if (!Config::FixAspect) return;
 
@@ -245,11 +249,13 @@ DWORD __stdcall Main(void*)
     Logger::Init();
     Config::Init();
     Camera::Init();
+    Focus::Init();
 
     if (GetSDKOffsets()) {
         LOG_INFO("----------");
         Resolution();
         HUD();
+        Upscaler::InstallStartupFix();
         ConstructConsole();
         LOG_INFO("----------");
     }

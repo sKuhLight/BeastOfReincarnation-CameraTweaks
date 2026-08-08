@@ -1,7 +1,9 @@
 #include "stdafx.h"
 #include "camera.h"
 #include "config.h"
+#include "focus.h"
 #include "screen.h"
+#include "upscaler.h"
 
 #include <cmath>
 #include <cstring>
@@ -151,6 +153,7 @@ namespace Camera
         SDK::FName StaggerWidgetClassName{};
         SDK::FName StaggerUpdateEventName{};
         SDK::FName ConversationItemClassName{};
+        SDK::FName ConversationContainerClassName{};
         SDK::FName DialogueWidgetClassName{};
         SDK::FName TelopStartEventName{};
         SDK::FName DialoguePlayEventName{};
@@ -1184,8 +1187,11 @@ namespace Camera
         }
 
         // Walks the dialogue widget and scales every fixed layout extent it
-        // contains (nested user widgets included).
-        void ScaleSubtitleLayout(SDK::UWidget* widget, float scale)
+        // contains (nested user widgets included). skipBox stays at its shipped
+        // extents: the telop container recomputes its item box from the line
+        // count, and a scaled "original" captured mid-recompute would pin the
+        // box to whatever line count happened to be on screen first.
+        void ScaleSubtitleLayout(SDK::UWidget* widget, float scale, const SDK::USizeBox* skipBox = nullptr)
         {
             if (!widget)
                 return;
@@ -1193,13 +1199,13 @@ namespace Camera
             if (widget->Slot && widget->Slot->IsA(SDK::UCanvasPanelSlot::StaticClass()))
                 ScaleCanvasSlot(static_cast<SDK::UCanvasPanelSlot*>(widget->Slot), scale);
 
-            if (widget->IsA(SDK::USizeBox::StaticClass()))
+            if (widget != skipBox && widget->IsA(SDK::USizeBox::StaticClass()))
                 ScaleSizeBox(static_cast<SDK::USizeBox*>(widget), scale);
 
             if (widget->IsA(SDK::UUserWidget::StaticClass())) {
                 auto* userWidget = static_cast<SDK::UUserWidget*>(widget);
                 if (userWidget->WidgetTree && userWidget->WidgetTree->RootWidget)
-                    ScaleSubtitleLayout(userWidget->WidgetTree->RootWidget, scale);
+                    ScaleSubtitleLayout(userWidget->WidgetTree->RootWidget, scale, skipBox);
                 return;
             }
 
@@ -1207,7 +1213,7 @@ namespace Camera
                 auto* panel = static_cast<SDK::UPanelWidget*>(widget);
                 for (SDK::UPanelSlot* slot : panel->Slots) {
                     if (slot)
-                        ScaleSubtitleLayout(slot->Content, scale);
+                        ScaleSubtitleLayout(slot->Content, scale, skipBox);
                 }
             }
         }
@@ -1580,9 +1586,68 @@ namespace Camera
             return resolved;
         }
 
+        // The exploration and cutscene subtitles ("telop") are pooled items
+        // inside a conversation container. The container carries the placement
+        // that has to move with the font, but it fires none of the matched
+        // events itself, so it is reached from an item that does.
+        SDK::UWidget* FindOwningTelopContainer(SDK::UWidget* widget)
+        {
+            if (ConversationContainerClassName.IsNone())
+                return nullptr;
+
+            SDK::UWidget* current = widget;
+            for (int level = 0; level < 8 && current; ++level) {
+                // Climb to the root of the widget tree this widget sits in.
+                // Bounded: a parent chain that ever pointed back at itself
+                // would otherwise hang the game thread.
+                for (int hop = 0; hop < 32 && current->Slot && current->Slot->Parent; ++hop)
+                    current = current->Slot->Parent;
+
+                // A widget tree's outer is the user widget that owns it.
+                SDK::UObject* tree = current->Outer;
+                SDK::UObject* owner = tree ? tree->Outer : nullptr;
+                if (!owner || !owner->IsA(SDK::UUserWidget::StaticClass()))
+                    return nullptr;
+                if (owner->IsA(ConversationContainerClassName))
+                    return static_cast<SDK::UWidget*>(owner);
+
+                current = static_cast<SDK::UWidget*>(owner);
+            }
+            return nullptr;
+        }
+
+        void ScaleTelopContainerLayout(SDK::UWidget* widget, float scale)
+        {
+            auto* container = static_cast<SDK::UAibouConversationContainerWidget*>(widget);
+
+            static SDK::UWidget* loggedContainer = nullptr;
+            if (loggedContainer != widget) {
+                loggedContainer = widget;
+                LOG_INFO(
+                    "Subtitles: Telop container {} ({}): line height {}, max lines {}, container size {}x{}.",
+                    widget->GetName(), widget->Class->GetName(),
+                    container->LineHeight, container->MaxTextLine,
+                    container->ContainerSize.X, container->ContainerSize.Y
+                );
+            }
+
+            ScaleSubtitleLayout(widget, scale, container->ItemContainerSizeBox);
+        }
+
         bool ScaleSubtitleWidget(SDK::UWidget* widget, float scale)
         {
             bool resolved = ScaleSubtitleTreeFonts(widget, scale);
+
+            // A telop item carries no placement of its own; the container it
+            // hangs in does, and it is reached from the item because it fires
+            // none of the matched events itself.
+            if (widget->IsA(ConversationItemClassName)) {
+                if (auto* container = FindOwningTelopContainer(widget))
+                    ScaleTelopContainerLayout(container, scale);
+            }
+            else if (widget->IsA(ConversationContainerClassName)) {
+                ScaleTelopContainerLayout(widget, scale);
+            }
 
             // The dialogue window exposes its text blocks as native members;
             // scale them directly so the fix cannot depend on how deeply the
@@ -1617,6 +1682,15 @@ namespace Camera
             // long-lived widget that may never fire another matching event,
             // so a later F5 change can only reach it through the sweep.
             RegisterSubtitleWidget(widget, resolved || scale == 1.0f);
+
+            // The telop container outlives the pooled items it shows, and it
+            // fires no matched event of its own; registering it here (never
+            // from inside the sweep, which iterates this registry) is what
+            // lets an F5 change and the restore to 1.0 reach its placement.
+            if (widget->IsA(ConversationItemClassName)) {
+                if (auto* container = FindOwningTelopContainer(widget))
+                    RegisterSubtitleWidget(container, true);
+            }
             if (scale == 1.0f)
                 return;
 
@@ -2044,9 +2118,12 @@ namespace Camera
         {
             using ProcessEventFn = void (*)(const SDK::UObject*, SDK::UFunction*, void*);
 
-            // This runs for every ProcessEvent call in the game. The FName
-            // comparison comes first because it is the most selective check and
-            // costs only two integer compares.
+            // This runs for every ProcessEvent call in the game. Both the check
+            // below and the FName comparisons that follow lead with the most
+            // selective test, which costs only two integer compares.
+            if (Focus::ShouldSuppressEvent(context, function))
+                return;
+
             if (context && function) {
                 if (function->Name == KuRadialBlurStartName
                     && Config::DisableKuAttackRadialBlur
@@ -2068,6 +2145,8 @@ namespace Camera
             }
 
             ProcessEventHook.original<ProcessEventFn>()(context, function, params);
+
+            Upscaler::OnProcessEvent(context, function);
 
             // After the widget's own Construct logic so the swap wins. A swap
             // at construct time lets the game build its dynamic material on
@@ -2103,7 +2182,9 @@ namespace Camera
                 && (function->Name == WidgetConstructName
                     || function->Name == TelopStartEventName
                     || function->Name == DialoguePlayEventName)
-                && (context->IsA(ConversationItemClassName) || context->IsA(DialogueWidgetClassName))) {
+                && (context->IsA(ConversationItemClassName)
+                    || context->IsA(ConversationContainerClassName)
+                    || context->IsA(DialogueWidgetClassName))) {
                 ApplySubtitleScale(static_cast<SDK::UWidget*>(const_cast<SDK::UObject*>(context)));
             }
             MaintainSubtitleScale(context);
@@ -2202,6 +2283,7 @@ namespace Camera
             StaggerWidgetClassName = SDK::UAibouStatusStaggerGaugeWidget::StaticName();
             StaggerUpdateEventName = SDK::BasicFilesImplUtils::StringToName(L"OnUpdateStaggerValue");
             ConversationItemClassName = SDK::UAibouConversationItemWidget::StaticName();
+            ConversationContainerClassName = SDK::UAibouConversationContainerWidget::StaticName();
             DialogueWidgetClassName = SDK::UAibouDialogueWidget::StaticName();
             TelopStartEventName = SDK::BasicFilesImplUtils::StringToName(L"PlayStartTelop");
             DialoguePlayEventName = SDK::BasicFilesImplUtils::StringToName(L"BP_OnPlayDialogue");
@@ -2407,13 +2489,10 @@ namespace Camera
 
         bool IsGameWindowForeground()
         {
-            const HWND foregroundWindow = GetForegroundWindow();
-            if (!foregroundWindow)
-                return false;
-
-            DWORD processId = 0;
-            GetWindowThreadProcessId(foregroundWindow, &processId);
-            return processId == GetCurrentProcessId();
+            // Through Focus: with the background-behaviour option enabled the
+            // game is handed its own window while it is in the background, and
+            // the hotkeys must keep seeing the real state.
+            return Focus::IsGameWindowForeground();
         }
 
         bool WasPressed(int virtualKey, bool& wasDown)
@@ -3172,11 +3251,20 @@ namespace Camera
         if (!Initialized)
             Init();
 
-        if (Config::DisableKuAttackRadialBlur || Config::DisableFinisherConcentrationBlur
-            || Config::FixEnemyGauge || Config::SubtitleScale.Get() != 1.0f) {
+        const bool cameraNeedsProcessEvent = Config::DisableKuAttackRadialBlur
+            || Config::DisableFinisherConcentrationBlur
+            || Config::FixEnemyGauge
+            || Config::SubtitleScale.Get() != 1.0f;
+
+        // The background-pause suppression, its diagnostic and the upscaler
+        // override run through the same hook, so they keep it alive themselves.
+        const bool focusNeedsProcessEvent = Config::LogEventsWhileUnfocused
+            || (Config::SuppressBackgroundPauseMenu && Config::KeepRunningWhenUnfocused);
+
+        if (cameraNeedsProcessEvent || focusNeedsProcessEvent || Upscaler::WantsProcessEventHook())
             EnsureProcessEventHook();
+        if (cameraNeedsProcessEvent)
             ResolveCameraEffectNames();
-        }
 
         // The mid-hook driving Tick can fire more than once per frame. Input and
         // window-focus polling never needs to run faster than the frame rate.

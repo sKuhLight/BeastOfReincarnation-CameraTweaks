@@ -31,6 +31,12 @@ Based on the excellent [BeastOfReincarnationFix by Lyall](https://codeberg.org/L
 - Runtime hotkeys for tuning every profile without affecting cutscenes.
 - Optional removal of the game's camera smoothing ("camera lag") and of the engine's mouse smoothing, so the camera follows input 1:1 instead of swaying behind fast mouse turns.
 
+### Alt-Tab
+- Optionally keeps the game running and audible while its window is in the background, instead of hard-pausing and muting the moment it loses focus.
+
+### Upscaler
+- Fixes DLSS resetting to FSR 1 on startup (upstream fix by Lyall).
+
 ### General
 - Enable the developer console.
 - Near-freeze mode (F12) for inspecting camera angles and preparing screenshots.
@@ -59,6 +65,13 @@ Based on the excellent [BeastOfReincarnationFix by Lyall](https://codeberg.org/L
 - Set `DisableCameraLag = true` in `[Camera Smoothing]` to turn the smoothing off so the camera follows 1:1. The game's original behavior is restored when the value is set back to `false` (also via F5 at runtime).
 - Applies to the gameplay, buddy, and vehicle cameras; cutscenes are not affected.
 - The engine additionally smooths raw mouse deltas over frames before they reach the camera (Unreal's "Enable Mouse Smoothing", which the game ships enabled). Set `DisableMouseSmoothing = true` to disable that as well for a fully raw 1:1 mouse response. This only affects the mouse; gamepads are never smoothed.
+
+### Alt-Tab behaviour
+- Set `KeepRunningWhenUnfocused = true` in `[Background Behaviour]` to keep the game running and audible while another window has focus. The engine polls the foreground window every frame to decide whether to mute and pause; the fix answers that poll with the game's own window while the game is in the background.
+- This game hangs its pause on the window's own deactivation, so `IgnoreWindowDeactivation = true` (the default) is required for the option above to have any effect. Set it to false if input or the mouse cursor ever ends up in an odd state; the cursor is released and kept free while the game is in the background either way.
+- A minimized window is deliberately left alone and pauses as before. Alt-Tab out of exclusive fullscreen minimizes the game, so use borderless or windowed mode.
+- The game also opens its pause menu by itself when the window goes to the background. `SuppressPauseMenu = true` (the default) drops that event while the window is unfocused; opening the menu yourself is unaffected.
+- `LogEventsWhileUnfocused = true` is a diagnostic: it logs every game event that fires while the window is in the background, once per event.
 
 ### Hotkeys
 | Key | Action |
