@@ -935,3 +935,52 @@ gelesen werden — das ist die einzige Stelle, an der Depth, Motion Vectors und 
 überhaupt zu bekommen sind. Aber statt sie dort abzusetzen, werden sie pro Frame
 zwischengelegt; Token, Konstanten, Tags und Options gehen dann aus dem Present-Detour raus,
 direkt bevor weitergeleitet wird.
+
+---
+
+## Addendum 11: Der Aufrufort war es nicht — aber zwei Optionsfelder waren falsch
+
+Lauf vom 2026-08-09, 09:11–09:13, mit `SubmitFromPresent = true`.
+
+**Die Umstellung greift nachweislich.** Das Log zeigt
+`FIRST TAG SUBMISSION - from the PRESENT path`, `slSetTagForFrame [present]: 5 tag(s),
+frame token 1, viewport 0, command list 0x0000000000000000` = `eOk`, und über die ganze
+Sitzung 136 Tokens und 136 getaggte Frames pro Zwei-Sekunden-Fenster. Die Null-Command-List
+wird akzeptiert, wie sl_core_api.h es für reine `eValidUntilPresent`-Tags zusagt.
+
+**Am Ergebnis ändert es nichts.** `FRAMES PRESENTED` bleibt 1, `estimated VRAM` 0,
+`status raw 0x00000000`. Der Aufrufort allein war es also nicht.
+
+Beim erneuten Feldvergleich der `DLSSGOptions` sind dafür zwei Werte aufgefallen, die wir
+**falsch** behauptet haben. sl_dlss_g.h markiert `numBackBuffers`, die beiden
+mvecDepth-Größen, die beiden Color-Größen und die drei Formatfelder als „Optional" — wir
+haben alle gefüllt:
+
+- `numBackBuffers = 3`, während Streamlines eigenes Log die native Kette hinter seinem Proxy
+  als `buffers 2 (requested 3)` meldet.
+- `colorBufferFormat = 10` (das Format der NGX-`Output`-Ressource, R16G16B16A16_FLOAT),
+  während der Backbuffer laut unserem eigenen Swapchain-Hook **Format 24**
+  (R10G10B10A2_UNORM) hat. Das Feld ist als „native format used for the SWAP-CHAIN back
+  buffers" dokumentiert, nicht als Format dessen, was wir als HUDLessColor übergeben.
+
+OptiScalers funktionierendes Backend setzt genau drei Felder — `mode`,
+`numFramesToGenerate`, `queueParallelismMode` — und lässt die Runtime den Rest an der
+Swapchain messen, die sie ohnehin besitzt. Ein optionales Feld, das man falsch angibt, ist
+strikt schlechter als eines, das man wegläs
+st: es ist eine Behauptung, die DLSS-G keinen
+Grund hat anzuzweifeln und jeden Grund, danach zu planen.
+
+Beide Aufrufstellen (EARLY und FULL) senden jetzt nur noch die drei Felder plus
+`eRequestVRAMEstimate`, das ausschließlich die VRAM-Schätzung füllt. Was wir behauptet
+hätten, schreibt die FULL-Zeile weiterhin zur Kontrolle ins Log.
+
+**Korrektur zu einem Zwischenbefund:** Die `flipMetering`-Zeilen sind kein neues Signal.
+Sie stehen schon bei +5,5 s (`pfnNvAPI_SetFlipConfig API available`,
+`Driver reports SetFlipConfig V2 support`) und +9,4 s (`Achieved 'good' FC feedback state`)
+im Log; sie waren in früheren Läufen nur nicht sichtbar, weil dort nach WARN/ERROR
+gefiltert wurde.
+
+**Falls auch das nichts ändert**, ist der nächste Schritt kein weiterer Einzelversuch,
+sondern der Referenzlauf: OptiScaler mit `FGInput=upscaler` und `FGOutput=dlssg` auf
+demselben Spiel, Streamline-Log bei gleicher Ausführlichkeit, und die beiden Sitzungen
+nebeneinander.

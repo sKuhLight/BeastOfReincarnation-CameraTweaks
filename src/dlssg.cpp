@@ -836,34 +836,50 @@ namespace DlssG
                 return;
             }
 
+            //
+            // EVERY optional field is left at zero. That is not laziness, it is a
+            // correction - see docs/windgk_dlssg_investigation.md, Addendum 11.
+            //
+            // sl_dlss_g.h marks numBackBuffers, the two mvecDepth sizes, the two color sizes
+            // and the three format fields "Optional". We used to fill them all in, and two of
+            // them were provably WRONG:
+            //
+            //   numBackBuffers = 3, while Streamline's own log reports the native chain it
+            //     built behind its proxy as "buffers 2 (requested 3)".
+            //   colorBufferFormat = the NGX "Output" format (10, R16G16B16A16_FLOAT), while
+            //     the actual back buffer is format 24, R10G10B10A2_UNORM. The field is
+            //     documented as "native format used for the SWAP-CHAIN back buffers", not the
+            //     format of whatever we hand over as HUDLessColor.
+            //
+            // OptiScaler's working DLSS-G backend sets exactly three fields - mode,
+            // numFramesToGenerate and queueParallelismMode - and lets the runtime measure the
+            // rest off the swapchain it already owns. An optional field we get wrong is
+            // strictly worse than one we leave unset: it is a claim DLSS-G has no reason to
+            // doubt and every reason to plan around.
+            //
             sl::DLSSGOptions options{};
-            options.mode                = sl::DLSSGMode::eOn;
-            options.numFramesToGenerate = 1;
+            options.mode                 = sl::DLSSGMode::eOn;
+            options.numFramesToGenerate  = 1;
             // eRequestVRAMEstimate is what fills DLSSGState::estimatedVRAMUsageInBytes.
             // Without it the field stays 0 and the "is it generating" verdict below would
-            // have to judge on the frame counter alone.
-            options.flags               = sl::DLSSGFlags::eRequestVRAMEstimate;
-            options.numBackBuffers      = 3;
-            options.mvecDepthWidth      = renderW;
-            options.mvecDepthHeight     = renderH;
-            options.colorWidth          = colorW;
-            options.colorHeight         = colorH;
-            options.colorBufferFormat   = colorFormat;
-            options.mvecBufferFormat    = mvecFormat;
-            options.depthBufferFormat   = depthFormat;
+            // have to judge on the frame counter alone. It only affects that estimate.
+            options.flags                = sl::DLSSGFlags::eRequestVRAMEstimate;
+            options.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
 
             const sl::ViewportHandle viewport(ViewportId);
             const sl::Result result = Sl.DlssgSetOptions(viewport, options);
 
-            LogDlssg(std::format("slDLSSGSetOptions [FULL, with real resolutions] (viewport 0, mode eOn, generate 1, "
-                                 "flags eRequestVRAMEstimate, backBuffers 3, mvecDepth {}x{}, color {}x{}, formats "
-                                 "color {} / mvec {} / depth {}) = {} ({})",
-                renderW, renderH, colorW, colorH, colorFormat, mvecFormat, depthFormat,
+            LogDlssg(std::format("slDLSSGSetOptions [FULL] (viewport 0, mode eOn, generate 1, flags "
+                                 "eRequestVRAMEstimate, queueParallelism eBlockPresentingClientQueue; every optional "
+                                 "size/format field left at 0 on purpose) = {} ({})",
                 static_cast<int>(result), ResultName(result)));
+            LogDlssg(std::format("  For the record, what we would have claimed: backBuffers 3, mvecDepth {}x{}, "
+                                 "color {}x{}, formats color {} / mvec {} / depth {}. The back buffer format is the "
+                                 "telling one - the swapchain is format 24, not {}.",
+                renderW, renderH, colorW, colorH, colorFormat, mvecFormat, depthFormat, colorFormat));
             if (earlyEnableSucceeded.load(std::memory_order_relaxed))
                 LogDlssg("  This is the SECOND slDLSSGSetOptions of the process: the first one went out before the "
-                         "swapchain existed (\"EARLY\" above). sl_dlss_g.h allows the options to be changed at runtime, "
-                         "so this call only fills in the sizes and formats the early one could not know yet.");
+                         "swapchain existed (\"EARLY\" above). sl_dlss_g.h allows the options to be changed at runtime.");
 
             if (result != sl::Result::eOk) {
                 DisableSl(std::format("slDLSSGSetOptions returned {} ({})", static_cast<int>(result), ResultName(result)));
@@ -946,18 +962,18 @@ namespace DlssG
             }
 
             sl::DLSSGOptions options{};
-            options.mode                = sl::DLSSGMode::eOn;
-            options.numFramesToGenerate = 1;
-            options.flags               = sl::DLSSGFlags::eRequestVRAMEstimate;
-            options.numBackBuffers      = 3;
-            // Everything else stays at the zero default on purpose - see the block comment.
+            options.mode                 = sl::DLSSGMode::eOn;
+            options.numFramesToGenerate  = 1;
+            options.flags                = sl::DLSSGFlags::eRequestVRAMEstimate;
+            options.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
+            // numBackBuffers is deliberately left at 0 - see ApplyOptions.
 
             const sl::ViewportHandle viewport(ViewportId);
             const sl::Result result = Sl.DlssgSetOptions(viewport, options);
 
             LogDlssg(std::format("slDLSSGSetOptions [EARLY, before swapchain creation] (viewport 0, mode eOn, "
-                                 "generate 1, flags eRequestVRAMEstimate, backBuffers 3, all size/format fields left "
-                                 "at 0 - sl_dlss_g.h marks every one of them \"Optional\") = {} ({})",
+                                 "generate 1, flags eRequestVRAMEstimate, all size/format fields left at 0 - "
+                                 "sl_dlss_g.h marks every one of them \"Optional\") = {} ({})",
                 static_cast<int>(result), ResultName(result)));
 
             if (result != sl::Result::eOk) {
