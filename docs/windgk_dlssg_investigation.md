@@ -1260,3 +1260,37 @@ Frame Generation aktiv ist. Das ist erklärbar und kein Zufall — `slReflexSetO
 setzt laut Log `SetMaximumFrameLatency changed from 0 to 1`. Beides verkürzt die
 Frame-Queue. Reflex ist damit ein eigenständiger Gewinn dieses Ports, unabhängig davon, ob
 DLSS-G je anläuft.
+
+---
+
+## Addendum 18: Die beiden IIDs sind DRED — die Agility-Hypothese ist widerlegt
+
+Lauf vom 2026-08-09, 11:03. Der Hook auf `D3D12GetInterface` läuft und protokolliert jetzt
+jede angefragte Schnittstelle. Es sind genau zwei, und beide sind aus `d3d12.h`
+identifizierbar:
+
+```
+{82BC481C-6B9B-4030-AEDB-7EE3D1DF1E63}  = ID3D12DeviceRemovedExtendedDataSettings
+{DBD5AE51-3317-4F0A-ADF9-1D7CEDCAAE0B}  = ID3D12DeviceRemovedExtendedDataSettings1
+```
+
+Das ist DRED, reine Absturz-Diagnostik. `D3D12GetInterface` hat mit der Device-Erzeugung
+in diesem Build **nichts** zu tun. Die Annahme aus Addendum 16, das Spiel gehe über
+`ID3D12DeviceFactory`, ist damit widerlegt — und die daraus abgeleitete
+`ID3D12SDKConfiguration1`-Kette aus Addendum 17 läuft ins Leere. Beide Hooks bleiben
+bestehen (sie kosten nichts und würden einen Build, der diesen Weg nimmt, sofort greifen),
+aber sie sind hier ohne Wirkung.
+
+**Das eigentliche Rätsel ist damit schärfer, nicht kleiner:** Das Spiel löst aus `d3d12.dll`
+ausschließlich `D3D12GetInterface` und `D3D12SerializeVersionedRootSignature` auf — per
+Name, kein einziger Ordinal-Aufruf im ganzen Log. **Keine dieser Funktionen erzeugt ein
+Device.** Wo dieser Build sein `ID3D12Device` herbekommt, ist von außen derzeit nicht
+feststellbar. Fest steht nur: es existiert, wir bekommen es über die Command-Queue der
+Swapchain, und `slSetD3DDevice` akzeptiert es mit `eOk`.
+
+**Was als Nächstes versucht wird**, und was schon zweimal vorgeschlagen, aber nie
+ausgeführt wurde: `ForceBackBufferCount = 6`. Der einzige messbare Unterschied zum
+Referenzlauf ist `buffers 2` gegen `buffers 6`; unsere Korrektur hebt bisher nur auf 3 an,
+also auf den Wert, den das Spiel ohnehin anfordert — sie war in jedem bisherigen Lauf ein
+No-Op. Streamline meldet „(requested 3)"; wenn das die Anforderung der Anwendung ist, sieht
+es mit dieser Einstellung 6, und das ist exakt die Zahl, mit der die Referenz arbeitet.
