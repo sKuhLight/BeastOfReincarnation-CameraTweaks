@@ -1027,20 +1027,21 @@ namespace GfxInit
 
         // The real dxgi.dll entry point, never the interposer. Uses the same cache slot, so a
         // session stays on one route: the mode is read once, on the first factory call.
-        void* ResolveSystemTarget(WrapperTarget& slot, const char* name)
+        void* ResolveSystemTarget(WrapperTarget& slot, const char* name, uint8_t kind = KindDxgi)
         {
             if (slot.resolved.load(std::memory_order_acquire))
                 return slot.address.load(std::memory_order_relaxed);
 
-            void* address = FromSystem(KindDxgi, name);
+            void* address = FromSystem(kind, name);
             if (!address)
                 address = slot.iatOriginal.load(std::memory_order_acquire);
 
+            const char* module = (kind == KindDxgi) ? "dxgi.dll" : "d3d12.dll";
             Log(address
-                ? std::format("wrapper {}: FactoryMode = upgrade - forwarding to the REAL dxgi.dll!{} at 0x{:016x} "
-                              "and upgrading the result afterwards.", name, name, reinterpret_cast<uintptr_t>(address))
-                : std::format("wrapper {}: FATAL - the real dxgi.dll could not provide it. The call returns E_FAIL.",
-                              name));
+                ? std::format("wrapper {}: forwarding to the REAL {}!{} at 0x{:016x} (deliberately not the interposer).",
+                              name, module, name, reinterpret_cast<uintptr_t>(address))
+                : std::format("wrapper {}: FATAL - the real {} could not provide it. The call returns E_FAIL.",
+                              name, module));
 
             slot.address.store(address, std::memory_order_relaxed);
             slot.resolved.store(true, std::memory_order_release);
@@ -1190,7 +1191,10 @@ namespace GfxInit
 
         HRESULT WINAPI D3D12GetInterface_Hook(REFCLSID rclsid, REFIID riid, void** ppvDebug)
         {
-            void* raw = ResolveWrapperTarget(targetD3D12GetInterface, "D3D12GetInterface", KindD3D12);
+            // The REAL d3d12.dll, never the interposer: it does not export this function, and
+            // asking ResolveWrapperTarget for it would trip DisableRedirect and switch the
+            // whole redirection off for the session.
+            void* raw = ResolveSystemTarget(targetD3D12GetInterface, "D3D12GetInterface", KindD3D12);
             if (!raw)
                 return E_FAIL;
 
@@ -1371,6 +1375,14 @@ namespace GfxInit
                     return wrapper(reinterpret_cast<void*>(&D3D12CreateDevice_Hook),
                                    "our D3D12CreateDevice_Hook (forwards to sl.interposer.dll!D3D12CreateDevice)");
 
+                // The Agility SDK route. Unlike everything else here this does NOT go through
+                // the interposer - sl.interposer.dll does not export it, and the point is to
+                // reach the game's own device factory and wrap it.
+                if (strcmp(name, "D3D12GetInterface") == 0)
+                    return wrapper(reinterpret_cast<void*>(&D3D12GetInterface_Hook),
+                                   "our D3D12GetInterface_Hook (forwards to the real d3d12.dll and wraps "
+                                   "ID3D12DeviceFactory so the device reaches Streamline when it is created)");
+
                 if (strcmp(name, "D3D12GetDebugInterface") == 0 || strcmp(name, "D3D12EnableExperimentalFeatures") == 0) {
                     if (ensure) EnsureStreamlineReady(name);
                     void* address = FromInterposer(name);   // no wrapper needed, hand it over directly
@@ -1385,10 +1397,6 @@ namespace GfxInit
             }
 
             if (kind == KindDxgi) {
-                if (strcmp(name, "D3D12GetInterface") == 0)
-                    return wrapper(reinterpret_cast<void*>(&D3D12GetInterface_Hook),
-                                   "our D3D12GetInterface_Hook (forwards to the real d3d12.dll and wraps "
-                                   "ID3D12DeviceFactory so the device reaches Streamline when it is created)");
                 if (strcmp(name, "CreateDXGIFactory") == 0)
                     return wrapper(reinterpret_cast<void*>(&CreateDXGIFactory_Hook),
                                    "our CreateDXGIFactory_Hook (forwards to sl.interposer.dll!CreateDXGIFactory)");
