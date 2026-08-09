@@ -767,3 +767,65 @@ am Argument.
 Neue Schalter, beide unter `[DLSSG]`: `ForceBackBufferCount` (Default 3) und
 `CallBackBufferIndex` (Default true). Beide greifen nur, wenn `ObserveGraphicsInit` und
 `RedirectGraphicsInit` ohnehin an sind — die Kette bleibt fail-closed.
+
+---
+
+## Addendum 8: Drei Verdächtige erledigt — übrig bleibt der VSync-Zustand
+
+Lauf vom 2026-08-09, 07:53–07:55, mit dem Swapchain-Hook aus Addendum 7. DLSS wurde bei
++73 s im Menü ausgewählt; danach lief die Sitzung noch rund sieben Sekunden.
+
+**Verdächtiger 1 (BufferCount) ist WIDERLEGT.** Die Detour-Zeile sagt es direkt:
+
+```
+CreateSwapChain: the game asked for BufferCount 3, 5120x1440, format 24,
+                 swap effect FLIP_DISCARD, windowed yes, flags 0x802
+swapchain 0x…6f0 hooked. IDXGISwapChain3: yes. Actual buffers: 3.
+```
+
+Das Spiel fordert selbst schon drei Puffer an, die Korrektur war ein No-Op. Damit ist auch
+Streamlines Zeile `Created swap-chain … buffers 2 (requested 3)` endlich lesbar: sie
+beschreibt die *native* Kette, die Streamline selbst hinter seinem Proxy anlegt, nicht die
+Anforderung des Spiels. Sie war nie ein Befund über uns. Bemerkenswert nebenbei: das Spiel
+benutzt `IDXGIFactory::CreateSwapChain` (Index 10), nicht `CreateSwapChainForHwnd`.
+
+**Verdächtiger 2 (`eFailGetCurrentBackBufferIndexNotCalled`) ist erledigt.**
+`GetCurrentBackBufferIndex is now called once per frame: yes` — und das Statusbit war
+ohnehin nie gesetzt.
+
+**Verdächtiger 3 (DWM-Komposition) ist weitgehend erledigt.** `RSYNC: … fullscreen iFlip
+is 1` in der Mehrzahl der Stichproben. Independent Flip läuft, anders als im Lauf, der zu
+Addendum 6 führte.
+
+**Auch die fehlenden Common Constants sind kein Thema mehr.** Die Warnung
+`missing common constants - Frame Generation will be disabled for the frame` läuft bis
++72,7 s und hört mit dem ersten Tagging auf. Zwischen Early-Enable und der DLSS-Auswahl im
+Menü ist sie erwartet; danach kommt sie nicht wieder.
+
+**Trotzdem generiert DLSS-G nichts.** In dem Fenster, in dem alles grün ist — vier Tags
+akzeptiert, Konstanten akzeptiert, `slDLSSGSetOptions(eOn)` = eOk, `status raw 0x00000000`
+ohne ein einziges Fehlerbit — bleibt `FRAMES PRESENTED` bei 1 pro Stichprobe und
+`estimated VRAM` bei 0 Bytes, obwohl `eRequestVRAMEstimate` gesetzt ist. Eine VRAM-Schätzung
+von 0 heißt: DLSS-G hat seinen Arbeitssatz nie angelegt, das Feature ist nie angelaufen.
+
+**Was als einzige rote Zeile übrig bleibt**, durchgehend über die ganze Sitzung, rund
+einmal pro Frame (985 gefaltete Wiederholungen in 5 s):
+
+```
+ERROR vsyncState.cpp:50[updateFromNVAPI]
+RSYNC: Inconsistency detected! NVAPI bCplVsyncOn=1
+       but DRS VSync mode=0x60925292 (App-Controlled)
+```
+
+Der NVIDIA-Treiber meldet gleichzeitig „Control-Panel-VSync ist an" und „das Profil
+überlässt VSync der Anwendung". Streamlines VSync-Zustandsautomat kann sich nicht
+entscheiden — und der taktet die Präsentation von DLSS-G. Es ist die einzige `ERROR`-Zeile
+in dem Fenster, in dem alle anderen Zeilen `eOk` melden. `checkGsyncAndVsync` meldet in
+derselben Sitzung `VSync enabled is 0`, also genau der Widerspruch aus der Fehlerzeile.
+
+**Nächster Schritt, ohne Codeänderung:** VSync im NVIDIA-Profil für dieses Spiel explizit
+setzen, so dass beide Quellen übereinstimmen (bei `syncInterval 0` plus `ALLOW_TEARING`
+und aktivem iFlip ist „Aus" bzw. „3D-Anwendungseinstellung verwenden" das Passende), dann
+mit einer längeren Sitzung als sieben Sekunden erneut messen. Bleibt `FRAMES PRESENTED`
+danach bei 1, ist der VSync-Zustand ebenfalls widerlegt und der nächste Kandidat ist die
+native Zwei-Puffer-Kette hinter Streamlines Proxy.
