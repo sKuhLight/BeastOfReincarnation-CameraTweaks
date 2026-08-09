@@ -1,0 +1,80 @@
+#pragma once
+
+#include <functional>
+#include <string_view>
+
+// P5 of the DLSS-G runtime port (docs/windgk_dlssg_investigation.md, Addendum 6).
+//
+// Addendum 6 stopped the port at one concrete, named wall: everything Streamline asks
+// for is accepted - device, tags, constants, options - and DLSS-G still generates
+// nothing. The first suspect on that list is the swapchain:
+//
+//     "Created swap-chain ... buffers 2 (requested 3)"
+//
+// DLSS-G needs three back buffers; it presents a generated frame between two rendered
+// ones and has nowhere to put it with only two. The correction was described there but
+// not built, because it needs something we did not have: a way to see the swapchain
+// description BEFORE Streamline does.
+//
+// We could not, because of the shape of the redirection. gfxinit hands the game the
+// factory sl.interposer.dll returned, and the game calls CreateSwapChainForHwnd on THAT
+// object - inside Streamline, past anything of ours. Addendum 6 called the missing piece
+// "eine eigene COM-Hülle um die Factory".
+//
+// This module is that piece, minus the hull. Instead of a full IDXGIFactory7 wrapper -
+// forty-odd forwarding methods, each one a chance to get a signature wrong - it clones
+// the vtable of the factory instance Streamline returned and replaces two entries:
+// CreateSwapChain (10) and CreateSwapChainForHwnd (15). Everything else keeps pointing
+// at Streamline's own code. safetyhook::VmtHook does the cloning; it swaps the vtable
+// pointer of that one object, so no other factory in the process is affected.
+//
+// The two detours do exactly two things:
+//
+//   1. Raise BufferCount to at least three, on a COPY of the description. The game's
+//      own struct is never written to. What the game asked for is logged first, so the
+//      Streamline log line above can finally be read in the right direction - it is
+//      Streamline's, not ours, and it was never clear whether "2" was what the game
+//      requested or what it got.
+//
+//   2. Clone the vtable of the swapchain that comes back and replace Present (8),
+//      Present1 (22), ResizeBuffers (13) and ResizeBuffers1 (39).
+//
+// The swapchain hook covers the second suspect from Addendum 6:
+// eFailGetCurrentBackBufferIndexNotCalled. sl_dlss_g.h requires D3D integrations to call
+// IDXGISwapChain3::GetCurrentBackBufferIndex; Unreal does not, and we could not do it in
+// its place because the proxy swapchain was out of reach. Now it is not: the Present
+// detour calls it once per frame before forwarding. The ResizeBuffers detours keep the
+// buffer count from falling back to two when the game changes resolution.
+//
+// Nothing here is required for the mod to work. Failing to hook is logged and ignored;
+// the game keeps the untouched Streamline objects and behaves exactly as before.
+namespace SwapChainFix
+{
+    using LogSink = std::function<void(std::string_view)>;
+
+    struct Settings
+    {
+        // [DLSSG] ForceBackBufferCount. The minimum BufferCount forced onto every
+        // swapchain created from the redirected factory. 0 turns the correction off and
+        // leaves the description untouched, which is the A/B counterpart: with it at 0
+        // the module still logs what the game asked for and still calls
+        // GetCurrentBackBufferIndex, so the two suspects can be tested separately.
+        unsigned minBackBuffers = 3;
+
+        // [DLSSG] CallBackBufferIndex. Whether the Present detour calls
+        // IDXGISwapChain3::GetCurrentBackBufferIndex on the game's behalf.
+        bool callBackBufferIndex = true;
+    };
+
+    // "[BoR][SC]". Must be called before OnFactoryCreated to have any effect.
+    void Configure(const LogSink& log, const Settings& settings);
+
+    // True once Configure() has run. gfxinit checks this so an unconfigured build never
+    // touches a factory.
+    bool Armed();
+
+    // Called from CreateFactoryCommon with the factory Streamline just returned, on the
+    // game's own thread, before that pointer reaches the game. Never throws; a failure
+    // to hook leaves the object exactly as it was.
+    void OnFactoryCreated(void* factory) noexcept;
+}

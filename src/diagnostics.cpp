@@ -18,6 +18,7 @@
 #include "viewstate.h"
 #include "streamline.h"
 #include "gfxinit.h"
+#include "swapchain.h"
 #include "dlssg.h"
 
 // Read-only diagnostics for the DLSS-G runtime port (docs/windgk_dlssg_investigation.md
@@ -53,6 +54,10 @@ namespace Diagnostics
         // renderer give us usable data" and the second "does DLSS-G accept it".
         constexpr const char* TagNgx        = "[BoR][NGX]";
         constexpr const char* TagDlssg      = "[BoR][DLSSG]";
+        // P5. The factory and swapchain vtable hooks. Their own tag because the question they
+        // answer - how many back buffers does the swapchain actually end up with - is the one
+        // Addendum 6 stopped on, and it has to be greppable on its own.
+        constexpr const char* TagSwapChain  = "[BoR][SC]";
 
         constexpr size_t MaxLoggedHits = 16;
         constexpr size_t HexDumpBytes = 0x1A0;
@@ -2409,6 +2414,18 @@ namespace Diagnostics
                     [](std::string_view message) { Emit(TagNgx, message); },
                     [](std::string_view message) { Emit(TagDlssg, message); },
                     dlssgSettings);
+
+                // P5, armed in the same breath and under the same two preconditions. The
+                // factory hook is worthless without the redirection - there would be no
+                // Streamline factory to hook - and the redirection reaches the first factory
+                // within milliseconds of being armed, so this cannot wait for anything slow.
+                SwapChainFix::Settings swapChainSettings{};
+                swapChainSettings.minBackBuffers      = static_cast<unsigned>(Config::DlssgForceBackBufferCount);
+                swapChainSettings.callBackBufferIndex = Config::DlssgCallBackBufferIndex;
+
+                SwapChainFix::Configure(
+                    [](std::string_view message) { Emit(TagSwapChain, message); },
+                    swapChainSettings);
             }
             else if (Config::DlssgEnable) {
                 Emit(TagDlssg, "[DLSSG] Enable = true, but ObserveGraphicsInit and RedirectGraphicsInit are not BOTH on.");

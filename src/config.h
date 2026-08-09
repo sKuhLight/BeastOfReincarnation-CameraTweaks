@@ -238,6 +238,16 @@ namespace Config
     // Where that tag is set: true = after the original EvaluateFeature (the resource then
     // really holds this frame's image), false = bundled into the pre-evaluate call.
     inline Item<bool> DlssgHudLessAfterEvaluate { "DLSSG", "HudLessAfterEvaluate", true };
+    // P5. The minimum BufferCount forced onto every swapchain the redirected factory creates.
+    // DLSS-G needs three back buffers to place a generated frame between two rendered ones;
+    // the run that stopped the port reported a swapchain with two. 0 turns the correction off
+    // while leaving the logging and the GetCurrentBackBufferIndex call in place, so the two
+    // suspects from Addendum 6 can be tested apart from each other.
+    inline Item<int> DlssgForceBackBufferCount { "DLSSG", "ForceBackBufferCount", 3, 0, 16 };
+    // Whether Present calls IDXGISwapChain3::GetCurrentBackBufferIndex on the game's behalf.
+    // sl_dlss_g.h reports eFailGetCurrentBackBufferIndexNotCalled when a D3D integration never
+    // does; Unreal never does, and until the swapchain was hooked we could not do it for it.
+    inline Item<bool> DlssgCallBackBufferIndex { "DLSSG", "CallBackBufferIndex", true };
 
     inline Item<bool>  AdjustFinisherCamera { "Finisher Camera Adjustments", "Enabled", true };
     inline Item<bool>  FinisherUseGameplayValues { "Finisher Camera Adjustments", "UseGameplayValues", true };

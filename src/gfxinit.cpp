@@ -4,6 +4,7 @@
 #include "gfxinit.h"
 #include "streamline.h"
 #include "dlssg.h"
+#include "swapchain.h"
 
 // The Direct3D headers are confined to this translation unit (see gfxinit.h). Nothing here
 // links against d3d12.lib or dxgi.lib - every function is resolved at runtime, so the ASI
@@ -1008,8 +1009,16 @@ namespace GfxInit
 
             // A factory exists, so swapchains are about to be created from it. From here on
             // the module list is worth watching.
-            if (SUCCEEDED(hr) && ppFactory && *ppFactory)
+            if (SUCCEEDED(hr) && ppFactory && *ppFactory) {
+                // The last moment at which this pointer is still ours. Everything past the
+                // return statement happens inside Streamline, which is exactly why Addendum 6
+                // could not see the swapchain description. SwapChainFix clones the vtable of
+                // this one object so the two creation methods come back to us first; a failure
+                // in there is logged and changes nothing about what the game receives.
+                SwapChainFix::OnFactoryCreated(*ppFactory);
+
                 StartStateWatch();
+            }
 
             return hr;
         }

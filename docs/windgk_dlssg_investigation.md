@@ -712,3 +712,58 @@ Reflex fehlt (Plugin geladen, Optionen akzeptiert); `slDLSSGGetState` vom falsch
 `false` ist, wird nichts gehookt. **Wer ihn wieder einschaltet, während OptiScaler
 installiert ist, muss `RedirectGraphicsInit = false` und `[DLSSG] Enable = false` lassen** —
 sonst streiten sich zwei Systeme um denselben Streamline-Stack.
+
+---
+
+## Addendum 7: Port wieder aufgenommen — die Factory ist jetzt erreichbar
+
+Stand 2026-08-09. Die Einstellung aus Addendum 6 wird zurückgenommen. Begründung des
+Nutzers: natives DLSS-G ist OptiFG deutlich vorzuziehen, und der Blocker war nie ein
+Rätsel, sondern eine benannte, ungebaute Korrektur.
+
+**Was Addendum 6 als „eine eigene COM-Hülle um die Factory" beschrieb, ist gebaut** —
+ohne Hülle. Statt eines vollständigen `IDXGIFactory7`-Wrappers mit rund vierzig
+Weiterleitungsmethoden klont `src/swapchain.cpp` die vtable genau des einen
+Factory-Objekts, das `sl.interposer.dll` zurückgibt, und ersetzt zwei Einträge:
+`CreateSwapChain` (10) und `CreateSwapChainForHwnd` (15). Alles andere zeigt weiter auf
+Streamlines eigenen Code. `safetyhook::VmtHook` tauscht dabei nur den vtable-Zeiger dieses
+Objekts, keine andere Factory im Prozess ist betroffen. Eingehängt wird an der letzten
+Stelle, an der der Zeiger noch uns gehört: `CreateFactoryCommon` in `src/gfxinit.cpp`,
+unmittelbar vor dem `return` ans Spiel.
+
+Damit sind die ersten beiden Verdächtigen aus Addendum 6 adressiert:
+
+1. **BufferCount.** Die Detours heben ihn auf einer *Kopie* der Beschreibung auf
+   mindestens 3 an; die Struktur des Spiels wird nie beschrieben. `ResizeBuffers` (13) und
+   `ResizeBuffers1` (39) klemmen denselben Wert nach, sonst fiele er beim ersten
+   Auflösungswechsel zurück. Schalter: `[DLSSG] ForceBackBufferCount`, 0 schaltet die
+   Korrektur ab und behält Logging und Punkt 2 — damit sind beide Verdächtigen getrennt
+   testbar.
+2. **`eFailGetCurrentBackBufferIndexNotCalled`.** Die zurückgegebene Swapchain wird
+   ebenfalls vtable-geklont; `Present` (8) und `Present1` (22) rufen vor dem Weiterleiten
+   `IDXGISwapChain3::GetCurrentBackBufferIndex`. Ob das Objekt diese Schnittstelle
+   überhaupt führt, wird einmalig per `QueryInterface` geklärt — auch weil Index 39 sonst
+   hinter das Ende der vtable schriebe. Die Referenz wird sofort wieder freigegeben:
+   eine gehaltene Referenz auf die Swapchain überlebte keinen Resize.
+
+**Offen und im selben Lauf zu klären:** Die Zeile `Created swap-chain … buffers 2
+(requested 3)` stammt aus Streamlines eigenem Log, nicht aus unserem. Ob die „2" die
+Anforderung des Spiels oder das Ergebnis war, war deshalb nie belegt. Beide Detours loggen
+jetzt zuerst, was das *Spiel* angefordert hat, und nach der Erstellung, was die Swapchain
+tatsächlich meldet. Meldet sie trotz Korrektur weniger Puffer als angefordert, schreibt
+das Modul das ausdrücklich hin — dann liegt es nicht am BufferCount.
+
+Verdächtiger 3 (DWM-Komposition statt Independent Flip) ist unangetastet. Die Swap-Effect
+wird nur berichtet, nie umgeschrieben: das Präsentationsmodell eines Spiels still zu
+ändern, das etwas anderes angefordert hat, repariert weniger als es bricht.
+
+**Zur HUD-Frage aus Addendum 6:** Das Argument, der Port könne strukturell nur ein
+flimmerndes HUD liefern, trifft in dieser Form nicht mehr zu. `HUDLessColor` wird seit P4
+aus der NGX-`Output`-Ressource getaggt — also aus dem fertig hochskalierten Bild *vor* der
+UI-Komposition, genau der Definition des Tags. Was fehlt, ist `UIColorAndAlpha`; die geht
+als ausdrückliches „nicht vorhanden" raus. Ob das reicht, entscheidet sich am Bild, nicht
+am Argument.
+
+Neue Schalter, beide unter `[DLSSG]`: `ForceBackBufferCount` (Default 3) und
+`CallBackBufferIndex` (Default true). Beide greifen nur, wenn `ObserveGraphicsInit` und
+`RedirectGraphicsInit` ohnehin an sind — die Kette bleibt fail-closed.
