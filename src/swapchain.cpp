@@ -183,7 +183,11 @@ namespace SwapChainFix
                                 CallBackBufferIndex.load() && SwapChainIsVersion3.load() ? "yes" : "no"));
             }
 
-            return SwapChain.present.original<PresentFn>()(self, syncInterval, flags);
+            // ePresentEnd + slReflexSleep belong AFTER the original call ([DLSSG]
+            // PresentMarkers, Addendum 20). No-op when OnPresent stashed no token.
+            const HRESULT hr = SwapChain.present.original<PresentFn>()(self, syncInterval, flags);
+            DlssG::OnPresentCompleted();
+            return hr;
         }
 
         HRESULT STDMETHODCALLTYPE Present1_Detour(IDXGISwapChain1* self, UINT syncInterval, UINT flags,
@@ -199,7 +203,9 @@ namespace SwapChainFix
                                 syncInterval, flags));
             }
 
-            return SwapChain.present1.original<Present1Fn>()(self, syncInterval, flags, parameters);
+            const HRESULT hr = SwapChain.present1.original<Present1Fn>()(self, syncInterval, flags, parameters);
+            DlssG::OnPresentCompleted();
+            return hr;
         }
 
         // A resize recreates the buffers from scratch. Without this the count the creation

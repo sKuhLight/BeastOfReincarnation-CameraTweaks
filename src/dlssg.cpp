@@ -679,6 +679,23 @@ namespace DlssG
         std::atomic<uint64_t> presentSubmissions{ 0 };
         std::atomic<uint64_t> presentsWithoutFrame{ 0 };
 
+        // [DLSSG] OptionsEveryFrame / PresentMarkers / RequestVramEstimate (Addendum 20).
+        std::atomic<bool> optionsEveryFrame{ true };
+        std::atomic<bool> presentMarkersRequested{ true };
+        std::atomic<bool> requestVramEstimate{ false };
+
+        // The token of the frame currently between "submitted" and "presented". Written by
+        // SubmitFromPresent (present thread, before the forward), consumed by
+        // OnPresentCompleted (same thread, after the forward). A FrameToken is an SL-owned
+        // object that stays valid for its frame, so holding the pointer across the original
+        // Present is exactly its intended use.
+        std::atomic<sl::FrameToken*> pendingPresentToken{ nullptr };
+
+        // How many slDLSSGSetOptions went out since the last periodic NGX line - with
+        // OptionsEveryFrame this must track the tagged-frame counter, and the log line is
+        // where that is checked.
+        uint64_t optionsSinceLine = 0;
+
         const char* BufferTypeName(sl::BufferType type)
         {
             switch (type) {
@@ -777,7 +794,38 @@ namespace DlssG
             const bool unchanged = optionsApplied
                 && appliedMode == mode && appliedRenderW == renderW && appliedRenderH == renderH
                 && appliedColorW == colorW && appliedColorH == colorH;
-            if (unchanged) return;
+
+            // Addendum 20, the central fix: sl.dlss_g's presentCommon zero-initialises its
+            // per-present options (mode = eOff) and fills them through a frame-keyed lookup.
+            // Options that were sent once cover ONE frame; every later present misses the
+            // lookup and runs as eOff - silently, with DLSSGStatus 0. So while frame
+            // generation is requested, the SAME options are re-sent for every frame. The
+            // repeat is deliberately quiet: it is counted ("options" in the periodic NGX
+            // line), not logged.
+            if (unchanged) {
+                const bool repeat = optionsEveryFrame.load(std::memory_order_relaxed)
+                                 && wantOn
+                                 && dlssgOnAccepted.load(std::memory_order_relaxed)
+                                 && Sl.DlssgSetOptions != nullptr;
+                if (!repeat) return;
+
+                sl::DLSSGOptions options{};
+                options.mode                 = sl::DLSSGMode::eOn;
+                options.numFramesToGenerate  = 1;
+                if (requestVramEstimate.load(std::memory_order_relaxed))
+                    options.flags = sl::DLSSGFlags::eRequestVRAMEstimate;
+                options.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
+
+                const sl::ViewportHandle viewport(ViewportId);
+                const sl::Result result = Sl.DlssgSetOptions(viewport, options);
+                if (result != sl::Result::eOk) {
+                    DisableSl(std::format("the per-frame slDLSSGSetOptions repeat returned {} ({})",
+                        static_cast<int>(result), ResultName(result)));
+                    return;
+                }
+                ++optionsSinceLine;
+                return;
+            }
 
             if (!wantOn) {
                 // Two different situations reach this point, and only one of them may call
@@ -860,18 +908,21 @@ namespace DlssG
             sl::DLSSGOptions options{};
             options.mode                 = sl::DLSSGMode::eOn;
             options.numFramesToGenerate  = 1;
-            // eRequestVRAMEstimate is what fills DLSSGState::estimatedVRAMUsageInBytes.
-            // Without it the field stays 0 and the "is it generating" verdict below would
-            // have to judge on the frame counter alone. It only affects that estimate.
-            options.flags                = sl::DLSSGFlags::eRequestVRAMEstimate;
+            // eRequestVRAMEstimate is what fills DLSSGState::estimatedVRAMUsageInBytes -
+            // it only affects that display value. Neither working reference sets any flag,
+            // so since Addendum 20 it is opt-in ([DLSSG] RequestVramEstimate).
+            const bool wantEstimate = requestVramEstimate.load(std::memory_order_relaxed);
+            if (wantEstimate)
+                options.flags = sl::DLSSGFlags::eRequestVRAMEstimate;
             options.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
 
             const sl::ViewportHandle viewport(ViewportId);
             const sl::Result result = Sl.DlssgSetOptions(viewport, options);
 
-            LogDlssg(std::format("slDLSSGSetOptions [FULL] (viewport 0, mode eOn, generate 1, flags "
-                                 "eRequestVRAMEstimate, queueParallelism eBlockPresentingClientQueue; every optional "
+            LogDlssg(std::format("slDLSSGSetOptions [FULL] (viewport 0, mode eOn, generate 1, flags {}, "
+                                 "queueParallelism eBlockPresentingClientQueue; every optional "
                                  "size/format field left at 0 on purpose) = {} ({})",
+                wantEstimate ? "eRequestVRAMEstimate" : "0 (RequestVramEstimate = false; no reference sets any flag)",
                 static_cast<int>(result), ResultName(result)));
             LogDlssg(std::format("  For the record, what we would have claimed: backBuffers 3, mvecDepth {}x{}, "
                                  "color {}x{}, formats color {} / mvec {} / depth {}. The back buffer format is the "
@@ -888,6 +939,7 @@ namespace DlssG
 
             if (dlssgOnTick == 0) dlssgOnTick = GetTickCount64();
             dlssgOnAccepted.store(true, std::memory_order_relaxed);
+            ++optionsSinceLine;
 
             optionsApplied = true;
             appliedMode = mode;
@@ -1183,24 +1235,63 @@ namespace DlssG
                                  "frameLimitUs 0) = {} ({})", static_cast<int>(result), ResultName(result)));
         }
 
+        // Addendum 20: OptiScaler initialises the Reflex plugin with mode = eOff right after
+        // slSetD3DDevice, BEFORE the swapchain exists, and treats the result as an init
+        // gate. Mirrored here so sl.reflex has a defined state when Streamline links the
+        // swapchain to the command queue; ApplyReflexOptions still switches to eLowLatency
+        // on the first real frame.
+        std::atomic<bool> earlyReflexOffAttempted{ false };
+
+        void EarlyReflexOff()
+        {
+            if (!reflexRequested.load(std::memory_order_relaxed)) return;
+            if (earlyReflexOffAttempted.exchange(true)) return;
+            if (!EnsureSlResolved()) return;
+            EnsureFeatureFunctions();   // resolves Sl.ReflexSetOptions; its own result is
+                                        // about slDLSSGSetOptions and does not matter here
+            if (!Sl.ReflexSetOptions) return;
+
+            sl::ReflexOptions options{};
+            options.mode                 = sl::ReflexMode::eOff;
+            options.useMarkersToOptimize = false;
+
+            const sl::Result result = Sl.ReflexSetOptions(options);
+            LogDlssg(std::format("slReflexSetOptions [EARLY, before swapchain creation] (mode eOff) = {} ({}) - the "
+                                 "Reflex plugin now has a defined state when Streamline links the swapchain to the "
+                                 "command queue; the working reference does exactly this. eLowLatency follows with "
+                                 "the first frame.", static_cast<int>(result), ResultName(result)));
+        }
+
         void LogReflexGaps()
         {
             if (reflexGapsLogged) return;
             reflexGapsLogged = true;
 
-            LogDlssg("Reflex is driven from the NGX EvaluateFeature hook, which is the only per-frame callback we own.");
-            LogDlssg("  What is set, and how honest it is:");
-            LogDlssg("    slReflexSleep(frameToken)  - called once per EvaluateFeature, BEFORE our own work. The correct");
-            LogDlssg("      place is the very start of the CPU frame, before input sampling; we sit on the render thread");
-            LogDlssg("      instead. This is an APPROXIMATION and it is the one thing here that can cost frame time.");
-            LogDlssg("    eRenderSubmitStart / eRenderSubmitEnd - set around our per-frame work, i.e. immediately before");
-            LogDlssg("      and after the DLSS Super Resolution evaluate. That is genuinely inside the frame's render");
-            LogDlssg("      submission, but it is a NARROWER window than the real one (which starts earlier and ends at");
-            LogDlssg("      Present). Honest, but not complete.");
+            const bool markers = presentMarkersRequested.load(std::memory_order_relaxed);
+
+            LogDlssg("Reflex/PCL placement, and how honest it is:");
+            if (markers) {
+                LogDlssg("    ePresentStart / ePresentEnd - around the ORIGINAL Present of the proxy swapchain, with the");
+                LogDlssg("      same frame token the tags and constants of that frame used ([DLSSG] PresentMarkers = true).");
+                LogDlssg("      The DLSS-G guide requires this pair with frame indices matching the common constants, and");
+                LogDlssg("      sl.dlss_g reads sl.param.latency.markerPresentFrame (Addendum 20).");
+                LogDlssg("    slReflexSleep(frameToken)  - immediately AFTER the original Present, where OptiScaler's");
+                LogDlssg("      working backend calls it.");
+            }
+            else {
+                LogDlssg("    slReflexSleep(frameToken)  - called once per submission, BEFORE our own work. The correct");
+                LogDlssg("      place is the very start of the CPU frame, before input sampling; we sit on the render thread");
+                LogDlssg("      instead. This is an APPROXIMATION and it is the one thing here that can cost frame time.");
+                LogDlssg("    ePresentStart / ePresentEnd - NOT set ([DLSSG] PresentMarkers = false, the pre-Addendum-20");
+                LogDlssg("      behaviour, kept for the A/B comparison).");
+            }
+            LogDlssg("    eRenderSubmitStart / eRenderSubmitEnd - set around our per-frame work. That is genuinely inside");
+            LogDlssg("      the frame's render submission, but it is a NARROWER window than the real one.");
             LogDlssg("  What is deliberately NOT set, because we have no honest timestamp for it (KNOWN GAPS):");
             LogDlssg("    eSimulationStart / eSimulationEnd - the game thread's simulation boundary is invisible from an");
-            LogDlssg("      NGX render-thread callback. No fake marker is emitted for it.");
-            LogDlssg("    ePresentStart / ePresentEnd - we do not hook Present; Streamline's own proxy swapchain does.");
+            LogDlssg("      NGX render-thread callback. No fake marker is emitted for it. (The NativeDLSSG Steam proxy");
+            LogDlssg("      fakes both at the render boundary and generates; kept in reserve, OptiScaler generates");
+            LogDlssg("      without them.)");
             LogDlssg("    eInputSample / eTriggerFlash / eDeltaTCalculation - no source for any of them.");
             LogDlssg("  Set [DLSSG] EnableReflex = false to take this whole block out and compare.");
         }
@@ -1215,7 +1306,11 @@ namespace DlssG
             ApplyReflexOptions();
             LogReflexGaps();
 
-            if (Sl.ReflexSleep)  Sl.ReflexSleep(token);
+            // With [DLSSG] PresentMarkers the sleep moves to AFTER the original Present
+            // (OnPresentCompleted), which is where OptiScaler calls it. Without them this
+            // stays the old placement so the A/B comparison is clean.
+            if (!presentMarkersRequested.load(std::memory_order_relaxed))
+                if (Sl.ReflexSleep) Sl.ReflexSleep(token);
             if (Sl.PclSetMarker) Sl.PclSetMarker(sl::PCLMarker::eRenderSubmitStart, token);
         }
 
@@ -1657,19 +1752,23 @@ namespace DlssG
                 // EvaluateFeature really is one frame. They must stay equal; a token count
                 // that runs ahead means the game evaluates several views per frame and every
                 // one of them would be announced to SL as a new frame.
+                // "options" counts every accepted slDLSSGSetOptions since the last line.
+                // With [DLSSG] OptionsEveryFrame it has to track "tagged"; a value of 0 or 1
+                // here while frames are tagged is exactly the pre-Addendum-20 failure mode.
                 LogNgx(std::format("jitter {: .4f}/{: .4f} | mvscale {: .3f}/{: .3f} | subrect {}x{} | depth {}x{} fmt {} | "
                                    "mvec {}x{} fmt {} | reset {} | evaluates since last line {} | frame tokens {} | "
-                                   "tagged {} ({} tags/call, hudless {}) constants {} | skipped: view {} prev {} data {}",
+                                   "tagged {} ({} tags/call, hudless {}) constants {} options {} | skipped: view {} prev {} data {}",
                     raw.jitterX, raw.jitterY, raw.mvScaleX, raw.mvScaleY, renderW, renderH,
                     depthInfo.width, depthInfo.height, depthInfo.format,
                     mvecInfo.width, mvecInfo.height, mvecInfo.format, raw.reset,
                     callsSinceLine, tokensSinceLine, taggedFrames, tagsPerCall, hudLessTags, constantsFrames,
-                    skippedNoView, skippedNoPrev, skippedBadData));
+                    optionsSinceLine, skippedNoView, skippedNoPrev, skippedBadData));
                 callsSinceLine = 0;
                 tokensSinceLine = 0;
                 taggedFrames = 0;
                 hudLessTags = 0;
                 constantsFrames = 0;
+                optionsSinceLine = 0;
                 skippedNoView = 0;
                 skippedNoPrev = 0;
                 skippedBadData = 0;
@@ -1992,6 +2091,19 @@ namespace DlssG
 
             const sl::ViewportHandle viewport(ViewportId);
 
+            // Addendum 20: ePresentStart goes out BEFORE the submission and ePresentEnd +
+            // slReflexSleep AFTER the original Present (OnPresentCompleted) - the order
+            // OptiScaler's working backend uses, and the marker pair the DLSS-G guide calls
+            // required ("provide correct frame indices matching those in common constants").
+            // Same token as the tags and constants below, which is exactly that matching.
+            if (presentMarkersRequested.load(std::memory_order_relaxed)
+                && reflexRequested.load(std::memory_order_relaxed)
+                && frameGenerationRequested.load(std::memory_order_relaxed)
+                && EnsureFeatureFunctions() && Sl.PclSetMarker) {
+                Sl.PclSetMarker(sl::PCLMarker::ePresentStart, *token);
+                pendingPresentToken.store(token, std::memory_order_release);
+            }
+
             ReflexBeginFrame(*token);
             struct ReflexScope
             {
@@ -2151,6 +2263,9 @@ namespace DlssG
         tagHudLessRequested.store(settings.tagHudLess, std::memory_order_release);
         hudLessAfterEvaluate.store(settings.hudLessAfterEvaluate, std::memory_order_release);
         submitFromPresent.store(settings.submitFromPresent, std::memory_order_release);
+        optionsEveryFrame.store(settings.optionsEveryFrame, std::memory_order_release);
+        presentMarkersRequested.store(settings.presentMarkers, std::memory_order_release);
+        requestVramEstimate.store(settings.requestVramEstimate, std::memory_order_release);
         statePollWindowMs.store(static_cast<uint64_t>(settings.statePollSeconds < 0 ? 0 : settings.statePollSeconds) * 1000ull,
                                 std::memory_order_release);
 
@@ -2215,6 +2330,27 @@ namespace DlssG
                              "generation buffers survived the swapchain creation - that is the direct test of whether "
                              "the ordering was the problem.", SwapchainVerdictDelayMs / 1000));
 
+        LogDlssg(std::format("[DLSSG] OptionsEveryFrame = {}. {}", settings.optionsEveryFrame ? "true" : "false",
+            settings.optionsEveryFrame
+                ? "slDLSSGSetOptions is re-sent for EVERY submitted frame once eOn was accepted. Reason (Addendum 20, "
+                  "disassembly of dlfgPresent.cpp): presentCommon zero-initialises its per-present options to mode = "
+                  "eOff and fills them via a frame-keyed lookup; a miss means no interpolation for that present - "
+                  "silently, with DLSSGStatus 0. Both working references send the options every frame. The repeats "
+                  "are counted as \"options\" in the periodic [BoR][NGX] line, not logged individually."
+                : "slDLSSGSetOptions goes out on change only - the pre-Addendum-20 behaviour, kept for the A/B test. "
+                  "Expected result: no frame is ever generated, without any error."));
+        LogDlssg(std::format("[DLSSG] PresentMarkers = {}. {}", settings.presentMarkers ? "true" : "false",
+            settings.presentMarkers
+                ? "ePresentStart goes out immediately before the original Present, ePresentEnd immediately after, "
+                  "then slReflexSleep - all with the frame's own token. The DLSS-G guide requires the pair with frame "
+                  "indices matching the common constants; sl.dlss_g reads sl.param.latency.markerPresentFrame."
+                : "No present markers - the pre-Addendum-20 behaviour, kept for the A/B test."));
+        LogDlssg(std::format("[DLSSG] RequestVramEstimate = {}. {}", settings.requestVramEstimate ? "true" : "false",
+            settings.requestVramEstimate
+                ? "slDLSSGSetOptions carries eRequestVRAMEstimate so the overlay can show the estimate."
+                : "No flags on slDLSSGSetOptions (neither working reference sets any). estimatedVRAMUsageInBytes "
+                  "stays 0 BY DESIGN and is not a failure signal - Addendum 20: the estimate is a display value."));
+
         LogDlssg(std::format("[DLSSG] EnableReflex = {}. {}", settings.enableReflex ? "true" : "false",
             settings.enableReflex
                 ? "Reflex options are applied once and slReflexSleep + the render-submit PCL markers run per frame "
@@ -2265,6 +2401,14 @@ namespace DlssG
 
     void OnStreamlineDeviceSet() noexcept
     {
+        try {
+            EarlyReflexOff();
+        }
+        catch (...) {
+            LogDlssg("the EARLY slReflexSetOptions(eOff) raised a C++ exception - skipped. The per-frame Reflex "
+                     "path is unaffected.");
+        }
+
         try {
             EnableEarly();
         }
@@ -2323,6 +2467,27 @@ namespace DlssG
         }
         catch (...) {
             DisableSl("the present-path submission raised a C++ exception");
+        }
+    }
+
+    void OnPresentCompleted() noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+
+        // Only ever non-null when SubmitFromPresent sent ePresentStart for this present.
+        sl::FrameToken* token = pendingPresentToken.exchange(nullptr, std::memory_order_acq_rel);
+        if (!token) return;
+        if (slDisabled.load(std::memory_order_relaxed)) return;
+
+        try {
+            if (Sl.PclSetMarker) Sl.PclSetMarker(sl::PCLMarker::ePresentEnd, *token);
+            // The sleep sits AFTER the present, where OptiScaler's working backend calls
+            // it. ReflexBeginFrame skips its old pre-submission sleep while the present
+            // markers are on, so there is exactly one slReflexSleep per frame either way.
+            if (Sl.ReflexSleep)  Sl.ReflexSleep(*token);
+        }
+        catch (...) {
+            DisableSl("the post-present marker/sleep raised a C++ exception");
         }
     }
 

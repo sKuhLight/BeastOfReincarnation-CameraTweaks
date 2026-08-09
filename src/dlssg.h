@@ -100,6 +100,28 @@ namespace DlssG
         //   false           - the old order: everything from the NGX EvaluateFeature detour,
         //                     a whole render pass earlier. Kept for the A/B comparison.
         bool submitFromPresent = true;
+
+        // [DLSSG] OptionsEveryFrame. sl.dlss_g's presentCommon zero-initialises a local
+        // options struct (mode = eOff) and fills it through a frame-keyed lookup; a miss
+        // means "off" for that present - silently, with DLSSGStatus 0 (Addendum 20, the
+        // disassembly of dlfgPresent.cpp). Both working references send slDLSSGSetOptions
+        // every frame; "only on change" covers exactly one frame and leaves every other
+        // present without options.
+        bool optionsEveryFrame = true;
+
+        // [DLSSG] PresentMarkers. ePresentStart immediately before the forwarded Present,
+        // ePresentEnd immediately after, then slReflexSleep - all with the same frame token
+        // the tags and constants of that frame used. The DLSS-G programming guide calls the
+        // present markers required ("provide correct frame indices matching those in common
+        // constants"), sl.dlss_g reads sl.param.latency.markerPresentFrame, and both working
+        // references send them. With this on, slReflexSleep moves from the submit phase to
+        // after the Present, which is where OptiScaler calls it.
+        bool presentMarkers = true;
+
+        // [DLSSG] RequestVramEstimate. Whether slDLSSGSetOptions carries
+        // DLSSGFlags::eRequestVRAMEstimate. Neither working reference sets any flag, and the
+        // estimate only feeds a display value. Off by default since Addendum 20.
+        bool requestVramEstimate = false;
     };
 
     // ngxLog     - "[BoR][NGX]"   : what we read out of the NGX parameters.
@@ -169,4 +191,10 @@ namespace DlssG
     // using what the last NGX evaluate stashed. A present without a new evaluate submits
     // nothing rather than replaying the previous frame. Never throws.
     void OnPresent() noexcept;
+
+    // Called from the same detour immediately AFTER the original Present returned, on the
+    // same thread. With [DLSSG] PresentMarkers this sends ePresentEnd and slReflexSleep for
+    // the token OnPresent stashed; without a stashed token (no new NGX frame, markers off)
+    // it is a no-op. Never throws.
+    void OnPresentCompleted() noexcept;
 }

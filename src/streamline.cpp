@@ -11,6 +11,7 @@
 #include <chrono>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 // The official NVIDIA Streamline 2.12.0 headers (external/streamline/include, MIT).
 // They match the shipped sl.interposer.dll 2.12.0.0 exactly, so every structure below
@@ -125,12 +126,26 @@ namespace Streamline
         std::wstring pluginPathStorage;
         const wchar_t* pluginPathList[1]{};
 
-        const sl::Feature FeaturesToLoad[] = {
-            sl::kFeatureDLSS_G,
-            sl::kFeatureReflex,
-            sl::kFeaturePCL,
-            sl::kFeatureDLSS,
-        };
+        // How BuildPreferences composes flags and features (Addendum 20). Set through
+        // SetInitTuning before the first EnsureInitialised; slInit runs once per process.
+        InitTuning tuning{};
+
+        // The features slInit is asked to load. kFeatureDLSS_G/Reflex/PCL are the port;
+        // kFeatureDLSS is opt-in ([DLSSG] SlLoadDlssFeature) because the game's upscaler
+        // runs through its own NGX, not through SL, and neither working reference loads
+        // sl.dlss. Lives at namespace scope: sl::Preferences points into it and SL reads
+        // it during slInit.
+        std::vector<sl::Feature> featuresToLoadStorage;
+
+        const std::vector<sl::Feature>& FeaturesToLoad()
+        {
+            if (featuresToLoadStorage.empty()) {
+                featuresToLoadStorage = { sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL };
+                if (tuning.loadDlssFeature)
+                    featuresToLoadStorage.push_back(sl::kFeatureDLSS);
+            }
+            return featuresToLoadStorage;
+        }
 
         LogSink slLogSink;
 
@@ -666,8 +681,27 @@ namespace Streamline
                               | sl::PreferenceFlags::eUseDXGIFactoryProxy
                               | sl::PreferenceFlags::eUseFrameBasedResourceTagging;
 
-            preferences.featuresToLoad     = FeaturesToLoad;
-            preferences.numFeaturesToLoad  = static_cast<uint32_t>(std::size(FeaturesToLoad));
+            // Addendum 20. With the header-default OTA flags this process loaded the OTA 2.11
+            // plugin set first, and that OLDER sl.common answered the NGX capability queries
+            // for DLSS-G ("Multi-frame not supported ... NGX feature supports 1") before the
+            // local 2.12 build replaced it - the 2.12 build never repeats those queries. The
+            // working reference strips both flags ("eLoadDownloadedPlugins flag not passed to
+            // preferences, OTA'd plugins will not be loaded!") and the same driver + snippet
+            // answer "supports 5".
+            if (tuning.stripOtaFlags) {
+                preferences.flags = static_cast<sl::PreferenceFlags>(
+                    static_cast<uint64_t>(preferences.flags)
+                    & ~(static_cast<uint64_t>(sl::PreferenceFlags::eAllowOTA)
+                      | static_cast<uint64_t>(sl::PreferenceFlags::eLoadDownloadedPlugins)));
+            }
+            // Both working references declare eUseManualHooking, and it matches what this
+            // port actually does: the game gets the REAL factory and we upgrade it with
+            // slUpgradeInterface ([DLSSG] FactoryMode = upgrade).
+            if (tuning.manualHookingFlag)
+                preferences.flags = preferences.flags | sl::PreferenceFlags::eUseManualHooking;
+
+            preferences.featuresToLoad     = FeaturesToLoad().data();
+            preferences.numFeaturesToLoad  = static_cast<uint32_t>(FeaturesToLoad().size());
             preferences.applicationId      = 0;         // we have no NVIDIA app id -> engine/project identify us
             preferences.engine             = sl::EngineType::eUnreal;
             preferences.engineVersion      = EngineVersion;
@@ -690,8 +724,19 @@ namespace Streamline
             log("                                       overlays that operate via injection, which is what we are).");
             log("    ADDED eUseFrameBasedResourceTagging -> required by slSetTagForFrame in the next port step and");
             log("                                       settable only here, at slInit time.");
-            log(std::format("  numFeaturesToLoad  = {}", preferences.numFeaturesToLoad));
-            for (const sl::Feature feature : FeaturesToLoad)
+            log(tuning.stripOtaFlags
+                ? "    REMOVED eAllowOTA | eLoadDownloadedPlugins ([DLSSG] SlNoOta = true) -> only the local 2.12"
+                  " plugins load; the OTA 2.11 set answered the DLSS-G capability queries before (Addendum 20)."
+                : "    eAllowOTA | eLoadDownloadedPlugins left ON ([DLSSG] SlNoOta = false) - the OTA 2.11 plugin set"
+                  " will load first and answer the NGX capability queries (the pre-Addendum-20 behaviour).");
+            log(tuning.manualHookingFlag
+                ? "    ADDED eUseManualHooking ([DLSSG] SlManualHookingFlag = true) -> declares the integration style"
+                  " this port actually uses (real factory + slUpgradeInterface); both working references set it."
+                : "    eUseManualHooking NOT set ([DLSSG] SlManualHookingFlag = false).");
+            log(std::format("  numFeaturesToLoad  = {}{}", preferences.numFeaturesToLoad,
+                tuning.loadDlssFeature ? "" : " (kFeatureDLSS not requested: the game's upscaler runs through its own"
+                                              " NGX, not through SL - [DLSSG] SlLoadDlssFeature)"));
+            for (const sl::Feature feature : FeaturesToLoad())
                 log(std::format("    feature {:<5} {}", feature, FeatureName(feature)));
             log(std::format("  applicationId      = {} (none; engine + projectId identify this integration)", preferences.applicationId));
             log(std::format("  engine             = eUnreal ({}), engineVersion = \"{}\"",
@@ -717,7 +762,7 @@ namespace Streamline
                 adapterInfo.deviceLUIDSizeInBytes = 0;
                 adapterInfo.vkPhysicalDevice = nullptr;
 
-                for (const sl::Feature feature : FeaturesToLoad)
+                for (const sl::Feature feature : FeaturesToLoad())
                     QueryFeature(log, feature, adapterInfo, "no adapter");
             }
 
@@ -736,12 +781,12 @@ namespace Streamline
                 adapterInfo.deviceLUIDSizeInBytes = static_cast<uint32_t>(sizeof(luid));
                 adapterInfo.vkPhysicalDevice = nullptr;
 
-                for (const sl::Feature feature : FeaturesToLoad)
+                for (const sl::Feature feature : FeaturesToLoad())
                     QueryFeature(log, feature, adapterInfo, label);
             }
 
             log("---- feature requirements ----");
-            for (const sl::Feature feature : FeaturesToLoad)
+            for (const sl::Feature feature : FeaturesToLoad())
                 QueryRequirements(log, feature);
         }
 
@@ -875,6 +920,18 @@ namespace Streamline
         // its own threads, long after any of our functions returned.
         if (log)   probeLog   = log;
         if (slLog) slLogSink = slLog;
+    }
+
+    void SetInitTuning(const InitTuning& newTuning)
+    {
+        // slInit runs once per process; a tuning that arrives after it can never take
+        // effect and silently accepting it would misrepresent the log lines slInit wrote.
+        if (initialised.load(std::memory_order_acquire) || !featuresToLoadStorage.empty()) {
+            probeLog("SetInitTuning arrived AFTER the Streamline initialisation - ignored. The flags and "
+                     "feature list slInit was given are the ones logged at slInit time.");
+            return;
+        }
+        tuning = newTuning;
     }
 
     bool EnsureInitialised()

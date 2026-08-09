@@ -37,6 +37,26 @@ namespace Streamline
     //            after Probe() has returned (the SDK is deliberately not shut down).
     void SetLogSinks(const LogSink& log, const LogSink& slLog);
 
+    // How sl::Preferences is filled, decided by the [DLSSG] INI switches (Addendum 20).
+    // Must be set BEFORE the first EnsureInitialised(); slInit runs once per process and
+    // a change afterwards has no effect (the module says so in the log if it happens).
+    struct InitTuning
+    {
+        // Strip eAllowOTA | eLoadDownloadedPlugins from the header-default flags. With
+        // them set, this process loaded the OTA 2.11 plugin set first, and that older
+        // sl.common answered the NGX capability queries for DLSS-G before being replaced
+        // by the local 2.12 build. The working reference strips both.
+        bool stripOtaFlags = true;
+        // Add eUseManualHooking. Both working references declare it, and it matches what
+        // this port actually does: the game gets the real factory and we upgrade it via
+        // slUpgradeInterface.
+        bool manualHookingFlag = true;
+        // Keep kFeatureDLSS in featuresToLoad. The game's upscaler runs through its own
+        // NGX, not through SL; neither reference loads sl.dlss. Off by default.
+        bool loadDlssFeature = false;
+    };
+    void SetInitTuning(const InitTuning& tuning);
+
     // Loads sl.interposer.dll and calls slInit - exactly once for the whole process, no
     // matter how many threads ask. Returns true when the SDK is initialised.
     //

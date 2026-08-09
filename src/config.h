@@ -273,6 +273,33 @@ namespace Config
     // sl_dlss_g.h reports eFailGetCurrentBackBufferIndexNotCalled when a D3D integration never
     // does; Unreal never does, and until the swapchain was hooked we could not do it for it.
     inline Item<bool> DlssgCallBackBufferIndex { "DLSSG", "CallBackBufferIndex", true };
+    // Addendum 20 (disassembly of sl.dlss_g.dll): presentCommon zero-initialises its
+    // per-present options struct to mode = eOff and fills it via a frame-keyed lookup. A
+    // miss means "no interpolation this present" - silently, with DLSSGStatus 0. Both
+    // working references (OptiScaler FGOutput=DLSSGWithNvngx, the NativeDLSSG Steam proxy)
+    // send slDLSSGSetOptions every frame; sending it only on change covers ONE frame.
+    inline Item<bool> DlssgOptionsEveryFrame { "DLSSG", "OptionsEveryFrame", true };
+    // ePresentStart before / ePresentEnd after the forwarded Present plus slReflexSleep
+    // after Present, all with the frame's token. The DLSS-G guide calls the present markers
+    // required, sl.dlss_g reads sl.param.latency.markerPresentFrame, and both working
+    // references send them.
+    inline Item<bool> DlssgPresentMarkers { "DLSSG", "PresentMarkers", true };
+    // DLSSGFlags::eRequestVRAMEstimate on slDLSSGSetOptions. Only feeds the VRAM display
+    // value; neither working reference sets any flag. Kept as a switch for the overlay.
+    inline Item<bool> DlssgRequestVramEstimate { "DLSSG", "RequestVramEstimate", false };
+    // slInit hygiene (Addendum 20). With the header-default eLoadDownloadedPlugins,
+    // Streamline loaded the OTA 2.11 plugin set first and that older sl.common answered the
+    // NGX capability queries for DLSS-G ("Multi-frame not supported ... NGX feature
+    // supports 1") before being replaced by the local 2.12 build. The working reference
+    // strips both OTA flags and gets "supports 5" from the same driver and snippet.
+    inline Item<bool> DlssgSlNoOta { "DLSSG", "SlNoOta", true };
+    // Adds PreferenceFlags::eUseManualHooking. Both working references declare it, and it
+    // matches what this port actually does (real factory + slUpgradeInterface).
+    inline Item<bool> DlssgSlManualHooking { "DLSSG", "SlManualHookingFlag", true };
+    // Whether kFeatureDLSS is in featuresToLoad. The game's upscaler runs through its own
+    // NGX, not through SL; neither reference loads sl.dlss, and in our process the OTA-2.11
+    // sl.dlss was the one plugin never replaced by a 2.12 version.
+    inline Item<bool> DlssgSlLoadDlssFeature { "DLSSG", "SlLoadDlssFeature", false };
 
     inline Item<bool>  AdjustFinisherCamera { "Finisher Camera Adjustments", "Enabled", true };
     inline Item<bool>  FinisherUseGameplayValues { "Finisher Camera Adjustments", "UseGameplayValues", true };

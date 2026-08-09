@@ -1331,3 +1331,171 @@ Also weiterhin **2**, obwohl 6 angefordert wurden. Damit steht zweierlei fest:
 Der Unterschied zum Referenzlauf (sechs) entsteht damit nicht aus der Beschreibung, die man
 Streamline übergibt, sondern aus Streamlines eigenem Zustand zum Zeitpunkt der Erstellung —
 und der ist von außen nicht setzbar.
+
+---
+
+## Addendum 20: Der Mechanismus, vollständig — Disassembly von sl.dlss_g.dll, zwei funktionierende Referenzen, Log-Diff
+
+Stand 2026-08-09, Sitzung ohne Spielstart. Vier unabhängige Quellen, parallel ausgewertet:
+(a) statische Analyse der `sl.dlss_g.dll` 2.12.0 aus unserem eigenen Payload, (b) der
+OptiScaler-Quelltext (FGOutput=DLSSGWithNvngx, der Referenzlauf), (c) die Binärverteilung
+des NativeDLSSG-Nexus-Mods (funktioniert auf dem **Steam**-Build desselben Spiels),
+(d) der Zeilen-Diff `OptiScaler.log` (Referenz, 09:37) gegen unser Diag-Log. Der
+Referenzlog ist als `docs/logs/OptiScaler-reference-2026-08-09-0937.log.gz` archiviert —
+er lag nur im Spielordner und wäre beim nächsten OptiScaler-Einsatz überschrieben worden.
+
+### 20.1 Die Puffer-Frage ist gelöst — und sie war nie das Gate
+
+`linkSwapchainToCmdQueue` berechnet die native Puffer-Anzahl als
+
+```
+buffers = min(maxNumFramesToGenerate + 1, 6)
+```
+
+(slHookCreateSwapChain, RVA 0x53180–0x531eb; die Formel gilt identisch für alle drei
+Create-Pfade). `maxNumFramesToGenerate` (ctx+0x45e4) wird im Konstruktor auf 5 gesetzt und
+**ausschließlich** in `slOnPluginStartup` verändert: liefert die NGX-Capability-Abfrage
+`DLSSG.MultiFrameCountMax` einen Wert > 0, wird `min(wert, 5)` geschrieben → Referenz
+5+1 → **6**. Schlägt sie fehl (Status 0xBADxxxxx oder Wert <= 0), wird hart **1**
+geschrieben → **2** Puffer, mit der Warnzeile `NGX parameter indicating multi-frame
+support not found or invalid`. Der Descriptor des Spiels geht nur als Fallback ein, wenn
+die Rechnung 0 ergäbe — deshalb war `requested 6` wirkungslos (Addendum 19).
+
+**Und: die Puffer-Anzahl ist keine Freigabebedingung.** ctx+0x4158 wird im gesamten Modul
+an genau drei Stellen gelesen: als BufferCount der beiden Descriptoren, als Schleifengrenze
+in `cloneFakeBuffers`, als Zählerargument in `setupSwapChain`. Kein Vergleich gegen eine
+Mindestanzahl, keine Verzweigung „wenn zu wenig Puffer, keine Generierung". **Die
+Arbeitshypothese „2 statt 6 Puffer verhindert die Generierung" ist damit widerlegt.**
+`buffers 2` bleibt als *Diagnosemarker* nützlich (er zeigt die fehlgeschlagene
+Capability-Abfrage an), ist aber kein Ziel.
+
+### 20.2 Warum unsere Capability-Abfrage fehlschlägt: der OTA-2.11-Mischbetrieb
+
+Wir lassen die Header-Default-Flags `eAllowOTA | eLoadDownloadedPlugins` stehen. Folge,
+im Log nachweisbar über die Quellzeilennummern zweier verschiedener Builds: SL findet unter
+`C:\ProgramData\NVIDIA\NGX\models\*_0\versions\133888\` fünf OTA-Plugins **2.11.0** und
+lädt sie ZUERST. `getNGXFeatureRequirements` und die Registrierung der DLSS-G-Pflicht-Tags
+liefen bei uns ausschließlich im 2.11-`sl.common` (commonEntry.cpp:931/:1258); die
+lokalen 2.12-Plugins ersetzen die OTA-Versionen danach, **wiederholen diese Abfragen aber
+nie** (commonEntry.cpp:999/:1356 fehlen bei uns komplett). Ergebnis:
+`Multi-frame not supported, max generated frames 1 (… NGX feature supports 1)` — bei
+identischem Snippet (`nvngx_dlssg.dll 310.7.0`), identischem Treiber (610.74), identischer
+GPU. Die Referenz löscht beide Flags (`eLoadDownloadedPlugins flag not passed to
+preferences, OTA'd plugins will not be loaded!`) und bekommt
+`Multi-frame supported, max generated frames 5 (… NGX feature supports 5)` → 6 Puffer.
+Nebenbefund: `sl.dlss` blieb bei uns als einziges Plugin dauerhaft auf 2.11.0 — wir laden
+`kFeatureDLSS`, obwohl der Upscaler des Spiels über sein eigenes NGX läuft; keine Referenz
+lädt es.
+
+### 20.3 Das eigentliche Gate: `shouldInterpolate` — und seine vier stillen Abbruchgründe
+
+Die Zeile, die uns fehlt (`DLSS-G interpolation state changed from disabled to enabled`,
+dlfgPresent.cpp:1030) feuert genau dann, wenn das Bool-Ergebnis von `shouldInterpolate`
+(RVA 0x4a1a0, dlfgPresent.cpp:2198) gegenüber dem Vorframe wechselt. Ein vollständiger
+Scan dieser Funktion zeigt: **kein** Zugriff auf die Puffer-Anzahl, **kein** Waitable
+Object, **keine** Reflex-/PCL-Marker-Prüfung. Stattdessen, in Reihenfolge:
+
+1. `mode == eOff` → false, **ohne Log**.
+2. `mode == eDynamic` nur mit Systemunterstützung; `mode >= 4` → invalid.
+3. `mode == eAuto` → FPS-Heuristik.
+4. `numFramesToGenerate == 0` → false, **ohne Log**.
+5. HDR-Formatprüfung (nur in einer Konfiguration; verlangt R10G10B10A2 — haben wir).
+6. Ein 100.0-Countdown (ctx+0x4490), der in einem Setup-/Reset-Pfad neu geladen wird und
+   bis zum Ablauf false liefert.
+7. **Vordergrund-Test**: über `sl.param.common.keyboardAPI` (implementiert in sl.common:
+   `GetForegroundWindow` → Prozess-Id-Vergleich, inkl. Elternprozess). Spiel nicht im
+   Vordergrund → false, **ohne Log**, für die gesamte Dauer.
+
+**Der entscheidende Befund zu Punkt 1:** `presentCommon` legt die Options-Struktur lokal
+an, **null-initialisiert sie** (RVA 0x45ff5–0x46034; Mode-Feld = 0 = eOff) und füllt sie
+über einen **frame-genauen Lookup** aus dem Container ctx+0x4338. Der Rückgabewert des
+Lookups wird nicht geprüft: ein Miss heißt eOff für diesen Present. Dazu passt der
+Modul-String `Repeated slDLSSGSetOptions() call for the frame %lld` — die Optionen werden
+**pro Frame** abgelegt. Wir senden sie **nur bei Änderung**, also genau einmal; jede
+weitere Present-Iteration läuft in die genullte Struktur und `shouldInterpolate` liefert
+still false. **Beide funktionierenden Referenzen senden `slDLSSGSetOptions` in jedem
+Frame** (OptiScaler: DLSSG_Dx12.cpp:355–366 in `Dispatch()`; NativeDLSSG: Aufrufstellen
+RVA 0x7b46/0x7e3f). Das erklärt das komplette Symptombild inklusive der fehlenden
+Fehlerbits, denn:
+
+**DLSSGStatus == 0 beweist nichts.** Es existiert kein „interpoliert nicht"-Bit (nur die
+fünf Fail-Bits), und `updateStatus` springt bis Frame 100 sofort ans Ende — in den ersten
+100 Frames ist der Status *immer* 0. `estimatedVRAMUsageInBytes == 0` ist ebenfalls kein
+Signal: die Schätzung läuft über einen NGX-Callback und wird bei fehlender Unterstützung
+ausdrücklich genullt.
+
+### 20.4 Present-Marker: von beiden Referenzen gesendet, vom Guide verlangt, von uns weggelassen
+
+Der offizielle Programming Guide verlangt die Reflex-Integration und speziell
+`ePresentStart`/`ePresentEnd` „to provide correct frame indices matching those in common
+constants". `sl.dlss_g` referenziert `sl.param.latency.markerPresentFrame` — den vom
+PCL-Plugin aus den Present-Markern gepflegten Frame-Index. OptiScaler sendet (wenn das
+Spiel keine eigenen Marker liefert, unser Fall) genau `ePresentStart` **vor** und
+`ePresentEnd` **nach** dem echten Present, gefolgt von `slReflexSleep` — alles mit
+demselben expliziten Frame-Index (FG_Hooks.cpp:1169–1265). Der NativeDLSSG-Mod sendet die
+volle Kette 0..5 und legt die Simulation-Marker dabei einfach an den Beginn des
+Render-Abschnitts — ein Präzedenzfall dafür, dass „unehrliche" Simulation-Marker in der
+Praxis funktionieren. Unsere bisherige Begründung („wir hooken Present nicht; SLs Proxy
+tut das") war seit Addendum 7 überholt: wir sitzen längst auf dem Present der
+Proxy-Swapchain.
+
+### 20.5 Weitere Korrekturen und Ausschlüsse aus dem Log-Diff
+
+- **„Alloziert und sofort wieder frei" ist NORMAL.** Auch der Referenzlauf zeigt nach dem
+  ersten `cloneFakeBuffers` flushAll → `vram free` → `Destroyed …fake-swapchain-buffer` →
+  zweites `cloneFakeBuffers`. Das Muster aus Addendum 13/15 war nie ein Fehlersignal.
+- **vsync ist identisch:** beide Erstellungszeilen enden auf `- vsync 0`.
+- **Das Waitable-Flag ist kein Diskriminator:** `createSwapChain` odert 0x40 bedingungslos
+  in beide Descriptoren; 0x842 vs 0x802 ist Folge, nicht Ursache.
+- **Die Device-Timing-Sorge aus Addendum 16 ist widerlegt:** der NativeDLSSG-Mod übergibt
+  das Device ebenfalls erst bei der Swapchain-Erstellung (aus der Queue, wie wir) und
+  generiert. OptiScaler übergibt es früher, aber notwendig ist das nicht.
+- **Host SDK version:** Referenz meldet 2.11.1 (OptiScaler ist gegen 2.11.1-Header
+  gebaut), wir 2.12.0. Nicht als Ursache belegt; nur als Restunterschied notiert.
+- **Offene Frage 4 (vtable-Klon):** SL identifiziert seine Proxys über QueryInterface mit
+  der privaten IID {ADEC44E2-61F0-45C3-AD9F-1B37379284FF}, nicht über vtable-Vergleiche.
+  OptiScaler benutzt trotzdem Detours auf die Funktionskörper statt vtable-Austausch;
+  Restrisiko notiert (SL-interne Aufrufe über den Original-vtable-Zeiger sehen unsere
+  Detours nicht), aber kein Beleg für einen Schaden.
+- Referenz-Ankersequenz für einen erfolgreichen Anlauf (Checkliste für künftige Logs):
+  `allocateNGXResourceCallback` (126 NGX-Ressourcen) → `ngx.cpp:470 ModelVersion parameter
+  indicates FG v2 or later (0x200)` → `dlfgPresent.cpp:2092 Engaging WAR4639162` →
+  62 ms später `interpolation state changed`. Im Referenzlauf passiert das alles erst
+  ~23 s NACH der Swapchain, beim ersten `slDLSSGSetOptions`.
+
+### 20.6 Umgesetzt (Build vom 2026-08-09 12:06, deployt)
+
+Alle Änderungen einzeln schaltbar, Defaults = Referenzverhalten:
+
+| Schalter | Default | Wirkung |
+|---|---|---|
+| `OptionsEveryFrame` | true | `slDLSSGSetOptions` pro submittetem Frame (nach akzeptiertem eOn); Wiederholungen still, gezählt als `options` in der [BoR][NGX]-Zeile |
+| `PresentMarkers` | true | `ePresentStart` vor, `ePresentEnd` + `slReflexSleep` nach dem Original-Present, mit dem Token des Frames |
+| `RequestVramEstimate` | false | kein `eRequestVRAMEstimate`-Flag mehr (keine Referenz setzt eines) |
+| `SlNoOta` | true | `eAllowOTA \| eLoadDownloadedPlugins` aus den slInit-Flags |
+| `SlManualHookingFlag` | true | `eUseManualHooking` in den slInit-Flags (beide Referenzen) |
+| `SlLoadDlssFeature` | false | `kFeatureDLSS` nicht mehr in featuresToLoad |
+
+Dazu ohne Schalter: `slReflexSetOptions(eOff)` einmal direkt nach `slSetD3DDevice`
+(OptiScaler-Muster; eLowLatency folgt wie bisher mit dem ersten Frame).
+
+### 20.7 Der nächste Lauf — welche Zeile welche Frage beantwortet
+
+Testbedingung wie immer: DLSS im Menü wählen, Spielfenster im **Vordergrund** lassen
+(20.3 Punkt 7!), mindestens ~60 s nach der DLSS-Auswahl weiterspielen.
+
+1. `eLoadDownloadedPlugins flag not passed …` statt `Searching for OTA'd plugins` →
+   SlNoOta greift. Danach muss `getNGXFeatureRequirements` von commonEntry.cpp:**999**
+   kommen (2.12), nicht :931 (2.11).
+2. `Multi-frame supported, max generated frames N` vs. die Warnzeile → beantwortet, ob
+   die Capability jetzt durchgeht; direkt daran hängt `buffers 6` vs `2`. **Beides ist
+   für die Generierung unkritisch** (20.1) — reiner Zustandsindikator.
+3. **Die Antwort schlechthin:** `dlfgPresent.cpp:1030 … interpolation state changed from
+   disabled to enabled` plus `FRAMES PRESENTED` ≥ 2 pro Sample. Erscheint sie nicht,
+   obwohl `options` in der [BoR][NGX]-Zeile mit `tagged` mitläuft, sind die stillen
+   Killer 2–4 aus 20.3 dran (Countdown, Fokus) — dann zuerst prüfen, ob `cloneFakeBuffers`
+   periodisch wiederkehrt (Reset-Schleife → Countdown-Dauerfeuer).
+4. `Repeated slDLSSGSetOptions() call for the frame` → wir senden doppelt pro Frame
+   (dann die OptionsEveryFrame-Implementierung prüfen).
+5. Falls es generiert, aber ruckelt: Simulation-Marker (0/1) am Render-Beginn nachrüsten —
+   NativeDLSSG-Präzedenzfall, bewusst noch NICHT eingebaut (eine Variable weniger).

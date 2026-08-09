@@ -2393,6 +2393,16 @@ namespace Diagnostics
                 [](std::string_view message) { Emit(TagStreamline, message); },
                 [](std::string_view message) { Emit(TagSlLog, message); });
 
+            // Must land before the first EnsureInitialised - slInit runs once per process
+            // and reads these while it builds sl::Preferences (Addendum 20).
+            {
+                Streamline::InitTuning slTuning{};
+                slTuning.stripOtaFlags     = Config::DlssgSlNoOta;
+                slTuning.manualHookingFlag = Config::DlssgSlManualHooking;
+                slTuning.loadDlssFeature   = Config::DlssgSlLoadDlssFeature;
+                Streamline::SetInitTuning(slTuning);
+            }
+
             GfxInit::SetStateLogSink(SlStateSink);
 
             // P4, armed before the loader detours go in so the NGX entry points are already
@@ -2410,6 +2420,9 @@ namespace Diagnostics
                 dlssgSettings.tagHudLess            = Config::DlssgTagHudLess;
                 dlssgSettings.hudLessAfterEvaluate  = Config::DlssgHudLessAfterEvaluate;
                 dlssgSettings.submitFromPresent     = Config::DlssgSubmitFromPresent;
+                dlssgSettings.optionsEveryFrame     = Config::DlssgOptionsEveryFrame;
+                dlssgSettings.presentMarkers        = Config::DlssgPresentMarkers;
+                dlssgSettings.requestVramEstimate   = Config::DlssgRequestVramEstimate;
 
                 DlssG::Configure(
                     [](std::string_view message) { Emit(TagNgx, message); },
