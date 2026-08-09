@@ -829,3 +829,50 @@ und aktivem iFlip ist „Aus" bzw. „3D-Anwendungseinstellung verwenden" das Pa
 mit einer längeren Sitzung als sieben Sekunden erneut messen. Bleibt `FRAMES PRESENTED`
 danach bei 1, ist der VSync-Zustand ebenfalls widerlegt und der nächste Kandidat ist die
 native Zwei-Puffer-Kette hinter Streamlines Proxy.
+
+---
+
+## Addendum 9: VSync-Hypothese widerlegt — und ein bisher übersehener Unterschied
+
+Lauf vom 2026-08-09, 08:12–08:14, rund 125 s, mit explizit gesetztem VSync im
+NVIDIA-Profil.
+
+**Die Einstellung ist angekommen und hat den Fehler beseitigt:** `RSYNC: Inconsistency
+detected` kommt im gesamten Log kein einziges Mal mehr vor (vorher rund einmal pro Frame).
+Das Profil hat die WinGDK-EXE also gematcht.
+
+**Geändert hat es nichts.** `FRAMES PRESENTED` bleibt bei 1 pro Stichprobe, `estimated VRAM`
+bei 0 Bytes, `status raw 0x00000000`. Tags und Konstanten laufen sauber durch — die
+NGX-Zeile meldet über die ganze Sitzung `tagged 138 (4 tags/call, hudless 138)
+constants 138 | skipped: view 0 prev 0 data 0`. Die VSync-Hypothese aus Addendum 8 ist
+damit **widerlegt**. Nebenbei: `fullscreen iFlip` steht in diesem Lauf auf 0 statt 1, ohne
+dass sich am Ergebnis etwas ändert — auch Verdächtiger 3 erklärt nichts.
+
+Bestätigt wurde dabei der Overlay-Schalter: bei +93,6 s ging `slDLSSGSetOptions(… eOff)`
+= eOk raus, bei +95,3 s wieder `eOn`. Der Live-Toggle und der neue Aus-Pfad funktionieren.
+
+**Das Log ist ausgereizt.** Streamline läuft bereits auf `eVerbose`. In der Frühphase
+protokolliert `dlfgPresent` pro Frame `missing common constants`; sobald das Tagging
+einsetzt, verstummt der Pfad vollständig — keine Warnung, kein Fehler, keine Aktivität.
+Er findet also alles, was er braucht, und generiert trotzdem nicht.
+
+**Ein Unterschied, der bisher nicht gewürdigt wurde:** Das Spiel erzeugt seine Swapchain
+über `IDXGIFactory::CreateSwapChain` (vtable-Index 10, die alte Schnittstelle) — im
+gesamten Log kein einziger `CreateSwapChainForHwnd`. Für einen UE5-DX12-Titel ist das
+ungewöhnlich, und praktisch jede DLSS-G-Integration draußen läuft über den modernen Pfad.
+Streamline wickelt die alte Schnittstelle zwar ein (der Proxy existiert, `cloneFakeBuffers`
+läuft, die FG-Puffer bleiben erhalten), aber ob sein DLSS-G-Präsentationspfad dort
+vollständig greift, ist offen. Das Fehlerbild passt: alles akzeptiert, kein Fehlerbit,
+nichts generiert.
+
+**Zwei nächste Schritte, in dieser Reihenfolge:**
+
+1. **Gegen eine funktionierende Referenz auf derselben Maschine diffen.** OptiScaler 0.10
+   fährt auf genau diesem Build echtes DLSS-G. Sein Streamline-Log bei gleicher
+   Ausführlichkeit zeigt, wie ein *laufendes* DLSS-G auf diesem Spiel aussieht: welche
+   Tags, welche Reihenfolge, welche Optionen, welche Swapchain. Kostet keine Zeile Code
+   und ist die einzige verbliebene Quelle für echte Vergleichsdaten.
+2. **Den Erzeugungspfad umschreiben.** Unser Factory-Detour besitzt den Aufruf inzwischen;
+   er könnte den Legacy-`CreateSwapChain` in ein `CreateSwapChainForHwnd` übersetzen
+   (HWND aus `OutputWindow`, Fullscreen-Desc aus `Windowed`). Bounded, aber eine echte
+   Verhaltensänderung an der Präsentation — erst nach Schritt 1.
