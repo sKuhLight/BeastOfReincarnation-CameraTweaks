@@ -500,6 +500,10 @@ namespace DlssG
         // Tick of the first successful slDLSSGSetOptions(eOn); 0 while DLSS-G has never
         // been switched on. The verdict below is timed from this, not from process start.
         uint64_t dlssgOnTick         = 0;
+        // Atomic mirror of "slDLSSGSetOptions(eOn) was accepted". The three variables above
+        // belong to the render thread and are deliberately not atomic; the overlay reads this
+        // one instead, from the present thread, once per frame.
+        std::atomic<bool> dlssgOnAccepted{ false };
 
         // Reflex / PCL.
         bool reflexOptionsApplied = false;
@@ -726,14 +730,43 @@ namespace DlssG
                 && appliedColorW == colorW && appliedColorH == colorH;
             if (unchanged) return;
 
-            // With the switch off nothing is ever sent. Not even eOff: an untouched DLSS-G
-            // has never been configured, and "off" is its default state - calling into it
-            // would be the first behaviour change, which is exactly what the switch prevents.
             if (!wantOn) {
-                if (!optionsApplied) {
+                // Two different situations reach this point, and only one of them may call
+                // into DLSS-G.
+                //
+                // Never switched on: nothing is sent, not even eOff. An untouched DLSS-G has
+                // never been configured and "off" is its default state, so calling into it
+                // would be the first behaviour change - exactly what the switch prevents.
+                //
+                // Switched on and now switched off again: eOff HAS to go out, or Streamline
+                // keeps generating. This case did not exist while the switch was read once at
+                // startup; it appeared the moment the overlay could flip it during play.
+                const bool wasOn = optionsApplied && appliedMode == static_cast<uint32_t>(sl::DLSSGMode::eOn);
+
+                if (wasOn && EnsureFeatureFunctions()) {
+                    sl::DLSSGOptions options{};
+                    options.mode = sl::DLSSGMode::eOff;
+
+                    const sl::ViewportHandle viewport(ViewportId);
+                    const sl::Result result = Sl.DlssgSetOptions(viewport, options);
+
+                    LogDlssg(std::format("slDLSSGSetOptions (viewport 0, mode eOff) = {} ({}) - frame generation was "
+                                         "switched off during play.", static_cast<int>(result), ResultName(result)));
+
+                    if (result != sl::Result::eOk) {
+                        DisableSl(std::format("slDLSSGSetOptions(eOff) returned {} ({})",
+                            static_cast<int>(result), ResultName(result)));
+                        return;
+                    }
+
+                    dlssgOnTick = 0;
+                    dlssgOnAccepted.store(false, std::memory_order_relaxed);
+                }
+                else if (!optionsApplied) {
                     LogDlssg("[DLSSG] Enable = false: slDLSSGSetOptions is NOT called. Tags and constants are still");
                     LogDlssg("  pushed every frame, so the data pipeline can be verified before a single frame is generated.");
                 }
+
                 optionsApplied = true;
                 appliedMode = mode;
                 appliedRenderW = renderW; appliedRenderH = renderH;
@@ -789,6 +822,7 @@ namespace DlssG
             }
 
             if (dlssgOnTick == 0) dlssgOnTick = GetTickCount64();
+            dlssgOnAccepted.store(true, std::memory_order_relaxed);
 
             optionsApplied = true;
             appliedMode = mode;
@@ -2010,5 +2044,48 @@ namespace DlssG
         catch (...) {
             DisableSl("the post-evaluate HUDLessColor tag raised a C++ exception");
         }
+    }
+
+    Status GetStatus()
+    {
+        Status status{};
+        status.armed             = armed.load(std::memory_order_relaxed);
+        status.frameGenerationOn = frameGenerationRequested.load(std::memory_order_relaxed);
+        status.slDisabled        = slDisabled.load(std::memory_order_relaxed);
+        status.optionsAccepted   = dlssgOnAccepted.load(std::memory_order_relaxed);
+
+        // A copy, not a move: the two-second reporter owns the counters in there and resets
+        // them when it takes its own snapshot. Reading them here must leave that untouched.
+        StateSnapshot snap{};
+        {
+            std::scoped_lock lock(stateMutex);
+            snap = sharedState;
+        }
+
+        status.everQueried         = snap.everQueried;
+        status.framesPresented     = snap.presentedLast;
+        status.framesPresentedPeak = snap.presentedPeak;
+        status.vramBytes           = snap.vramBytes;
+        status.statusText          = snap.everQueried
+            ? DescribeDlssgStatus(static_cast<sl::DLSSGStatus>(snap.statusBits))
+            : std::string("slDLSSGGetState has not answered yet");
+
+        return status;
+    }
+
+    void SetFrameGeneration(bool enabled) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed))
+            return;
+
+        const bool previous = frameGenerationRequested.exchange(enabled, std::memory_order_relaxed);
+        if (previous == enabled)
+            return;
+
+        // Nothing is called into Streamline from here. The per-frame options path runs on the
+        // render thread inside the NGX detour, notices that the mode no longer matches what it
+        // last applied, and sends eOn or eOff there - on the thread that owns that call.
+        LogDlssg(std::format("the overlay switched frame generation {}. The next NGX evaluate call applies it.",
+            enabled ? "ON" : "OFF"));
     }
 }

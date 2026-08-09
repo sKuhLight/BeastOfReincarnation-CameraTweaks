@@ -145,7 +145,14 @@ namespace Focus
             // The game's import table only. The mod's own focus checks (hotkey
             // gating, the pause suppression below) have to keep seeing the real
             // state, and their calls go through this module's own imports.
-            if (Hook::HookIAT(ExeModule, "user32.dll", reinterpret_cast<const void*>(target), &SpoofedGetForegroundWindow)) {
+            //
+            // Matched by NAME, not by resolved address: the address form this used to take
+            // could never match by construction, because a bound import table holds the
+            // address the loader wrote, which is not what GetProcAddress returns for a
+            // forwarded or API-set export. HookIATByName walks the original name table
+            // instead and falls back across API-set DLLs.
+            if (Hook::HookIATByName(ExeModule, "user32.dll", "GetForegroundWindow",
+                                    reinterpret_cast<void*>(&SpoofedGetForegroundWindow))) {
                 ForegroundSpoofInstalled = true;
                 LOG_INFO("Background Behaviour: Hooked GetForegroundWindow through the game's import table.");
                 return;
@@ -212,8 +219,12 @@ namespace Focus
                 return;
             }
 
-            const bool clipHooked = Hook::HookIAT(ExeModule, "user32.dll", reinterpret_cast<const void*>(clipCursor), &HookedClipCursor);
-            const bool posHooked = Hook::HookIAT(ExeModule, "user32.dll", reinterpret_cast<const void*>(setCursorPos), &HookedSetCursorPos);
+            // By name, for the same reason as the foreground spoof above. The two
+            // GetProcAddress calls stay: they are the check that the functions exist at all.
+            const bool clipHooked = Hook::HookIATByName(ExeModule, "user32.dll", "ClipCursor",
+                                                        reinterpret_cast<void*>(&HookedClipCursor));
+            const bool posHooked = Hook::HookIATByName(ExeModule, "user32.dll", "SetCursorPos",
+                                                       reinterpret_cast<void*>(&HookedSetCursorPos));
 
             CursorHooksInstalled = true;
             LOG_INFO(

@@ -58,6 +58,14 @@ namespace SwapChainFix
         std::atomic<bool> SwapChainIsVersion3{ false };
         std::atomic<bool> LoggedFirstPresent{ false };
 
+        // What the overlay reads once per frame. Atomics rather than a lock: the present
+        // thread must not wait on the setup mutex for a status line.
+        std::atomic<unsigned> RequestedByGame{ 0 };
+        std::atomic<unsigned> ActualBuffers{ 0 };
+        std::atomic<uint64_t> PresentCount{ 0 };
+        std::atomic<bool>     FactoryHooked{ false };
+        std::atomic<bool>     SwapChainHooked{ false };
+
         void Log(std::string_view message)
         {
             if (LogSinkFn)
@@ -159,6 +167,7 @@ namespace SwapChainFix
         HRESULT STDMETHODCALLTYPE Present_Detour(IDXGISwapChain* self, UINT syncInterval, UINT flags)
         {
             TouchBackBufferIndex(self);
+            PresentCount.fetch_add(1, std::memory_order_relaxed);
 
             if (!LoggedFirstPresent.exchange(true, std::memory_order_relaxed)) {
                 Log(std::format("first Present through the hooked swapchain (syncInterval {}, flags 0x{:X}). "
@@ -174,6 +183,7 @@ namespace SwapChainFix
                                                   const DXGI_PRESENT_PARAMETERS* parameters)
         {
             TouchBackBufferIndex(self);
+            PresentCount.fetch_add(1, std::memory_order_relaxed);
 
             if (!LoggedFirstPresent.exchange(true, std::memory_order_relaxed)) {
                 Log(std::format("first Present1 through the hooked swapchain (syncInterval {}, flags 0x{:X}).",
@@ -279,9 +289,12 @@ namespace SwapChainFix
                 SwapChain.originalVtable = vtable;
                 SwapChain.valid = true;
                 SwapChainIsVersion3.store(isVersion3, std::memory_order_relaxed);
+                SwapChainHooked.store(true, std::memory_order_relaxed);
 
                 DXGI_SWAP_CHAIN_DESC1 desc{};
                 const bool haveDesc = SUCCEEDED(swapchain->GetDesc1(&desc));
+                if (haveDesc)
+                    ActualBuffers.store(desc.BufferCount, std::memory_order_relaxed);
 
                 Log(std::format("swapchain 0x{:016x} hooked. IDXGISwapChain3: {}. Actual buffers: {}. "
                                 "Format {}, {}x{}, swap effect {}, flags 0x{:X}.",
@@ -323,6 +336,7 @@ namespace SwapChainFix
                                 static_cast<int>(local.BufferDesc.Format), SwapEffectName(local.SwapEffect),
                                 local.Windowed ? "yes" : "no", local.Flags));
 
+                RequestedByGame.store(local.BufferCount, std::memory_order_relaxed);
                 RaiseBufferCount(local.BufferCount, local.SwapEffect, "CreateSwapChain");
             }
 
@@ -359,6 +373,7 @@ namespace SwapChainFix
                                 static_cast<int>(local.Format), SwapEffectName(local.SwapEffect),
                                 local.Flags, fullscreenDesc ? "present" : "none"));
 
+                RequestedByGame.store(local.BufferCount, std::memory_order_relaxed);
                 RaiseBufferCount(local.BufferCount, local.SwapEffect, "CreateSwapChainForHwnd");
             }
 
@@ -395,6 +410,24 @@ namespace SwapChainFix
     bool Armed()
     {
         return Configured.load(std::memory_order_acquire);
+    }
+
+    Status GetStatus()
+    {
+        Status status{};
+        status.armed               = Configured.load(std::memory_order_acquire);
+        status.factoryHooked       = FactoryHooked.load(std::memory_order_relaxed);
+        status.swapChainHooked     = SwapChainHooked.load(std::memory_order_relaxed);
+        status.isVersion3          = SwapChainIsVersion3.load(std::memory_order_relaxed);
+        status.callBackBufferIndex = CallBackBufferIndex.load(std::memory_order_relaxed);
+        status.requestedByGame     = RequestedByGame.load(std::memory_order_relaxed);
+        status.actualBuffers       = ActualBuffers.load(std::memory_order_relaxed);
+        status.presentCount        = PresentCount.load(std::memory_order_relaxed);
+        // Config is written once under the mutex before any of this can be read, and only
+        // ever read here; taking the lock would put the present thread behind swapchain
+        // creation for a status line.
+        status.minBackBuffers      = Config.minBackBuffers;
+        return status;
     }
 
     void OnFactoryCreated(void* factory) noexcept
@@ -444,6 +477,7 @@ namespace SwapChainFix
             Factory.createSwapChainForHwnd = std::move(*createSwapChainForHwnd);
             Factory.originalVtable = vtable;
             Factory.valid = true;
+            FactoryHooked.store(true, std::memory_order_relaxed);
 
             Log(std::format("factory 0x{:016x} hooked (CreateSwapChain {}, CreateSwapChainForHwnd {}). "
                             "Swapchain creation now passes through us before Streamline sees it.",

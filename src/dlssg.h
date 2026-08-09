@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -93,6 +94,29 @@ namespace DlssG
     // True once Configure() has run. gfxinit only hands over the NGX entry points
     // when this is true, so an unconfigured build behaves exactly as before.
     bool Armed();
+
+    // What the overlay shows. Everything in here is read out of the mutex-guarded snapshot
+    // the state poller keeps, WITHOUT consuming it: the poller resets its own counters when
+    // it takes a snapshot for the log, and a UI that reads once per frame must not steal
+    // that reset. Safe to call from the present thread.
+    struct Status
+    {
+        bool        armed = false;              // Configure() has run
+        bool        frameGenerationOn = false;  // what the switch currently asks for
+        bool        slDisabled = false;         // an error took Streamline out for this session
+        bool        everQueried = false;        // slDLSSGGetState has answered at least once
+        bool        optionsAccepted = false;    // slDLSSGSetOptions(eOn) returned eOk
+        uint32_t    framesPresented = 0;        // numFramesActuallyPresented, last sample
+        uint32_t    framesPresentedPeak = 0;    // largest sample seen so far
+        uint64_t    vramBytes = 0;              // estimatedVRAMUsageInBytes
+        std::string statusText;                 // decoded DLSSGStatus bits, or "no failure bit"
+    };
+    Status GetStatus();
+
+    // The overlay's frame-generation toggle. Takes effect on the next NGX evaluate call:
+    // the per-frame options path notices the changed mode and sends eOn or eOff. Does
+    // nothing before Configure() has run.
+    void SetFrameGeneration(bool enabled) noexcept;
 
     // Called from the D3D12CreateDevice wrapper the moment slSetD3DDevice has returned eOk,
     // i.e. on the game's own thread and BEFORE the game creates its swapchain. This is the

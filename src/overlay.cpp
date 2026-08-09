@@ -3,6 +3,8 @@
 #include "globals.h"
 #include "config.h"
 #include "camera.h"
+#include "dlssg.h"
+#include "swapchain.h"
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -572,6 +574,82 @@ namespace Overlay
             Hint("(next game start)");
             FeatureCheckbox("Developer Console", Config::EnableConsole);
             Hint("(requires restart)");
+
+            ImGui::SeparatorText("DLSS Frame Generation");
+
+            // Deliberately mostly read-out, not settings. Everything that brings the DLSS-G
+            // pipeline up - the diagnostics master switch, the graphics redirection, the
+            // Streamline probe - is consumed once during startup, long before this window can
+            // exist. Offering checkboxes for those would offer controls that do nothing.
+            // What the overlay CAN do is the one switch the per-frame path re-reads, and
+            // showing the four numbers that say whether frame generation actually runs.
+            {
+                const DlssG::Status fg = DlssG::GetStatus();
+                const SwapChainFix::Status sc = SwapChainFix::GetStatus();
+
+                if (!fg.armed) {
+                    ImGui::TextColored(HintGray,
+                        "Not armed. [Diagnostics] Enabled, StreamlineProbe, ObserveGraphicsInit and");
+                    ImGui::TextColored(HintGray,
+                        "RedirectGraphicsInit must all be true in the INI, then restart the game.");
+                }
+                else if (fg.slDisabled) {
+                    ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.45f, 1.0f),
+                        "Streamline was switched off for this session after an error. See the diag log.");
+                }
+                else {
+                    bool enabled = fg.frameGenerationOn;
+                    if (ImGui::Checkbox("Frame Generation", &enabled))
+                        DlssG::SetFrameGeneration(enabled);
+                    Hint("applies on the next frame");
+
+                    ImGui::TextColored(HintGray, "Requires NVIDIA DLSS selected in the game's graphics settings.");
+
+                    // The number the whole port turns on: anything above 1 means a generated
+                    // frame was actually presented.
+                    if (!fg.everQueried) {
+                        ImGui::TextColored(HintGray, "Frames presented: waiting for the first DLSS-G state query.");
+                    }
+                    else {
+                        const bool generating = fg.framesPresentedPeak > 1;
+                        ImGui::TextColored(generating ? ActiveGreen : HintGray,
+                            "Frames presented: %u (peak %u)%s", fg.framesPresented, fg.framesPresentedPeak,
+                            generating ? "  - generating" : "  - nothing generated yet");
+                        ImGui::TextColored(HintGray, "VRAM estimate: %llu MB",
+                            static_cast<unsigned long long>(fg.vramBytes / (1024ull * 1024ull)));
+                        ImGui::TextWrapped("Status: %s", fg.statusText.c_str());
+                    }
+
+                    if (!fg.optionsAccepted && enabled)
+                        ImGui::TextColored(HintGray, "slDLSSGSetOptions(eOn) has not been accepted yet.");
+                }
+
+                if (sc.armed && ImGui::CollapsingHeader("Swapchain")) {
+                    if (!sc.factoryHooked) {
+                        ImGui::TextColored(HintGray, "The DXGI factory was never hooked - no swapchain was seen.");
+                    }
+                    else {
+                        // DLSS-G needs three back buffers. This line is the one the port
+                        // stopped on, which is why it shows both numbers side by side.
+                        const bool enough = sc.actualBuffers >= 3;
+                        ImGui::TextColored(sc.actualBuffers == 0 ? HintGray : (enough ? ActiveGreen : ImVec4(0.95f, 0.55f, 0.45f, 1.0f)),
+                            "Back buffers: game asked for %u, swapchain reports %u (minimum forced: %s)",
+                            sc.requestedByGame, sc.actualBuffers,
+                            sc.minBackBuffers == 0 ? "off" : std::to_string(sc.minBackBuffers).c_str());
+
+                        if (!sc.swapChainHooked) {
+                            ImGui::TextColored(HintGray, "No swapchain has been created through the hooked factory yet.");
+                        }
+                        else {
+                            ImGui::TextColored(HintGray, "GetCurrentBackBufferIndex per frame: %s",
+                                !sc.isVersion3      ? "no - the swapchain is not an IDXGISwapChain3"
+                                : sc.callBackBufferIndex ? "yes" : "off in the INI");
+                            ImGui::TextColored(HintGray, "Presents through the hook: %llu",
+                                static_cast<unsigned long long>(sc.presentCount));
+                        }
+                    }
+                }
+            }
 
             ImGui::SeparatorText("Camera");
 

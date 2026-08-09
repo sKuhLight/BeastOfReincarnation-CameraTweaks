@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <string_view>
 
@@ -77,4 +78,21 @@ namespace SwapChainFix
     // game's own thread, before that pointer reaches the game. Never throws; a failure
     // to hook leaves the object exactly as it was.
     void OnFactoryCreated(void* factory) noexcept;
+
+    // What the overlay shows. The answer to the question the port stopped on is
+    // `actualBuffers`: what the swapchain reports after the correction, next to
+    // `requestedByGame`, which is what the game asked for before we touched it.
+    struct Status
+    {
+        bool     armed = false;
+        bool     factoryHooked = false;
+        bool     swapChainHooked = false;
+        bool     isVersion3 = false;        // whether GetCurrentBackBufferIndex may be called
+        bool     callBackBufferIndex = false;
+        unsigned minBackBuffers = 0;        // the configured minimum, 0 = correction off
+        unsigned requestedByGame = 0;       // BufferCount in the game's own description
+        unsigned actualBuffers = 0;         // what the created swapchain reports
+        uint64_t presentCount = 0;
+    };
+    Status GetStatus();
 }
