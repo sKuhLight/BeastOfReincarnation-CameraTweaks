@@ -1499,3 +1499,97 @@ Testbedingung wie immer: DLSS im Menü wählen, Spielfenster im **Vordergrund** 
    (dann die OptionsEveryFrame-Implementierung prüfen).
 5. Falls es generiert, aber ruckelt: Simulation-Marker (0/1) am Render-Beginn nachrüsten —
    NativeDLSSG-Präzedenzfall, bewusst noch NICHT eingebaut (eine Variable weniger).
+
+---
+
+## Addendum 21: ES GENERIERT — der erste erfolgreiche Lauf, zwei Korrekturen und ein offener Pacer
+
+Lauf vom 2026-08-09, 12:20–12:23, mit dem Addendum-20-Build. Log archiviert als
+`docs/logs/first-generation-run-2026-08-09-1220.diag.log.gz`.
+
+**DLSS Frame Generation läuft zum ersten Mal in diesem Port:**
+
+```
++21,0 s  dlfgPresent.cpp:1030[presentCommon] DLSS-G interpolation state changed
+         from disabled to enabled (mode=sl::DLSSGMode::eOn, numFramesToGenerate=1)
++21,0 s  swapChainData.cpp:471[throttleFlipQueue] SetMaximumFrameLatency changed from 1 to 2
+```
+
+`numFramesActuallyPresented` steht ab da konstant auf **2** (ein echter + ein generierter
+Frame pro Present — so liest sich der Zähler im 2x-Modus wirklich, nicht als
+Intervallsumme), das FPS-Overlay zeigt ~das Doppelte der real gerenderten Rate, Latenz
+laut Nutzer 20–25 ms mit FG gegen 9–12 ms ohne — der normale FG-Aufpreis. Der Overlay-
+Toggle funktioniert in beide Richtungen: bei +62,6 s kam sauber
+`interpolation state changed from enabled to disabled`, `SetMaximumFrameLatency 2 -> 1`,
+Zähler zurück auf 1. Keine einzige `Repeated slDLSSGSetOptions()`-Warnung — das
+Optionen-pro-Frame-Muster ist korrekt implementiert.
+
+**Womit es generiert, ist genauso aufschlussreich:** `SlNoOta` hat gegriffen (kein
+`Searching for OTA'd plugins`, `getNGXFeatureRequirements` kommt von commonEntry.cpp:999,
+also vom 2.12-Build) — und trotzdem meldet NGX weiter `Multi-frame not supported … NGX
+feature supports 1`, die native Kette hat weiter **2 Puffer**. Damit ist zweierlei belegt:
+
+1. Die Kausalkette aus Addendum 20.2 („OTA-2.11-sl.common ist schuld an supports 1") ist
+   **widerlegt** — die Antwort bleibt auch mit reinem 2.12-Stack „1". Der Unterschied zur
+   Referenz (supports 5) liegt woanders, vermutlich in der NGX-Identität (applicationId
+   0x0F71CA1E vs. unsere projectId/eUnreal-Identität). Für den Port ist das egal, siehe 2.
+2. **FG generiert mit `buffers 2`** — der endgültige, im Betrieb bestätigte Beweis für
+   Addendum 20.1: die native Puffer-Anzahl war nie das Gate. Die 2-vs-6-Spur, die die
+   halbe Untersuchung geleitet hat, war durchgehend ein reines Symptom.
+
+Was den Unterschied tatsächlich gemacht hat (die Addendum-20-Änderungen liefen als Paket;
+die Einzelattribution stünde noch aus, ist aber müßig): `OptionsEveryFrame` und/oder
+`PresentMarkers` — exakt die beiden Kandidaten aus der Disassembly.
+
+### 21.1 Korrektur: der FG-VERDICT bewertete den Erfolg als Fehlschlag
+
+Die Verdict-Zeile meldete „NOT generating", während nachweislich generiert wurde, aus zwei
+falschen Annahmen: sie verlangte `estimatedVRAMUsageInBytes > 0` (das Feld bleibt ohne
+`eRequestVRAMEstimate` per Design 0, das Flag ist seit Addendum 20 aus) und sie erwartete
+einen „dreistelligen" Präsentationszähler (im 2x-Modus ist 2 der Erfolgswert). Beides
+korrigiert: `presentedPeak >= 2` ist jetzt das Kriterium, VRAM nur noch informativ.
+
+### 21.2 Korrektur: Reflex hing am FG-Schalter
+
+Nutzerbeobachtung nach dem FG-Off-Toggle: Latenz gut, aber gefühlt „Reflex aus". Stimmt —
+`ReflexBeginFrame`/`ReflexEndFrame` und der Present-Marker-Stash waren auf
+`frameGenerationRequested` gegatet. Solange FG nie generierte, fiel das nicht auf (Enable
+stand immer auf true); mit funktionierendem Toggle nahm „FG aus" plötzlich
+`slReflexSleep` und alle PCL-Marker mit. **Entkoppelt:** Reflex/PCL läuft jetzt immer,
+wenn `EnableReflex = true` und der NGX-Pfad Frames liefert — unabhängig vom FG-Zustand.
+Das stellt auch den Zustand wieder her, aus dem die alten „mit Mod flüssiger als
+ohne"-Messungen stammten (70–85 fps): die hatten Enable=true ohne Generierung, also
+Reflex aktiv.
+
+### 21.3 Offen: ein Pacer bei ~46 fps nach dem ersten FG-Engagement
+
+Die auffälligste Beobachtung des Laufs: Die **real gerenderte** Rate (unser eigener
+Zähler im NGX-Detour, von SL unabhängig) lief nach dem FG-Start bei 67–83 fps, fiel im
+Fenster +36–46 s (Overlay offen, Spiel per FreezeOnF12 eingefroren) und steht danach
+**brettflach bei 46,1 ± 0,3 fps** — mit FG an (präsentiert ~92) UND nach dem
+FG-Off-Toggle (präsentiert = gerendert = 46). Frame-zu-Frame-Abstände 14–30 ms, über
+Minuten ohne Drift: das ist ein Pacer, keine GPU-Last. Verdächtige, in dieser Reihenfolge:
+
+1. **Reflex ohne Sleep:** ab dem FG-Off-Toggle stand der Treiber weiter auf eLowLatency,
+   aber unsere `slReflexSleep`-Aufrufe stoppten (das Gating aus 21.2). Ein Low-Latency-
+   Modus, dessen Sleep nie gerufen wird, kann treiberseitig genau so ein Pacing
+   hinterlassen. Durch die Entkopplung in 21.2 ab dem nächsten Build behoben — **erst
+   neu messen, dann weiterspekulieren.**
+2. **Flip Metering:** `setFlipConfig`-Aktivität auch nach dem FG-Off (`FC feedback: 1`
+   bei +84 s, `Achieved 'good' FC feedback state` bei +155 s). dlfg konfiguriert das
+   Treiber-Flip-Pacing und gibt es beim Deaktivieren möglicherweise nicht vollständig
+   frei — dazu passt die Guide-Aussage, Swapchains sollten beim FG-Umschalten neu erzeugt
+   werden.
+3. Das Plateau begann im Overlay-Fenster — ein Nebeneffekt des F12-Freezes
+   (Slomo-Layer) ist nicht ausgeschlossen.
+
+Messplan (je ein Start): (a) neuer Build, FG an, Toggle aus → bleibt die Rate frei, war
+es das Sleep-Gating (Verdächtiger 1, erledigt). (b) Falls weiter 46: kompletter Lauf ohne
+FG (`Enable = false` von Anfang an, nie einschalten) → frei = Verdächtiger 2 (dlfg-
+Zustand nach erstem Engagement), auch 46 = Verdächtiger liegt vor dem FG-Start.
+
+### 21.4 Latenz-Einordnung (keine Baustelle)
+
+9–12 ms ohne FG → 20–25 ms mit FG ist der erwartete Preis der Interpolation: DLSS-G hält
+den echten Frame zurück, bis der generierte dazwischengeschoben ist (~ein Frametime-Aufschlag
+plus Pacing). Reflex holt davon bereits das Meiste zurück; weniger geht mit 2x-FG nicht.

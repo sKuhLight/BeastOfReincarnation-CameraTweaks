@@ -1300,8 +1300,11 @@ namespace DlssG
         // Reflex is off or its entry points are missing.
         void ReflexBeginFrame(sl::FrameToken& token)
         {
+            // Deliberately NOT gated on frameGenerationRequested (changed after the first
+            // successful FG run): Reflex is a feature of its own, and the smoother feel of
+            // the mod without frame generation comes exactly from this per-frame path. The
+            // old gate meant the overlay's FG-off toggle silently took Reflex down with it.
             if (!reflexRequested.load(std::memory_order_relaxed)) return;
-            if (!frameGenerationRequested.load(std::memory_order_relaxed)) return;
 
             ApplyReflexOptions();
             LogReflexGaps();
@@ -1317,7 +1320,6 @@ namespace DlssG
         void ReflexEndFrame(sl::FrameToken& token)
         {
             if (!reflexRequested.load(std::memory_order_relaxed)) return;
-            if (!frameGenerationRequested.load(std::memory_order_relaxed)) return;
             if (Sl.PclSetMarker) Sl.PclSetMarker(sl::PCLMarker::eRenderSubmitEnd, token);
         }
 
@@ -1416,33 +1418,30 @@ namespace DlssG
 
             verdictWritten = true;
 
-            // numFramesActuallyPresented counts the frames DLSS-G's own present path pushed
-            // out since the previous slDLSSGGetState call. With generation running and a
-            // two-second poll interval that is a three-digit number; without it, it stays at
-            // 0 or 1 because the DLSS-G present path is not the one presenting.
+            // Corrected after the first successful FG run (Addendum 21): in 2x mode
+            // numFramesActuallyPresented reads as 2 per query - one real plus one generated
+            // frame per present cycle - NOT as a per-interval sum. 2 IS generation. The old
+            // verdict additionally demanded VRAM > 0 and called a working run "NOT
+            // generating"; the estimate is only filled with [DLSSG] RequestVramEstimate and
+            // its absence is by design.
             const bool presenting  = maxPresentedCount >= 2;
             const bool vramClaimed = maxVramBytes > 0;
 
-            if (presenting && vramClaimed) {
-                LogDlssg(std::format("FG VERDICT: generating - DLSS-G presented up to {} frames per {} ms sample "
-                                     "and claims {} MB of VRAM. Frame generation is live.",
-                    maxPresentedCount, StateSampleIntervalMs, maxVramBytes / (1024 * 1024)));
+            if (presenting) {
+                LogDlssg(std::format("FG VERDICT: generating - numFramesActuallyPresented reached {} per query "
+                                     "(2 = one real + one generated frame per present, i.e. 2x mode).{} Cross-check: "
+                                     "the FPS overlay should show roughly double the \"real rendered frames/s\" line.",
+                    maxPresentedCount,
+                    vramClaimed
+                        ? std::format(" DLSS-G claims {} MB of VRAM.", maxVramBytes / (1024 * 1024))
+                        : " The VRAM estimate is 0 because [DLSSG] RequestVramEstimate is off - by design, not a "
+                          "failure."));
                 return;
             }
 
-            std::string reason;
-            if (!presenting && !vramClaimed)
-                reason = std::format("DLSS-G presented at most {} frame(s) per {} ms sample and reports 0 bytes of "
-                                     "VRAM - its present path is not running at all",
-                    maxPresentedCount, StateSampleIntervalMs);
-            else if (!presenting)
-                reason = std::format("DLSS-G has allocated {} MB but presented at most {} frame(s) per {} ms sample - "
-                                     "the machinery is up, the present path is not producing frames",
-                    maxVramBytes / (1024 * 1024), maxPresentedCount, StateSampleIntervalMs);
-            else
-                reason = std::format("DLSS-G presented up to {} frames per sample but reports 0 bytes of VRAM - "
-                                     "either eRequestVRAMEstimate was rejected or the numbers disagree",
-                    maxPresentedCount);
+            std::string reason = std::format(
+                "numFramesActuallyPresented stayed at {} (a generating 2x run reads 2 = one real + one generated "
+                "frame per present)", maxPresentedCount);
 
             if (lastStatusBits != 0)
                 reason += std::format("; last status was {}", DescribeDlssgStatus(static_cast<sl::DLSSGStatus>(lastStatusBits)));
@@ -2096,9 +2095,10 @@ namespace DlssG
             // OptiScaler's working backend uses, and the marker pair the DLSS-G guide calls
             // required ("provide correct frame indices matching those in common constants").
             // Same token as the tags and constants below, which is exactly that matching.
+            // NOT gated on frameGenerationRequested (Addendum 21): the markers and the sleep
+            // are Reflex infrastructure and keep running when FG is toggled off.
             if (presentMarkersRequested.load(std::memory_order_relaxed)
                 && reflexRequested.load(std::memory_order_relaxed)
-                && frameGenerationRequested.load(std::memory_order_relaxed)
                 && EnsureFeatureFunctions() && Sl.PclSetMarker) {
                 Sl.PclSetMarker(sl::PCLMarker::ePresentStart, *token);
                 pendingPresentToken.store(token, std::memory_order_release);
@@ -2353,8 +2353,10 @@ namespace DlssG
 
         LogDlssg(std::format("[DLSSG] EnableReflex = {}. {}", settings.enableReflex ? "true" : "false",
             settings.enableReflex
-                ? "Reflex options are applied once and slReflexSleep + the render-submit PCL markers run per frame "
-                  "(only while Enable = true). The exact placement and the deliberate gaps are logged on the first frame."
+                ? "Reflex options are applied once and slReflexSleep + the PCL markers run per frame, INDEPENDENT of "
+                  "the frame-generation switch (changed in Addendum 21: the old coupling meant the overlay's FG-off "
+                  "toggle silently took Reflex down with it). The exact placement and the deliberate gaps are logged "
+                  "on the first frame."
                 : "No slReflexSetOptions / slReflexSleep / slPCLSetMarker call is made at all. DLSS-G may then report "
                   "eFailReflexNotDetectedAtRuntime."));
 

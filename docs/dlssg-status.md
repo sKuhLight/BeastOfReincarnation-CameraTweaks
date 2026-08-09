@@ -1,8 +1,19 @@
-# DLSS-G-Port — Stand 2026-08-09 (nach Addendum 20)
+# DLSS-G-Port — Stand 2026-08-09 (nach Addendum 21)
 
-Kurzfassung. Die ausführliche Beweisführung steht in `windgk_dlssg_investigation.md`;
-der aktuelle Stand ist **Addendum 20** (Mechanismus per Disassembly aufgeklärt, Fix
-gebaut und deployt, **Testlauf steht aus**). Addenda 7–19 sind die Sitzung davor.
+**DLSS Frame Generation LÄUFT.** Erster erfolgreicher Lauf 12:20 Uhr
+(`interpolation state changed from disabled to enabled`, Präsentationszähler 2 = 2x,
+Overlay-Toggle in beide Richtungen sauber; Log archiviert unter
+`docs/logs/first-generation-run-2026-08-09-1220.diag.log.gz`). Die ausführliche
+Beweisführung steht in `windgk_dlssg_investigation.md`: **Addendum 20** ist die
+Mechanismus-Aufklärung (Disassembly + Referenzen), **Addendum 21** der Erfolgslauf mit
+zwei Nachkorrekturen (Reflex vom FG-Schalter entkoppelt, FG-VERDICT-Logik repariert)
+und einer offenen Frage (~46-fps-Pacer nach dem ersten FG-Engagement, Messplan dort).
+
+Wichtige Korrektur aus dem Erfolgslauf: Es generiert **mit `buffers 2`** und mit
+`NGX feature supports 1` — der In-Betrieb-Beweis, dass die Puffer-Spur ein reines
+Symptom war. Die OTA-Erklärung für „supports 1" (Addendum 20.2) ist widerlegt: auch mit
+reinem 2.12-Stack bleibt die Antwort 1; der Unterschied zur Referenz liegt vermutlich in
+der NGX-Identität und ist funktional bedeutungslos.
 
 ## Das Ergebnis von Addendum 20 in drei Sätzen
 
@@ -36,19 +47,21 @@ Alle Schalter in `[DLSSG]`, Defaults = Referenzverhalten:
 Ohne Schalter: `slReflexSetOptions(eOff)` einmal direkt nach `slSetD3DDevice`
 (OptiScaler-Muster).
 
-## Der nächste Lauf — Checkliste (Details: Addendum 20.7)
+## Der nächste Lauf — der ~46-fps-Pacer (Details: Addendum 21.3)
 
-Testbedingung: DLSS im Menü wählen, Spielfenster im **Vordergrund** lassen (verstecktes
-Gate: `shouldInterpolate` prüft das Vordergrundfenster — still!), ~60 s weiterspielen.
+Im Erfolgslauf stand die real gerenderte Rate ab ~+46 s brettflach bei 46,1 ± 0,3 fps —
+mit FG (präsentiert ~92) UND nach dem FG-Off-Toggle (präsentiert 46). Das ist ein Pacer,
+keine GPU-Last. Messplan, je ein Start:
 
-1. OTA aus? → `eLoadDownloadedPlugins flag not passed`, kein `Searching for OTA'd plugins`.
-2. Capability? → `Multi-frame supported, max generated frames N` (dann `buffers 6`) oder
-   die Warnzeile (dann `buffers 2`). **Beides unkritisch für die Generierung.**
-3. **Die Antwort:** `interpolation state changed from disabled to enabled` +
-   `FRAMES PRESENTED` ≥ 2 pro Sample. `options` muss in der [BoR][NGX]-Zeile mit `tagged`
-   mitlaufen.
-4. `Repeated slDLSSGSetOptions() call for the frame` → Doppelsendung, Implementierung prüfen.
-5. Generiert, aber ruckelig → Simulation-Marker nachrüsten (bewusst noch nicht drin).
+1. **Neuer Build (Reflex entkoppelt), FG an, dann per Overlay aus:** bleibt die Rate
+   frei (~70+), war es das alte Sleep-Gating — erledigt, nichts weiter zu tun.
+2. **Falls weiter ~46:** kompletter Lauf mit `Enable = false` von Anfang an (nie
+   einschalten). Frei → dlfg-Zustand nach erstem FG-Engagement (Flip Metering,
+   Verdächtiger 2). Auch 46 → der Pacer liegt vor dem FG-Start (Overlay-Freeze o. ä.).
+
+Weiter gültig: Spielfenster im **Vordergrund** lassen (stilles `shouldInterpolate`-Gate);
+`Repeated slDLSSGSetOptions() call for the frame` im Log wäre eine Doppelsendung; falls
+FG ruckelt, sind Simulation-Marker der nächste Hebel (bewusst noch nicht eingebaut).
 
 ## Widerlegte Hypothesen
 
@@ -76,10 +89,12 @@ statischen Analyse (Addendum 20):
 
 ## Was funktioniert und nicht kaputtgehen darf
 
-- **Reflex** (`eLowLatency` + `slReflexSleep` pro Frame, `SetMaximumFrameLatency` = 1) —
-  spürbarer Gewinn auch ohne FG. Der Sleep sitzt mit `PresentMarkers = true` jetzt NACH
-  dem Present (Referenz-Platzierung); bei Problemen `PresentMarkers = false` stellt die
-  alte Platzierung wieder her.
+- **DLSS Frame Generation (2x)** — seit dem 12:20-Lauf. Latenz ~20–25 ms mit FG gegen
+  ~9–12 ms ohne ist der normale Interpolationspreis (Addendum 21.4).
+- **Reflex** (`eLowLatency` + `slReflexSleep` pro Frame) — spürbarer Gewinn auch ohne FG.
+  Seit Addendum 21 **unabhängig vom FG-Schalter**; vorher nahm der FG-Off-Toggle Reflex
+  still mit. Der Sleep sitzt mit `PresentMarkers = true` NACH dem Present
+  (Referenz-Platzierung); `PresentMarkers = false` stellt die alte Platzierung wieder her.
 - Kamera-Profile, HUD-/Ultrawide-Fixes, F12-Overlay.
 - Die DLSS-G-Kette bleibt komplett hinter `[Diagnostics]`- und `[DLSSG]`-Schaltern
   fail-closed.
