@@ -984,3 +984,51 @@ gefiltert wurde.
 sondern der Referenzlauf: OptiScaler mit `FGInput=upscaler` und `FGOutput=dlssg` auf
 demselben Spiel, Streamline-Log bei gleicher Ausführlichkeit, und die beiden Sitzungen
 nebeneinander.
+
+---
+
+## Addendum 12: Streamline hatte gar kein Device — der Agility-SDK-Pfad
+
+Lauf vom 2026-08-09, 09:20. Das Overlay zeigte etwas, das in keinem Log vorher aufgefallen
+war: „Frames presented: waiting for the first DLSS-G state query" bei gleichzeitig 21030
+Presents durch unseren Hook. Also lief alles — nur die DLSS-G-Zustandsabfrage nie.
+
+Die Zusammenfassung von GfxInit sagt es in einer Zeile:
+
+```
+redirection state: armed = yes, disabled = no, Streamline ready = yes, device handed to SL = no.
+```
+
+Und Streamline selbst, ab der Swapchain-Erstellung einmal pro Frame:
+
+```
+ERROR pluginManager.cpp:1331[initializePlugins] D3D or VK API hook is activated without
+device being created, did you forget to call `slSetD3DDevice` ...?
+```
+
+**Ursache:** `D3D12CreateDevice` kommt im ganzen Log **null Mal** vor. Die 60-Sekunden-Liste
+der abgefangenen Aufrufe enthält aus `d3d12.dll` nur `D3D12GetInterface` und
+`D3D12SerializeVersionedRootSignature`. `D3D12GetInterface` ist der **Agility-SDK**-Einstieg
+— passend zum `D3D12`-Unterordner im Spielverzeichnis: das Device entsteht über
+`ID3D12DeviceFactory`, nicht über den schlichten Export, den gfxinit umleitet. `d3d12.dll`
+ist außerdem ein Delay-Import, es gibt also auch keinen statischen IAT-Eintrag zum Haken.
+
+Ohne Device initialisiert Streamline **keines** seiner Plugins. Alles danach — Tags,
+Konstanten, Optionen — geht in eine Runtime, die nicht handeln kann, und zwar lautlos:
+unsere eigenen Aufrufe liefern weiterhin `eOk`.
+
+Das erklärt rückblickend nicht alle früheren Läufe — dort war `slSetD3DDevice` erfolgreich
+(die EARLY-`slDLSSGSetOptions` bei +5,2 s belegt es). Der Build wechselt den Device-Pfad
+also offenbar; umso wichtiger ist eine Lösung, die von beiden Wegen unabhängig ist.
+
+**Korrektur.** Die Swapchain-Erstellung ist die eine Stelle, an der das Device erreichbar
+ist, egal wie es entstanden ist: eine D3D12-Swapchain wird **aus der Command-Queue**
+erzeugt, und eine Queue kennt ihr Device. Unser Factory-Detour übergibt es jetzt dort per
+`slSetD3DDevice`, bevor der Aufruf weitergereicht wird — also noch rechtzeitig, damit
+Streamline seine Proxy-Swapchain mit angehängter Frame Generation baut. `gfxinit` behält
+seinen Weg; wer zuerst kommt, gewinnt, der zweite sieht `Streamline::Device()` bereits
+gesetzt und tut nichts.
+
+Zusätzlich meldet das Overlay diesen Zustand jetzt selbst: „Streamline has NO device —
+frame generation cannot start." Er war bisher nur im Log sichtbar, und auch dort nur, wenn
+man nach der richtigen Zeile gesucht hat.

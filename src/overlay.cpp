@@ -587,6 +587,14 @@ namespace Overlay
                 const DlssG::Status fg = DlssG::GetStatus();
                 const SwapChainFix::Status sc = SwapChainFix::GetStatus();
 
+                // First, because without it nothing below can work and every call still
+                // reports success: Streamline initialises none of its plugins until it has
+                // been given a device.
+                if (sc.armed && !sc.deviceHandedToSl) {
+                    ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.45f, 1.0f),
+                        "Streamline has NO device - frame generation cannot start.");
+                }
+
                 if (!fg.armed) {
                     ImGui::TextColored(HintGray,
                         "Not armed. [Diagnostics] Enabled, StreamlineProbe, ObserveGraphicsInit and");

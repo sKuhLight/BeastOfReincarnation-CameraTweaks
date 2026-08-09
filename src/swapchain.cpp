@@ -2,11 +2,13 @@
 #include "globals.h"
 #include "swapchain.h"
 #include "dlssg.h"
+#include "streamline.h"
 
 // Like gfxinit.cpp, the Direct3D headers stay inside this translation unit and nothing
 // links against dxgi.lib: every call goes through a vtable of an object we were handed,
 // so the ASI gains no new static import.
 #include <dxgi1_6.h>
+#include <d3d12.h>
 
 namespace SwapChainFix
 {
@@ -324,6 +326,76 @@ namespace SwapChainFix
         }
 
         //
+        // ------------------------------------------------- the device Streamline never got
+        //
+        // gfxinit hands the game's device to Streamline from its D3D12CreateDevice wrapper.
+        // This build does not always go through that function: its d3d12.dll is a DELAY
+        // import and the loader detour recorded the game asking only for D3D12GetInterface
+        // and D3D12SerializeVersionedRootSignature - the Agility SDK route, which creates the
+        // device through ID3D12DeviceFactory instead of the plain export. On such a run
+        // nothing ever calls slSetD3DDevice, and Streamline says so once per frame:
+        //
+        //   "D3D or VK API hook is activated without device being created, did you forget to
+        //    call slSetD3DDevice ...?"
+        //
+        // Its plugins then never initialise, and every later step - tags, constants, options -
+        // is submitted into a runtime that has no device. That is silent: our own calls still
+        // return eOk, and DLSS-G simply never starts.
+        //
+        // Swapchain creation is the one place where the device is reachable no matter how it
+        // was made: a D3D12 swapchain is created FROM THE COMMAND QUEUE, and a queue knows its
+        // device. This runs before the call is forwarded, so Streamline still has it in time
+        // to build its proxy swapchain with frame generation attached.
+        //
+        void EnsureStreamlineDevice(IUnknown* deviceOrQueue)
+        {
+            if (!deviceOrQueue)          return;
+            if (Streamline::Device())    return;   // gfxinit already handed one over
+
+            ID3D12Device* device = nullptr;
+
+            ID3D12CommandQueue* queue = nullptr;
+            if (SUCCEEDED(deviceOrQueue->QueryInterface(IID_PPV_ARGS(&queue))) && queue) {
+                queue->GetDevice(IID_PPV_ARGS(&device));
+                queue->Release();
+            }
+            else {
+                // D3D11 and older D3D12 paths pass the device itself.
+                deviceOrQueue->QueryInterface(IID_PPV_ARGS(&device));
+            }
+
+            if (!device) {
+                Log("the swapchain is not being created from a D3D12 command queue or device; "
+                    "Streamline cannot be given a device here.");
+                return;
+            }
+
+            int code = 0;
+            const char* name = "";
+            const bool called = Streamline::SetD3DDevice(device, code, name);
+            device->Release();
+
+            if (!called) {
+                Log("slSetD3DDevice is unavailable (Streamline not initialised, or the export is missing).");
+                return;
+            }
+            if (code != 0) {
+                Log(std::format("slSetD3DDevice returned {} ({}) - Streamline did not accept the device taken "
+                                "from the swapchain's command queue.", code, name));
+                return;
+            }
+
+            Log(std::format("slSetD3DDevice returned {} ({}) - the device was handed over HERE, from swapchain "
+                            "creation. gfxinit's D3D12CreateDevice wrapper never saw it: this build creates its "
+                            "device through the Agility SDK (D3D12GetInterface), not the plain export.", code, name));
+
+            // Same hand-over gfxinit does after its own slSetD3DDevice: this is the last
+            // window in which switching DLSS-G on can still influence how Streamline builds
+            // the swapchain that is about to be created one line below.
+            DlssG::OnStreamlineDeviceSet();
+        }
+
+        //
         // -------------------------------------------------------------- factory detours
         //
 
@@ -346,6 +418,8 @@ namespace SwapChainFix
                 RequestedByGame.store(local.BufferCount, std::memory_order_relaxed);
                 RaiseBufferCount(local.BufferCount, local.SwapEffect, "CreateSwapChain");
             }
+
+            EnsureStreamlineDevice(device);
 
             const HRESULT hr = Factory.createSwapChain.original<CreateSwapChainFn>()(
                 self, device, forwarded, swapchain);
@@ -383,6 +457,8 @@ namespace SwapChainFix
                 RequestedByGame.store(local.BufferCount, std::memory_order_relaxed);
                 RaiseBufferCount(local.BufferCount, local.SwapEffect, "CreateSwapChainForHwnd");
             }
+
+            EnsureStreamlineDevice(device);
 
             const HRESULT hr = Factory.createSwapChainForHwnd.original<CreateSwapChainForHwndFn>()(
                 self, device, hwnd, forwarded, fullscreenDesc, restrictToOutput, swapchain);
@@ -427,6 +503,7 @@ namespace SwapChainFix
         status.swapChainHooked     = SwapChainHooked.load(std::memory_order_relaxed);
         status.isVersion3          = SwapChainIsVersion3.load(std::memory_order_relaxed);
         status.callBackBufferIndex = CallBackBufferIndex.load(std::memory_order_relaxed);
+        status.deviceHandedToSl    = Streamline::Device() != nullptr;
         status.requestedByGame     = RequestedByGame.load(std::memory_order_relaxed);
         status.actualBuffers       = ActualBuffers.load(std::memory_order_relaxed);
         status.presentCount        = PresentCount.load(std::memory_order_relaxed);

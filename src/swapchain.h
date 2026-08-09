@@ -89,6 +89,10 @@ namespace SwapChainFix
         bool     swapChainHooked = false;
         bool     isVersion3 = false;        // whether GetCurrentBackBufferIndex may be called
         bool     callBackBufferIndex = false;
+        // Whether Streamline has a device at all. Without it none of its plugins initialise
+        // and every later call is submitted into a runtime that cannot act on it - silently,
+        // because our own calls still return eOk.
+        bool     deviceHandedToSl = false;
         unsigned minBackBuffers = 0;        // the configured minimum, 0 = correction off
         unsigned requestedByGame = 0;       // BufferCount in the game's own description
         unsigned actualBuffers = 0;         // what the created swapchain reports
