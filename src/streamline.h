@@ -73,6 +73,17 @@ namespace Streamline
     // Otherwise resultCode is the numeric sl::Result and resultName its enumerator name.
     bool SetD3DDevice(void* device, int& resultCode, const char*& resultName);
 
+    // Turns a REAL DXGI object into a Streamline proxy in place: *object is replaced by SL's
+    // wrapper. This is the route the reference run takes (docs, Addendum 14) - the game gets
+    // the genuine factory and it is upgraded afterwards, instead of being handed the proxy
+    // straight out of the interposer. Streamline logs "Upgrading IDXGIFactory to use SL
+    // proxy" when it happens; that line never appeared on the interposer route, and the
+    // swapchain Streamline then built was not expanded for frame generation.
+    //
+    // Returns false when SL is not initialised or does not export slUpgradeInterface, in
+    // which case resultCode/resultName are untouched and *object is unchanged.
+    bool UpgradeInterface(void** object, int& resultCode, const char*& resultName);
+
     // The ID3D12Device that was handed to Streamline, or nullptr. Typed as void* for the
     // same reason as InterposerModule(); the following port steps need it.
     void* Device();

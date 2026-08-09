@@ -2440,8 +2440,28 @@ namespace Diagnostics
             // device roughly 1.5 s into the process while slInit alone costs about 2 s, so
             // arming after the init would always arm too late. The initialisation is lazy
             // instead: the first redirected call performs it synchronously.
-            if (Config::DiagRedirectGraphicsInit)
+            if (Config::DiagRedirectGraphicsInit) {
+                // Before arming: the mode decides which entry point the very first factory
+                // call is forwarded to, and that call can arrive within milliseconds.
+                std::string factoryMode = Config::DlssgFactoryMode.Get();
+                std::transform(factoryMode.begin(), factoryMode.end(), factoryMode.begin(), ::tolower);
+
+                const bool upgrade = factoryMode != "interpose";
+                if (factoryMode != "interpose" && factoryMode != "upgrade") {
+                    Emit(TagGfxInit, std::format("[DLSSG] FactoryMode = \"{}\" is not a known value; falling back to "
+                                                 "\"upgrade\".", Config::DlssgFactoryMode.Get()));
+                }
+
+                Emit(TagGfxInit, upgrade
+                    ? "[DLSSG] FactoryMode = upgrade: the game gets the REAL dxgi.dll factory and it is upgraded in "
+                      "place with slUpgradeInterface. This is the route the reference run takes - the one on which "
+                      "Streamline expands the swapchain for frame generation."
+                    : "[DLSSG] FactoryMode = interpose: the game gets sl.interposer.dll's factory directly. The old "
+                      "route; Streamline did not expand the swapchain on it.");
+
+                GfxInit::SetFactoryUpgradeMode(upgrade);
                 GfxInit::ArmRedirection(GfxInitSink);
+            }
 
             if (Config::DiagDumpPESections)
                 DumpPESections();

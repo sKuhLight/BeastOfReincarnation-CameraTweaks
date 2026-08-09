@@ -41,4 +41,14 @@ namespace GfxInit
     // (Streamline::Probe must have run successfully first). Without either it logs the
     // reason and stays off.
     void ArmRedirection(const LogSink& log);
+
+    // [DLSSG] FactoryMode. Must be called before ArmRedirection.
+    //   false (default) - "interpose": CreateDXGIFactory* is forwarded to sl.interposer.dll
+    //                     and the game receives Streamline's proxy directly.
+    //   true            - "upgrade": the call goes to the real dxgi.dll and the resulting
+    //                     factory is upgraded in place with slUpgradeInterface. This is the
+    //                     route the reference run takes; on it Streamline expands the
+    //                     swapchain for frame generation, on the other one it does not
+    //                     (docs/windgk_dlssg_investigation.md, Addendum 14).
+    void SetFactoryUpgradeMode(bool enabled);
 }

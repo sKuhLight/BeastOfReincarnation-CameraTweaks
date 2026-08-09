@@ -69,6 +69,9 @@ namespace GfxInit
 
         std::atomic<bool> observeInstalled{ false };
         std::atomic<bool> redirectArmed{ false };
+        // [DLSSG] FactoryMode = upgrade. See UpgradeFactoryInPlace for why the two routes are
+        // not equivalent even though both end with the game holding an SL proxy factory.
+        std::atomic<bool> factoryUpgradeMode{ false };
         // The emergency brake. Set on ANY unexpected condition; once set the module degrades
         // into a pure pass-through for the rest of the process lifetime.
         std::atomic<bool> redirectDisabled{ false };
@@ -967,12 +970,86 @@ namespace GfxInit
             return hr;
         }
 
+        //
+        // FactoryMode = upgrade. The route the reference run takes (docs, Addendum 14).
+        //
+        // Both routes end with the game holding a Streamline proxy factory, and for a long
+        // time they looked equivalent. They are not. On the interposer route - the game asks
+        // for a factory and gets SL's proxy straight back - Streamline built its swapchain
+        // with TWO buffers where three were requested, and DLSS-G never attached. On the
+        // upgrade route it expands the very same request to SIX buffers, adds the
+        // frame-latency-waitable flag, clones its fake buffers and allocates its working set.
+        // Streamline announces the difference itself: "Upgrading IDXGIFactory to use SL
+        // proxy" appears only on the upgrade route.
+        //
+        // So here the game is given the REAL dxgi.dll factory and it is upgraded in place
+        // afterwards, exactly like the reference does at swapchain creation.
+        //
+        bool UpgradeFactoryInPlace(const char* name, void** ppFactory)
+        {
+            if (!ppFactory || !*ppFactory)
+                return false;
+
+            void* before = *ppFactory;
+
+            int code = 0;
+            const char* resultName = "";
+            if (!Streamline::UpgradeInterface(ppFactory, code, resultName)) {
+                Log(std::format("{}: slUpgradeInterface is unavailable (Streamline not initialised, or the export "
+                                "is missing). The game keeps the real factory and Streamline sees no swapchain.", name));
+                return false;
+            }
+
+            if (code != 0) {
+                Log(std::format("{}: slUpgradeInterface returned {} ({}) - the factory was NOT upgraded.",
+                    name, code, resultName));
+                return false;
+            }
+
+            Log(std::format("{}: slUpgradeInterface returned {} ({}). Factory 0x{:016x} -> 0x{:016x}{}. Watch for "
+                            "Streamline's own \"Upgrading IDXGIFactory to use SL proxy\" line right above this one.",
+                name, code, resultName, reinterpret_cast<uintptr_t>(before),
+                reinterpret_cast<uintptr_t>(*ppFactory),
+                before == *ppFactory ? " (same pointer - it was already a proxy)" : ""));
+            return true;
+        }
+
+        // The real dxgi.dll entry point, never the interposer. Uses the same cache slot, so a
+        // session stays on one route: the mode is read once, on the first factory call.
+        void* ResolveSystemTarget(WrapperTarget& slot, const char* name)
+        {
+            if (slot.resolved.load(std::memory_order_acquire))
+                return slot.address.load(std::memory_order_relaxed);
+
+            void* address = FromSystem(KindDxgi, name);
+            if (!address)
+                address = slot.iatOriginal.load(std::memory_order_acquire);
+
+            Log(address
+                ? std::format("wrapper {}: FactoryMode = upgrade - forwarding to the REAL dxgi.dll!{} at 0x{:016x} "
+                              "and upgrading the result afterwards.", name, name, reinterpret_cast<uintptr_t>(address))
+                : std::format("wrapper {}: FATAL - the real dxgi.dll could not provide it. The call returns E_FAIL.",
+                              name));
+
+            slot.address.store(address, std::memory_order_relaxed);
+            slot.resolved.store(true, std::memory_order_release);
+            return address;
+        }
+
         HRESULT CreateFactoryCommon(const char* name, WrapperTarget& slot, UINT flags, bool hasFlags,
                                     REFIID riid, void** ppFactory)
         {
             EnsureStreamlineReady(name);
 
-            void* raw = ResolveWrapperTarget(slot, name, KindDxgi);
+            // In upgrade mode the call must NOT go through the interposer: the whole point is
+            // that the game's factory is a genuine DXGI object first. FromSystem resolves the
+            // real dxgi.dll export; the saved IAT value is the second choice because a third
+            // party could have patched that slot.
+            const bool upgradeMode = factoryUpgradeMode.load(std::memory_order_relaxed);
+
+            void* raw = upgradeMode
+                ? ResolveSystemTarget(slot, name)
+                : ResolveWrapperTarget(slot, name, KindDxgi);
             if (!raw) {
                 DisableRedirect(std::format("{} could not be resolved at call time", name));
                 return E_FAIL;
@@ -1010,6 +1087,11 @@ namespace GfxInit
             // A factory exists, so swapchains are about to be created from it. From here on
             // the module list is worth watching.
             if (SUCCEEDED(hr) && ppFactory && *ppFactory) {
+                // Upgrade FIRST, hook second: the vtable clone below has to sit on the object
+                // the game will actually call, and slUpgradeInterface may replace the pointer.
+                if (upgradeMode)
+                    UpgradeFactoryInPlace(name, ppFactory);
+
                 // The last moment at which this pointer is still ours. Everything past the
                 // return statement happens inside Streamline, which is exactly why Addendum 6
                 // could not see the swapchain description. SwapChainFix clones the vtable of
@@ -1725,6 +1807,11 @@ namespace GfxInit
             CloseHandle(thread);
         else
             Log("WARNING: the summary thread could not be started; the call counts will not be reported.");
+    }
+
+    void SetFactoryUpgradeMode(bool enabled)
+    {
+        factoryUpgradeMode.store(enabled, std::memory_order_release);
     }
 
     void ArmRedirection(const LogSink& log)

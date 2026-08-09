@@ -253,6 +253,12 @@ namespace Config
     // OptiScaler's working DLSS-G backend uses), false = the old order from the NGX evaluate,
     // a render pass earlier. Kept as a switch so the two can be compared.
     inline Item<bool> DlssgSubmitFromPresent { "DLSSG", "SubmitFromPresent", true };
+    // How the game's DXGI factory becomes a Streamline proxy. "upgrade" lets the game create
+    // the real one and upgrades it with slUpgradeInterface (the route the reference run
+    // takes, on which Streamline expands the swapchain for frame generation); "interpose"
+    // hands the game sl.interposer.dll's factory directly (the old route, on which it does
+    // not). Anything else falls back to "upgrade" with a log line.
+    inline Item<std::string> DlssgFactoryMode { "DLSSG", "FactoryMode", "upgrade" };
     // P5. The minimum BufferCount forced onto every swapchain the redirected factory creates.
     // DLSS-G needs three back buffers to place a generated frame between two rendered ones;
     // the run that stopped the port reported a swapchain with two. 0 turns the correction off

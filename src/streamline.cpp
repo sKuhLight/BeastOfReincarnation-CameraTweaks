@@ -74,6 +74,7 @@ namespace Streamline
             PFun_slGetFeatureRequirements* GetFeatureRequirements = nullptr;
             PFun_slSetD3DDevice*           SetD3DDevice           = nullptr;
             PFun_slGetNewFrameToken*       GetNewFrameToken       = nullptr;
+            PFun_slUpgradeInterface*       UpgradeInterface       = nullptr;
         };
 
         SlApi Sl{};
@@ -94,6 +95,7 @@ namespace Streamline
             { "slGetFeatureRequirements", reinterpret_cast<void**>(&Sl.GetFeatureRequirements), "OS/driver/API requirements of a feature - CALLED by this step" },
             { "slSetD3DDevice",           reinterpret_cast<void**>(&Sl.SetD3DDevice),           "hands the D3D12 device to SL (P3) - resolved only" },
             { "slGetNewFrameToken",       reinterpret_cast<void**>(&Sl.GetNewFrameToken),       "frame token for tagging and constants (P4) - resolved only" },
+            { "slUpgradeInterface",       reinterpret_cast<void**>(&Sl.UpgradeInterface),       "turns a real DXGI object into an SL proxy in place (P6, FactoryMode = upgrade)" },
         };
 
         HMODULE interposerModule = nullptr;
@@ -994,6 +996,17 @@ namespace Streamline
     void* Device()
     {
         return deviceForSl.load(std::memory_order_acquire);
+    }
+
+    bool UpgradeInterface(void** object, int& resultCode, const char*& resultName)
+    {
+        if (!object || !*object || !Sl.UpgradeInterface || !IsInitialised())
+            return false;
+
+        const sl::Result result = Sl.UpgradeInterface(object);
+        resultCode = static_cast<int>(result);
+        resultName = ResultName(result);
+        return true;
     }
 
     void ReportDlssgRuntimeState(const LogSink& log)
