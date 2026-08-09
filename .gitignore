@@ -85,3 +85,5 @@ build/*
 *.VC.db-wal
 *.suo
 *.sln.docstates
+# Release archives
+*.zip
