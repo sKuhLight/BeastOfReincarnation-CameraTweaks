@@ -1032,3 +1032,55 @@ gesetzt und tut nichts.
 Zusätzlich meldet das Overlay diesen Zustand jetzt selbst: „Streamline has NO device —
 frame generation cannot start." Er war bisher nur im Log sichtbar, und auch dort nur, wenn
 man nach der richtigen Zeile gesucht hat.
+
+---
+
+## Addendum 13: Alles akzeptiert, Device gesetzt — und weiterhin kein generierter Frame
+
+Lauf vom 2026-08-09, 09:28–09:30, mit der Device-Übergabe aus der Swapchain-Erstellung.
+
+**Die Korrektur greift.** `slSetD3DDevice returned 0 (eOk) - the device was handed over
+HERE, from swapchain creation` bei +6188 ms, also **vor** dem Swapchain-Bau. Danach:
+
+- `slDLSSGSetOptions [EARLY, before swapchain creation] … = 0 (eOk)`
+- `FG swapchain buffers: RETAINED` — die Frame-Generation-Puffer überleben die Erstellung
+- der `initializePlugins`-Fehler kommt nur noch einmal vor (vor der Übergabe) statt
+  hunderte Male pro Sekunde
+- `missing common constants` nur noch dreimal in der Frühphase, danach Ruhe
+- 132 Frame-Tokens, 132 Tag-Aufrufe à 5 Tags inkl. HUDLessColor, 132 Konstanten pro
+  Zwei-Sekunden-Fenster, `skipped: view 0 prev 0 data 0`
+- `slDLSSGSetOptions [FULL] … = eOk`
+
+Das ist der erste Lauf, in dem die gesamte Kette nachweislich intakt ist.
+
+**Ergebnis unverändert:** `FRAMES PRESENTED` 1, `estimated VRAM` 0 Bytes,
+`status raw 0x00000000`.
+
+Die einzige verbliebene Auffälligkeit ist dieselbe wie in Addendum 8, und sie liegt
+innerhalb von Streamline:
+
+```
+dlfgSwapchain.cpp:203[linkSwapchainToCmdQueue]
+Created swap-chain 0x18e51d04020 (5120,1440) - buffers 2 (requested 3)
+```
+
+Das Spiel fordert 3 an, unser Detour reicht 3 weiter, unser Proxy meldet 3 — und
+Streamline legt seine native Kette mit 2 an, obwohl 3 angefordert waren. Ob das ein Befund
+oder normale SL-Buchführung ist, lässt sich von außen nicht entscheiden.
+
+**Damit ist der Punkt erreicht, an dem weitere Einzelhypothesen nichts mehr wert sind.**
+Widerlegt sind inzwischen: BufferCount, `GetCurrentBackBufferIndex`, Independent Flip, der
+VSync-Zustand, der Legacy-Erzeugungspfad, der Aufrufort der Submission, die falsch
+behaupteten Optionsfelder und das fehlende Device. Jede davon war plausibel, jede kostete
+einen Lauf.
+
+**Nächster und einziger sinnvoller Schritt: der Referenzlauf.** OptiScaler mit
+`FGInput=upscaler` und `FGOutput=dlssg` auf demselben Spiel und derselben Maschine,
+Streamline auf `eVerbose`, und die beiden Sitzungen Zeile für Zeile nebeneinander. Wir
+haben dann zwei Läufe derselben Runtime auf derselben Hardware, von denen einer generiert
+und einer nicht — das ist eine Art von Evidenz, die aus unserem Log allein nicht mehr zu
+gewinnen ist.
+
+Nebenbei korrigiert: die Zeile `redirection state: … device handed to SL = no` fragt jetzt
+Streamline statt der eigenen Buchführung von gfxinit. Sie meldete „no", während die
+Übergabe über den neuen Weg längst stattgefunden hatte.

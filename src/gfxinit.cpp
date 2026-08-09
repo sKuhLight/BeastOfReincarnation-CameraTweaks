@@ -1649,7 +1649,10 @@ namespace GfxInit
                 redirectArmed.load() ? "yes" : "no",
                 redirectDisabled.load() ? "YES" : "no",
                 streamlineReady.load() ? "yes" : "no",
-                deviceHandedToSl.load() ? "yes" : "no"));
+                // Streamline is asked, not our own bookkeeping: since the Agility SDK route
+                // was found (Addendum 12) the device can also be handed over from swapchain
+                // creation in swapchain.cpp, and this line read "no" while it had happened.
+                Streamline::Device() ? "yes" : (deviceHandedToSl.load() ? "yes (ours)" : "no")));
 
             //
             // What mode 2 would have changed. Printed whenever the redirection is NOT live, so
