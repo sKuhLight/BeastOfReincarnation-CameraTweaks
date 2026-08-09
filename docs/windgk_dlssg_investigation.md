@@ -1133,3 +1133,49 @@ hängt.
 unser Detour ruft `slUpgradeInterface` darauf, bevor die Swapchain erzeugt wird. Das ist
 kein Rateversuch mehr, sondern das Nachstellen einer Sequenz, die auf dieser Maschine
 nachweislich generiert.
+
+---
+
+## Addendum 15: Factory-Route widerlegt — und der Early-Enable steht im Verdacht
+
+Lauf vom 2026-08-09, 10:08–10:10, mit `FactoryMode = upgrade`.
+
+**Die Route funktioniert wie beabsichtigt.** `slUpgradeInterface returned 0 (eOk)`, der
+Zeiger wird ersetzt (`0x…36e0 -> 0x…1820`), und Streamlines eigene Zeile
+`Upgrading IDXGIFactory to use SL proxy` steht 54× im Log — die hatte auf der
+Interposer-Route **null** Treffer.
+
+**Und sie ändert nichts.** `Created swap-chain … buffers 2 (requested 3)`, kein
+`interpolation state changed`, `FRAMES PRESENTED` 1. Die Factory-Route ist damit widerlegt.
+
+**Der Lauf zeigt dafür etwas Genaueres.** Die Sequenz um die Swapchain-Erstellung:
+
+```
+Hook sl.dlss_g:slHookCreateSwapChain:before - OK      (alle DLSS-G-Hooks sitzen)
+slDLSSGSetOptions() is called on the thread 40808     <- unser EARLY eOn
+linkSwapchainToCmdQueue] Created swap-chain … buffers 2 (requested 3)
+cloneFakeBuffers: ENTRY - width=5120, height=1440, format=24, bufferCount=2
+vram alloc [sl.dlss_g 1..5]                            (28/56/84/112/140 MB)
+flushAll] Flushing all worker queues
+vram free  [sl.dlss_g 4..0]                            (alles wieder weg)
+collectGarbage] Destroyed …(nv.sl.dlss_g.tex2d.fake-swapchain-buffer)
+cloneFakeBuffers: ENTRY - … bufferCount=2              (zweiter Anlauf, wieder 2)
+```
+
+DLSS-G legt seinen Arbeitssatz an — dieselben fünf Blöcke wie im Referenzlauf — und gibt
+ihn sofort wieder frei. Der Unterschied liegt allein in `bufferCount=2` gegen 6.
+
+**Der Verdacht, und diesmal mit Reihenfolge belegt:** Unser EARLY-`slDLSSGSetOptions(eOn)`
+steht *unmittelbar vor* `linkSwapchainToCmdQueue`. Im Referenzlauf kommt das erste
+`slDLSSGSetOptions` **23 Sekunden nach** der Erstellung — DLSS-G hat beim Bau der Kette
+also gar keine Optionen, und Streamline rechnet 3 × 2 = 6. Bei uns liegen Optionen vor,
+und es kommen 2 heraus.
+
+Der `EarlyEnable`-Mechanismus war auf der Annahme gebaut, Streamline entscheide beim
+Swapchain-Bau anhand des DLSS-G-Modus und verwerfe die FG-Puffer, wenn er aus ist. Addendum
+14 hat diese Annahme bereits widerlegt; dieser Lauf legt nahe, dass der frühe Aufruf nicht
+nur überflüssig, sondern **schädlich** ist: er lässt Streamline die Kette gegen Optionen
+dimensionieren, die zu diesem Zeitpunkt noch gar nicht vollständig sein können.
+
+**Default umgestellt:** `[DLSSG] EarlyEnable = false`. Das ist die Reihenfolge des
+Referenzlaufs — Optionen erst, wenn die Swapchain steht und echte Größen bekannt sind.

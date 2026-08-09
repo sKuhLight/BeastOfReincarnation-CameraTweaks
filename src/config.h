@@ -227,7 +227,11 @@ namespace Config
     //   false - only from the first NGX EvaluateFeature, i.e. once the user has switched DLSS
     //           on in the menu. That is the old behaviour, kept so the two can be compared.
     // The later, fully specified call happens in both cases.
-    inline Item<bool> DlssgEarlyEnable { "DLSSG", "EarlyEnable", true };
+    // Default flipped to false after the reference run (docs, Addendum 15): OptiScaler sends
+    // its first slDLSSGSetOptions 23 seconds AFTER the swapchain is built and Streamline
+    // expands the chain anyway, while our early eOn sits immediately before creation and the
+    // chain comes out with two buffers. The premise the early call was built on is wrong.
+    inline Item<bool> DlssgEarlyEnable { "DLSSG", "EarlyEnable", false };
     // Who owns the frame index behind slGetNewFrameToken.
     //   "sl"  - frameIndex = nullptr, Streamline counts frames itself. Constants and buffer
     //           tags then land on the same frame the DLSS-G present path reads them back on.
