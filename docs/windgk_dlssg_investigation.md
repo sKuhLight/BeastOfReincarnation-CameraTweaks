@@ -876,3 +876,62 @@ nichts generiert.
    er könnte den Legacy-`CreateSwapChain` in ein `CreateSwapChainForHwnd` übersetzen
    (HWND aus `OutputWindow`, Fullscreen-Desc aus `Windowed`). Bounded, aber eine echte
    Verhaltensänderung an der Präsentation — erst nach Schritt 1.
+
+---
+
+## Addendum 10: Abgleich gegen OptiScalers DLSS-G-Backend
+
+Verglichen wurde `OptiScaler/framegen/dlssg/DLSSG_Dx12.cpp` (plus `IFGFeature.cpp`,
+`Streamline_Hooks.cpp`) gegen unser `src/dlssg.cpp`. OptiScaler ist hier eine gültige
+Referenz, und zwar aus einem Grund, der vorher nicht sauber getrennt war: es hat **zwei**
+Einstellungen. `FGInput=dlssg` ist laut eigener Doku „limited to games that use Streamline
+and DLSSG" — das kann dieses Spiel nicht liefern. `FGOutput=dlssg` dagegen „requires
+streamline dlls inside 'OptiScaler/streamline' folder": OptiScaler bringt seinen eigenen
+Streamline-Stack mit und fährt echtes DLSS-G als Generator, unabhängig davon, ob das Spiel
+Streamline kennt. Auf diesem Titel läuft also `FGInput=upscaler` + `FGOutput=dlssg` — genau
+unsere Architektur.
+
+**Was übereinstimmt** (und damit als Fehlerquelle ausscheidet):
+
+- Beide laden `sl.interposer.dll` selbst, initialisieren SL mit dem Device des Spiels und
+  rüsten die Factory über `slUpgradeInterface` hoch.
+- **Der Legacy-Pfad ist unschuldig.** OptiScaler erzeugt seine FG-Swapchain ebenfalls mit
+  `factory->CreateSwapChain(cmdQueue, desc, swapChain)`. Die Spur aus Addendum 9 ist damit
+  widerlegt.
+- `queueParallelismMode`: OptiScaler setzt `eBlockPresentingClientQueue` explizit — das ist
+  der Enum-Wert 0 und damit exakt unser Default. Kein Unterschied.
+- `sl::Constants`: gleiche Form. Insbesondere teilen beide die MV-Skalierung durch die
+  Breite bzw. Höhe der Motion-Vector-Ressource; `depthInverted`, `cameraMotionIncluded`,
+  `jitterOffset` und `reset` stimmen überein.
+- Generiert wird in beiden Fällen innerhalb von Streamlines Proxy-Swapchain.
+
+**Der eine strukturelle Unterschied.** OptiScalers `Present()` endet mit
+`return Dispatch();` — und `Dispatch()` ist die Funktion, die `slDLSSGSetOptions`,
+`slSetConstants` und über `SetResource` auch `slSetTagForFrame` absetzt. Options,
+Konstanten und Tags gehen also **aus dem Present-Pfad heraus, unmittelbar bevor der Frame
+präsentiert wird**. Wir setzen alles drei aus dem NGX-`EvaluateFeature`-Detour ab, also
+während des Upscaling-Passes auf dem Render-Thread, einen ganzen Pass früher.
+
+Dazu passend die Buchführung: OptiScaler übergibt `slGetNewFrameToken` eine **eigene**
+`frameId` aus einem Zähler, der in `Present()` hochgezählt wird (`_frameCount`,
+`willDispatchFrame`), und hält einen Ringpuffer über `BUFFER_COUNT` Frames, damit jede
+Ressource für genau den Frame getaggt wird, zu dem sie gehört. Es verweigert den Dispatch,
+solange `Depth` und `Velocity` für diesen Index nicht als bereit markiert sind. Wir
+übergeben `nullptr`, lassen Streamline zählen und taggen, was der aktuelle NGX-Aufruf
+gerade liefert.
+
+DLSS-G liest Tags und Konstanten beim Present für den Frame-Index zurück, den es gerade
+präsentiert. OptiScaler erzwingt die Deckung, indem es beides im selben Aufruf erledigt.
+Bei uns liegen zwischen Setzen und Zurücklesen ein Renderpass und ein fremder Zähler. Das
+Fehlerbild passt: kein Fehlerbit, keine Warnung, nichts generiert.
+
+Zwei kleinere Abweichungen: OptiScaler taggt `UIColorAndAlpha` mit einer echten Ressource
+(die sein HUDFix erzeugt), wir mit `nullptr`; und es sendet `slDLSSGSetOptions(eOn)` in
+jedem Frame neu, wir nur bei Änderung.
+
+**Vorgehen.** Das Teil, das für die Umstellung gefehlt hat, existiert seit Addendum 7: der
+Present-Hook auf der Proxy-Swapchain. Die NGX-Ressourcen müssen weiterhin im NGX-Detour
+gelesen werden — das ist die einzige Stelle, an der Depth, Motion Vectors und Jitter
+überhaupt zu bekommen sind. Aber statt sie dort abzusetzen, werden sie pro Frame
+zwischengelegt; Token, Konstanten, Tags und Options gehen dann aus dem Present-Detour raus,
+direkt bevor weitergeleitet wird.
