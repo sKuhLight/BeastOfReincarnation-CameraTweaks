@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "globals.h"
 #include "swapchain.h"
+#include "dlssg.h"
 
 // Like gfxinit.cpp, the Direct3D headers stay inside this translation unit and nothing
 // links against dxgi.lib: every call goes through a vtable of an object we were handed,
@@ -169,6 +170,10 @@ namespace SwapChainFix
             TouchBackBufferIndex(self);
             PresentCount.fetch_add(1, std::memory_order_relaxed);
 
+            // Before the forward, never after: this is the last moment at which a tag or a
+            // constant can still reach the frame that is about to be presented.
+            DlssG::OnPresent();
+
             if (!LoggedFirstPresent.exchange(true, std::memory_order_relaxed)) {
                 Log(std::format("first Present through the hooked swapchain (syncInterval {}, flags 0x{:X}). "
                                 "GetCurrentBackBufferIndex is now called once per frame: {}.",
@@ -184,6 +189,8 @@ namespace SwapChainFix
         {
             TouchBackBufferIndex(self);
             PresentCount.fetch_add(1, std::memory_order_relaxed);
+
+            DlssG::OnPresent();
 
             if (!LoggedFirstPresent.exchange(true, std::memory_order_relaxed)) {
                 Log(std::format("first Present1 through the hooked swapchain (syncInterval {}, flags 0x{:X}).",

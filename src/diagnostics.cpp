@@ -2409,6 +2409,7 @@ namespace Diagnostics
                 dlssgSettings.statePollSeconds      = Config::DlssgStatePollSeconds;
                 dlssgSettings.tagHudLess            = Config::DlssgTagHudLess;
                 dlssgSettings.hudLessAfterEvaluate  = Config::DlssgHudLessAfterEvaluate;
+                dlssgSettings.submitFromPresent     = Config::DlssgSubmitFromPresent;
 
                 DlssG::Configure(
                     [](std::string_view message) { Emit(TagNgx, message); },

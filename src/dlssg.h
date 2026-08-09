@@ -85,6 +85,21 @@ namespace DlssG
         //   false           - BEFORE, bundled into the same slSetTagForFrame call as depth
         //                     and motion vectors, the way the NativeDLSSG proxy does it.
         bool hudLessAfterEvaluate = true;
+
+        // [DLSSG] SubmitFromPresent. WHERE the frame token, the buffer tags, the common
+        // constants and slDLSSGSetOptions are submitted.
+        //
+        //   true  (default) - from the Present detour, immediately before the frame is
+        //                     presented. This is the order OptiScaler's working DLSS-G
+        //                     backend uses: its Present() ends with the call that submits
+        //                     all three. DLSS-G reads tags and constants back at present
+        //                     time for the frame it is presenting, so submitting them there
+        //                     is the only order in which they cannot be a pass out of date.
+        //                     The NGX detour still reads the resources - it is the only
+        //                     place they exist - but only stashes them.
+        //   false           - the old order: everything from the NGX EvaluateFeature detour,
+        //                     a whole render pass earlier. Kept for the A/B comparison.
+        bool submitFromPresent = true;
     };
 
     // ngxLog     - "[BoR][NGX]"   : what we read out of the NGX parameters.
@@ -147,4 +162,11 @@ namespace DlssG
     // the upscaling pass into the command list. Depth and motion vectors are INPUTS and
     // must stay where they are - before the original call.
     void OnEvaluateFeatureDone() noexcept;
+
+    // Called from the Present detour on the proxy swapchain (src/swapchain.cpp), on the
+    // present thread, BEFORE the call is forwarded. With [DLSSG] SubmitFromPresent this is
+    // where the frame token, the buffer tags, the constants and slDLSSGSetOptions go out,
+    // using what the last NGX evaluate stashed. A present without a new evaluate submits
+    // nothing rather than replaying the previous frame. Never throws.
+    void OnPresent() noexcept;
 }

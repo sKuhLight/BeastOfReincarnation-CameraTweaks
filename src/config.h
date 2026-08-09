@@ -248,6 +248,11 @@ namespace Config
     // Where that tag is set: true = after the original EvaluateFeature (the resource then
     // really holds this frame's image), false = bundled into the pre-evaluate call.
     inline Item<bool> DlssgHudLessAfterEvaluate { "DLSSG", "HudLessAfterEvaluate", true };
+    // WHERE the frame token, the tags, the constants and slDLSSGSetOptions are submitted:
+    // true = from the Present detour immediately before the frame is presented (the order
+    // OptiScaler's working DLSS-G backend uses), false = the old order from the NGX evaluate,
+    // a render pass earlier. Kept as a switch so the two can be compared.
+    inline Item<bool> DlssgSubmitFromPresent { "DLSSG", "SubmitFromPresent", true };
     // P5. The minimum BufferCount forced onto every swapchain the redirected factory creates.
     // DLSS-G needs three back buffers to place a generated frame between two rendered ones;
     // the run that stopped the port reported a swapchain with two. 0 turns the correction off

@@ -630,6 +630,55 @@ namespace DlssG
         };
         thread_local PendingHudLess pendingHudLess{};
 
+        //
+        // ------------------------------------------------------ the present-path hand-over
+        //
+        // Everything one frame needs, built in the NGX detour and submitted from the Present
+        // detour. See docs/windgk_dlssg_investigation.md, Addendum 10: OptiScaler's working
+        // DLSS-G backend ends its Present() with "return Dispatch();", and Dispatch is what
+        // submits options, constants and tags. All three go out immediately before the frame
+        // is presented. We used to submit them from the NGX evaluate, a whole render pass
+        // earlier, and DLSS-G reads them back at present time for the frame it is presenting.
+        //
+        // The resources themselves are only reachable from the NGX call, so that half stays
+        // where it is; only the submission moves. Passing a null command buffer is explicitly
+        // allowed by sl_core_api.h "if ALL tags are null or have eValidUntilPresent
+        // life-cycle" - which is true for every tag we set. The same header requires the GPU
+        // payload behind a tag to be submitted before the command buffer that carries it, and
+        // at present time the upscaling pass is long submitted, so this order is stricter
+        // than the old one rather than looser.
+        //
+        struct PendingFrame
+        {
+            bool valid = false;
+
+            void* depth  = nullptr;   // ID3D12Resource*
+            void* mvec   = nullptr;
+            void* output = nullptr;
+
+            ResourceInfo depthInfo{};
+            ResourceInfo mvecInfo{};
+            ResourceInfo outputInfo{};
+
+            uint32_t renderW = 0, renderH = 0;
+            uint32_t mvecW   = 0, mvecH   = 0;
+            uint32_t colorW  = 0, colorH  = 0;
+
+            bool hudLessUsable = false;
+
+            sl::Constants constants{};
+        };
+
+        // The NGX detour and the Present detour are the same thread on this build (the log
+        // prints both ids on the first frame), but nothing guarantees that, so the hand-over
+        // is guarded. It is one copy of a small POD per frame.
+        std::mutex    pendingFrameMutex;
+        PendingFrame  pendingFrame;
+
+        std::atomic<bool>     submitFromPresent{ true };
+        std::atomic<uint64_t> presentSubmissions{ 0 };
+        std::atomic<uint64_t> presentsWithoutFrame{ 0 };
+
         const char* BufferTypeName(sl::BufferType type)
         {
             switch (type) {
@@ -1437,6 +1486,92 @@ namespace DlssG
         }
 
         // The whole per-frame job, already inside the caller's try/catch.
+        //
+        // 3. Common constants. Mapping is documented in docs/windgk_dlssg_investigation.md,
+        //    Addendum 2 ("sl::Constants-Herkunft") and follows the proxy field by field.
+        //
+        // Extracted from Process() so both submission orders build them from exactly the same
+        // code: the old one submits from the NGX evaluate, the new one stashes them for the
+        // Present detour. Returns false when the result would not be finite - garbage in the
+        // matrices is an eFailCommonConstantsInvalid at best and a crash at worst.
+        //
+        bool BuildConstants(const NgxRaw& raw, const ViewState::Snapshot& current,
+                            const ViewState::Snapshot& previous, uint32_t renderW, uint32_t renderH,
+                            uint32_t mvecW, uint32_t mvecH, const ResourceInfo& mvecInfo,
+                            sl::Constants& constants)
+        {
+            ToFloat4x4(current.projectionNoJitter, constants.cameraViewToClip);
+            sl::matrixFullInvert(constants.clipToCameraView, constants.cameraViewToClip);
+            SetIdentity(constants.clipToLensClip);
+
+            // clipToPrevClip = clipToView * viewToPrevView * prevViewToPrevClip.
+            // calcCameraToPrevCamera does the middle term in a translation-free way, which
+            // matters because UE world coordinates are far from the origin.
+            sl::float4x4 viewMatrix{};
+            sl::float4x4 prevViewMatrix{};
+            ToFloat4x4(current.viewMatrix,  viewMatrix);
+            ToFloat4x4(previous.viewMatrix, prevViewMatrix);
+
+            sl::float4x4 cameraToWorld{};
+            sl::float4x4 prevCameraToWorld{};
+            sl::matrixOrthoNormalInvert(cameraToWorld,     viewMatrix);
+            sl::matrixOrthoNormalInvert(prevCameraToWorld, prevViewMatrix);
+
+            sl::float4x4 prevViewToClip{};
+            ToFloat4x4(previous.projectionNoJitter, prevViewToClip);
+
+            sl::float4x4 viewToPrevView{};
+            sl::calcCameraToPrevCamera(viewToPrevView, cameraToWorld, prevCameraToWorld);
+
+            sl::float4x4 clipToPrevView{};
+            sl::matrixMul(clipToPrevView, constants.clipToCameraView, viewToPrevView);
+            sl::matrixMul(constants.clipToPrevClip, clipToPrevView, prevViewToClip);
+            sl::matrixFullInvert(constants.prevClipToClip, constants.clipToPrevClip);
+
+            constants.jitterOffset = sl::float2(raw.hasJitter ? raw.jitterX : 0.0f,
+                                                raw.hasJitter ? raw.jitterY : 0.0f);
+
+            const float mvScaleX = (raw.hasMvScale && raw.mvScaleX != 0.0f) ? raw.mvScaleX : 1.0f;
+            const float mvScaleY = (raw.hasMvScale && raw.mvScaleY != 0.0f) ? raw.mvScaleY : 1.0f;
+            constants.mvecScale = sl::float2(mvScaleX / static_cast<float>(mvecW),
+                                             mvScaleY / static_cast<float>(mvecH));
+
+            constants.cameraPinholeOffset = sl::float2(0.0f, 0.0f);
+
+            constants.cameraPos = sl::float3(static_cast<float>(current.cameraPos[0]),
+                                             static_cast<float>(current.cameraPos[1]),
+                                             static_cast<float>(current.cameraPos[2]));
+
+            // The view matrix is world -> view and its 3x3 is orthonormal, so its COLUMNS are
+            // the camera basis vectors in world space (Addendum 4: the proxy transposes the
+            // 3x3 for exactly this reason).
+            const double* v = current.viewMatrix;
+            constants.cameraRight = sl::float3(static_cast<float>(v[0]), static_cast<float>(v[4]), static_cast<float>(v[8]));
+            constants.cameraUp    = sl::float3(static_cast<float>(v[1]), static_cast<float>(v[5]), static_cast<float>(v[9]));
+            constants.cameraFwd   = sl::float3(static_cast<float>(v[2]), static_cast<float>(v[6]), static_cast<float>(v[10]));
+
+            constants.cameraNear = static_cast<float>(current.nearPlane);
+            constants.cameraFar  = 1.0e8f;
+            // sl_consts.h: "camera field of view in RADIANS". ViewState reports degrees.
+            constants.cameraFOV  = static_cast<float>(current.fovY * Pi / 180.0);
+            constants.cameraAspectRatio = static_cast<float>(current.aspect);
+            constants.motionVectorsInvalidValue = 0.0f;
+
+            constants.depthInverted          = sl::Boolean::eTrue;    // reversed Z, P[3][2] = near
+            constants.cameraMotionIncluded   = sl::Boolean::eTrue;
+            constants.motionVectors3D        = sl::Boolean::eFalse;
+            constants.motionVectorsJittered  = sl::Boolean::eFalse;
+            constants.orthographicProjection = sl::Boolean::eFalse;
+            constants.reset                  = (raw.hasReset && raw.reset != 0) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+            constants.motionVectorsDilated   = (mvecInfo.ok && (mvecInfo.width > renderW || mvecInfo.height > renderH))
+                                                   ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+
+            return AllFinite(constants.cameraViewToClip) && AllFinite(constants.clipToCameraView)
+                && AllFinite(constants.clipToPrevClip)   && AllFinite(constants.prevClipToClip)
+                && std::isfinite(constants.cameraNear)   && std::isfinite(constants.cameraFOV)
+                && std::isfinite(constants.cameraAspectRatio);
+        }
+
         void Process(void* commandList, const NVSDK_NGX_Parameter* parameters)
         {
             ++callsSinceLine;
@@ -1556,6 +1691,46 @@ namespace DlssG
             ViewState::Snapshot previous{};
             if (!ViewState::GetCurrent(current))  { ++skippedNoView; return; }
             if (!ViewState::GetPrevious(previous)) { ++skippedNoPrev; return; }
+
+            //
+            // The present-path hand-over. Everything below this branch - frame token, Reflex,
+            // tags, constants, options - then happens in OnPresent() instead, immediately
+            // before the frame is presented. Addendum 10.
+            //
+            if (submitFromPresent.load(std::memory_order_relaxed)) {
+                PendingFrame frame{};
+                if (!BuildConstants(raw, current, previous, renderW, renderH, mvecW, mvecH,
+                                    mvecInfo, frame.constants)) {
+                    ++skippedBadData;
+                    return;
+                }
+
+                frame.depth      = raw.depth;
+                frame.mvec       = raw.mvec;
+                frame.output     = raw.output;
+                frame.depthInfo  = depthInfo;
+                frame.mvecInfo   = mvecInfo;
+                frame.outputInfo = outputInfo;
+                frame.renderW    = renderW;
+                frame.renderH    = renderH;
+                frame.mvecW      = mvecW;
+                frame.mvecH      = mvecH;
+                frame.colorW     = outputInfo.ok ? outputInfo.width  : mvecW;
+                frame.colorH     = outputInfo.ok ? outputInfo.height : mvecH;
+
+                frame.hudLessUsable = tagHudLessRequested.load(std::memory_order_relaxed)
+                                   && raw.hasOutput && outputInfo.ok
+                                   && outputInfo.width  >= MinDimension && outputInfo.width  <= MaxDimension
+                                   && outputInfo.height >= MinDimension && outputInfo.height <= MaxDimension;
+
+                frame.valid = true;
+
+                {
+                    std::scoped_lock lock(pendingFrameMutex);
+                    pendingFrame = frame;
+                }
+                return;
+            }
 
             //
             // 1. Frame token. EXACTLY ONE per EvaluateFeature, and the same one is used for
@@ -1732,84 +1907,8 @@ namespace DlssG
                 pendingHudLess.valid       = true;
             }
 
-            //
-            // 3. Common constants. Mapping is documented in docs/windgk_dlssg_investigation.md,
-            //    Addendum 2 ("sl::Constants-Herkunft") and follows the proxy field by field.
-            //
             sl::Constants constants{};
-
-            ToFloat4x4(current.projectionNoJitter, constants.cameraViewToClip);
-            sl::matrixFullInvert(constants.clipToCameraView, constants.cameraViewToClip);
-            SetIdentity(constants.clipToLensClip);
-
-            // clipToPrevClip = clipToView * viewToPrevView * prevViewToPrevClip.
-            // calcCameraToPrevCamera does the middle term in a translation-free way, which
-            // matters because UE world coordinates are far from the origin.
-            sl::float4x4 viewMatrix{};
-            sl::float4x4 prevViewMatrix{};
-            ToFloat4x4(current.viewMatrix,  viewMatrix);
-            ToFloat4x4(previous.viewMatrix, prevViewMatrix);
-
-            sl::float4x4 cameraToWorld{};
-            sl::float4x4 prevCameraToWorld{};
-            sl::matrixOrthoNormalInvert(cameraToWorld,     viewMatrix);
-            sl::matrixOrthoNormalInvert(prevCameraToWorld, prevViewMatrix);
-
-            sl::float4x4 prevViewToClip{};
-            ToFloat4x4(previous.projectionNoJitter, prevViewToClip);
-
-            sl::float4x4 viewToPrevView{};
-            sl::calcCameraToPrevCamera(viewToPrevView, cameraToWorld, prevCameraToWorld);
-
-            sl::float4x4 clipToPrevView{};
-            sl::matrixMul(clipToPrevView, constants.clipToCameraView, viewToPrevView);
-            sl::matrixMul(constants.clipToPrevClip, clipToPrevView, prevViewToClip);
-            sl::matrixFullInvert(constants.prevClipToClip, constants.clipToPrevClip);
-
-            constants.jitterOffset = sl::float2(raw.hasJitter ? raw.jitterX : 0.0f,
-                                                raw.hasJitter ? raw.jitterY : 0.0f);
-
-            const float mvScaleX = (raw.hasMvScale && raw.mvScaleX != 0.0f) ? raw.mvScaleX : 1.0f;
-            const float mvScaleY = (raw.hasMvScale && raw.mvScaleY != 0.0f) ? raw.mvScaleY : 1.0f;
-            constants.mvecScale = sl::float2(mvScaleX / static_cast<float>(mvecW),
-                                             mvScaleY / static_cast<float>(mvecH));
-
-            constants.cameraPinholeOffset = sl::float2(0.0f, 0.0f);
-
-            constants.cameraPos = sl::float3(static_cast<float>(current.cameraPos[0]),
-                                             static_cast<float>(current.cameraPos[1]),
-                                             static_cast<float>(current.cameraPos[2]));
-
-            // The view matrix is world -> view and its 3x3 is orthonormal, so its COLUMNS are
-            // the camera basis vectors in world space (Addendum 4: the proxy transposes the
-            // 3x3 for exactly this reason).
-            const double* v = current.viewMatrix;
-            constants.cameraRight = sl::float3(static_cast<float>(v[0]), static_cast<float>(v[4]), static_cast<float>(v[8]));
-            constants.cameraUp    = sl::float3(static_cast<float>(v[1]), static_cast<float>(v[5]), static_cast<float>(v[9]));
-            constants.cameraFwd   = sl::float3(static_cast<float>(v[2]), static_cast<float>(v[6]), static_cast<float>(v[10]));
-
-            constants.cameraNear = static_cast<float>(current.nearPlane);
-            constants.cameraFar  = 1.0e8f;
-            // sl_consts.h: "camera field of view in RADIANS". ViewState reports degrees.
-            constants.cameraFOV  = static_cast<float>(current.fovY * Pi / 180.0);
-            constants.cameraAspectRatio = static_cast<float>(current.aspect);
-            constants.motionVectorsInvalidValue = 0.0f;
-
-            constants.depthInverted          = sl::Boolean::eTrue;    // reversed Z, P[3][2] = near
-            constants.cameraMotionIncluded   = sl::Boolean::eTrue;
-            constants.motionVectors3D        = sl::Boolean::eFalse;
-            constants.motionVectorsJittered  = sl::Boolean::eFalse;
-            constants.orthographicProjection = sl::Boolean::eFalse;
-            constants.reset                  = (raw.hasReset && raw.reset != 0) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
-            constants.motionVectorsDilated   = (mvecInfo.ok && (mvecInfo.width > renderW || mvecInfo.height > renderH))
-                                                   ? sl::Boolean::eTrue : sl::Boolean::eFalse;
-
-            // Last gate before the call: garbage in the matrices would be an
-            // eFailCommonConstantsInvalid at best and a crash at worst.
-            if (!AllFinite(constants.cameraViewToClip) || !AllFinite(constants.clipToCameraView)
-                || !AllFinite(constants.clipToPrevClip) || !AllFinite(constants.prevClipToClip)
-                || !std::isfinite(constants.cameraNear) || !std::isfinite(constants.cameraFOV)
-                || !std::isfinite(constants.cameraAspectRatio)) {
+            if (!BuildConstants(raw, current, previous, renderW, renderH, mvecW, mvecH, mvecInfo, constants)) {
                 ++skippedBadData;
                 return;
             }
@@ -1828,6 +1927,146 @@ namespace DlssG
             const uint32_t colorH = outputInfo.ok ? outputInfo.height : mvecH;
             ApplyOptions(renderW, renderH, colorW, colorH,
                          outputInfo.ok ? outputInfo.format : 0, mvecInfo.format, depthInfo.format);
+        }
+
+        //
+        // The whole Streamline submission for one frame, out of the Present detour.
+        //
+        // This is the order OptiScaler's working DLSS-G backend uses: its Present() ends with
+        // "return Dispatch();", and Dispatch is what sets options, constants and tags. The
+        // deliberate simplification against the old path is that the HUDLessColor tag no
+        // longer needs its own second call - at present time EVERY tag is already past the
+        // upscaling pass, so the whole frame goes out in one slSetTagForFrame.
+        //
+        // The command buffer is null. sl_core_api.h allows that "if ALL tags are null or have
+        // eValidUntilPresent life-cycle", and every tag here does.
+        //
+        void SubmitFromPresent()
+        {
+            PendingFrame frame{};
+            {
+                std::scoped_lock lock(pendingFrameMutex);
+                if (!pendingFrame.valid) {
+                    presentsWithoutFrame.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                frame = pendingFrame;
+                pendingFrame.valid = false;     // one shot: a present without a new NGX
+            }                                   // evaluate must not replay the last frame
+
+            if (slDisabled.load(std::memory_order_relaxed)) return;
+            if (!EnsureSlResolved()) return;
+            if (!Streamline::Device()) return;
+
+            sl::FrameToken* token = nullptr;
+            sl::Result result;
+            if (useOwnFrameToken.load(std::memory_order_relaxed)) {
+                const uint32_t frameIndex = ++frameCounter;
+                result = Sl.GetNewFrameToken(token, &frameIndex);
+            }
+            else {
+                result = Sl.GetNewFrameToken(token, nullptr);
+            }
+            if (result != sl::Result::eOk || !token) {
+                DisableSl(std::format("slGetNewFrameToken returned {} ({})",
+                    static_cast<int>(result), ResultName(result)));
+                return;
+            }
+            ++tokensSinceLine;
+
+            const sl::ViewportHandle viewport(ViewportId);
+
+            ReflexBeginFrame(*token);
+            struct ReflexScope
+            {
+                sl::FrameToken* token;
+                ~ReflexScope() { if (token) ReflexEndFrame(*token); }
+            } reflexScope{ token };
+
+            sl::Resource depthResource(sl::ResourceType::eTex2d, frame.depth, TagResourceState);
+            depthResource.width        = frame.depthInfo.width;
+            depthResource.height       = frame.depthInfo.height;
+            depthResource.nativeFormat = frame.depthInfo.format;
+
+            sl::Resource mvecResource(sl::ResourceType::eTex2d, frame.mvec, TagResourceState);
+            mvecResource.width        = frame.mvecInfo.width;
+            mvecResource.height       = frame.mvecInfo.height;
+            mvecResource.nativeFormat = frame.mvecInfo.format;
+
+            sl::Resource hudLessResource(sl::ResourceType::eTex2d, frame.output, HudLessResourceState);
+            hudLessResource.width        = frame.outputInfo.ok ? frame.outputInfo.width  : 0;
+            hudLessResource.height       = frame.outputInfo.ok ? frame.outputInfo.height : 0;
+            hudLessResource.nativeFormat = frame.outputInfo.ok ? frame.outputInfo.format : 0;
+
+            const sl::Extent depthExtent  { 0, 0, frame.renderW, frame.renderH };
+            const sl::Extent mvecExtent   { 0, 0, frame.mvecW,   frame.mvecH   };
+            const sl::Extent hudLessExtent{ 0, 0, hudLessResource.width, hudLessResource.height };
+
+            sl::ResourceTag tags[5] = {
+                sl::ResourceTag(&depthResource, sl::kBufferTypeDepth,         sl::ResourceLifecycle::eValidUntilPresent, &depthExtent),
+                sl::ResourceTag(&mvecResource,  sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &mvecExtent),
+            };
+            uint32_t tagCount = 2;
+
+            if (frame.hudLessUsable) {
+                tags[tagCount++] = sl::ResourceTag(&hudLessResource, sl::kBufferTypeHUDLessColor,
+                                                   sl::ResourceLifecycle::eValidUntilPresent, &hudLessExtent);
+            }
+
+            const uint32_t coreTagCount = tagCount;
+            const bool     withNullTags = nullTagsEnabled.load(std::memory_order_relaxed);
+            if (withNullTags) {
+                tags[tagCount++] = sl::ResourceTag(nullptr, sl::kBufferTypeBackbuffer,
+                                                   sl::ResourceLifecycle::eValidUntilPresent, nullptr);
+                tags[tagCount++] = sl::ResourceTag(nullptr, sl::kBufferTypeUIColorAndAlpha,
+                                                   sl::ResourceLifecycle::eValidUntilPresent, nullptr);
+            }
+
+            const bool dump = !tagDumpWritten;
+            if (dump) {
+                tagDumpWritten = true;
+                LogDlssg("FIRST TAG SUBMISSION - from the PRESENT path ([DLSSG] SubmitFromPresent = true).");
+                LogDlssg("  All tags go out in ONE call, with a null command buffer: at this point the upscaling pass");
+                LogDlssg("  is submitted, so every tag is past its only writer and eValidUntilPresent actually holds.");
+                LogDlssg(std::format("  kBufferTypeHUDLessColor {}.", frame.hudLessUsable
+                    ? "IS tagged (NGX \"Output\" = the upscaled image before UI composition)"
+                    : "is NOT tagged (switch off, or no usable NGX Output resource)"));
+            }
+
+            result = SubmitTags("present", *token, viewport, tags, tagCount, nullptr, dump);
+
+            if (result != sl::Result::eOk && withNullTags) {
+                LogDlssg(std::format("slSetTagForFrame with the two nullptr tags returned {} ({}) - dropping them "
+                                     "permanently and retrying with the {} real tag(s).",
+                    static_cast<int>(result), ResultName(result), coreTagCount));
+                nullTagsEnabled.store(false, std::memory_order_relaxed);
+                result = SubmitTags("present, retry without nullptr tags", *token, viewport,
+                                    tags, coreTagCount, nullptr, true);
+                tagCount = coreTagCount;
+            }
+
+            if (result != sl::Result::eOk) {
+                DisableSl(std::format("slSetTagForFrame returned {} ({})",
+                    static_cast<int>(result), ResultName(result)));
+                return;
+            }
+            ++taggedFrames;
+            tagsPerCall = tagCount;
+            if (frame.hudLessUsable) ++hudLessTags;
+
+            result = Sl.SetConstants(frame.constants, *token, viewport);
+            if (result != sl::Result::eOk) {
+                DisableSl(std::format("slSetConstants returned {} ({})",
+                    static_cast<int>(result), ResultName(result)));
+                return;
+            }
+            ++constantsFrames;
+
+            ApplyOptions(frame.renderW, frame.renderH, frame.colorW, frame.colorH,
+                         frame.outputInfo.ok ? frame.outputInfo.format : 0,
+                         frame.mvecInfo.format, frame.depthInfo.format);
+
+            presentSubmissions.fetch_add(1, std::memory_order_relaxed);
         }
 
         // The deferred half of the tag work. Runs after the original EvaluateFeature has
@@ -1895,6 +2134,7 @@ namespace DlssG
         reflexRequested.store(settings.enableReflex, std::memory_order_release);
         tagHudLessRequested.store(settings.tagHudLess, std::memory_order_release);
         hudLessAfterEvaluate.store(settings.hudLessAfterEvaluate, std::memory_order_release);
+        submitFromPresent.store(settings.submitFromPresent, std::memory_order_release);
         statePollWindowMs.store(static_cast<uint64_t>(settings.statePollSeconds < 0 ? 0 : settings.statePollSeconds) * 1000ull,
                                 std::memory_order_release);
 
@@ -1908,6 +2148,17 @@ namespace DlssG
         LogNgx("P4: NGX EvaluateFeature detour armed. It reads Depth, MotionVectors, Jitter, MV.Scale, the render");
         LogNgx("subrect and the reset flag out of the parameters the game passes to DLSS Super Resolution.");
         LogNgx("The original call is always made and its result always returned - the upscaler is not affected.");
+
+        LogDlssg(std::format("[DLSSG] SubmitFromPresent = {}. {}", settings.submitFromPresent ? "true" : "false",
+            settings.submitFromPresent
+                ? "Frame token, tags, constants and slDLSSGSetOptions go out from the Present detour, immediately "
+                  "before the frame is presented - the order OptiScaler's working DLSS-G backend uses (its Present() "
+                  "ends with the call that submits all three). The NGX detour only reads the resources and stashes "
+                  "them. All tags go out in ONE call with a null command buffer, which sl_core_api.h allows because "
+                  "every tag has the eValidUntilPresent life-cycle."
+                : "The old order: everything is submitted from the NGX EvaluateFeature detour, a whole render pass "
+                  "before the frame is presented. Kept for the A/B comparison; DLSS-G reads tags and constants back "
+                  "at present time, so this is the order under which it never generated a frame."));
 
         LogDlssg(std::format("[DLSSG] Enable = {}. {}", enableFrameGeneration ? "true" : "false",
             enableFrameGeneration
@@ -2043,6 +2294,19 @@ namespace DlssG
         }
         catch (...) {
             DisableSl("the post-evaluate HUDLessColor tag raised a C++ exception");
+        }
+    }
+
+    void OnPresent() noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        if (!submitFromPresent.load(std::memory_order_relaxed)) return;
+
+        try {
+            SubmitFromPresent();
+        }
+        catch (...) {
+            DisableSl("the present-path submission raised a C++ exception");
         }
     }
 
