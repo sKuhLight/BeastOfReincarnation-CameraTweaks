@@ -1294,3 +1294,40 @@ Referenzlauf ist `buffers 2` gegen `buffers 6`; unsere Korrektur hebt bisher nur
 also auf den Wert, den das Spiel ohnehin anfordert — sie war in jedem bisherigen Lauf ein
 No-Op. Streamline meldet „(requested 3)"; wenn das die Anforderung der Anwendung ist, sieht
 es mit dieser Einstellung 6, und das ist exakt die Zahl, mit der die Referenz arbeitet.
+
+---
+
+## Addendum 19: ForceBackBufferCount = 6 lässt das Spiel abstürzen — und widerlegt den Hebel
+
+Lauf vom 2026-08-09, mit `ForceBackBufferCount = 6`. Das Spiel stürzte ab:
+
+```
+Unhandled Exception: EXCEPTION_ACCESS_VIOLATION reading address 0x000000000067006e
+```
+
+**Die Ursache ist die Einstellung selbst.** Das Log belegt die Wirkung:
+`CreateSwapChain: BufferCount 3 -> 6`, danach meldet die Swapchain sechs Puffer. Dieser
+Wert ist für die Anwendung sichtbar: `GetCurrentBackBufferIndex` liefert damit 0..5,
+während das Spiel seine Per-Frame-Ressourcen für drei Puffer angelegt hat. Es indiziert
+über das Ende hinaus. Die Absturzadresse `0x67006e` ist als UTF-16 gelesen `"ng"` — also
+Textdaten, die als Zeiger interpretiert wurden. Ein Out-of-Bounds im Klartext.
+
+Zurückgesetzt auf 3. Die INI trägt jetzt eine ausdrückliche Warnung; die Einstellung darf
+nie über das hinausgehen, was das Spiel selbst anfordert.
+
+**Der Fehlversuch beantwortet dafür die Frage, für die er gedacht war.** Streamlines Zeile
+lautete in diesem Lauf:
+
+```
+Created swap-chain … - buffers 2 (requested 6)
+```
+
+Also weiterhin **2**, obwohl 6 angefordert wurden. Damit steht zweierlei fest:
+
+1. „requested" ist tatsächlich der Wert der Anwendung, nicht ein interner Wunsch von SL.
+2. Die Zahl der nativen Puffer ist **kein Hebel, den die Anwendung bedienen kann.**
+   Streamline legt hier zwei an, unabhängig vom Descriptor.
+
+Der Unterschied zum Referenzlauf (sechs) entsteht damit nicht aus der Beschreibung, die man
+Streamline übergibt, sondern aus Streamlines eigenem Zustand zum Zeitpunkt der Erstellung —
+und der ist von außen nicht setzbar.
