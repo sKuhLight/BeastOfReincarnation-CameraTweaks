@@ -127,6 +127,16 @@ namespace Config
     inline Item<float> StaggerFillScaleX   { "Enemy Gauge Fix",          "StaggerFillScaleX", 0.92f, 0.05f, 2.0f };
     inline Item<float> StaggerFillScaleY   { "Enemy Gauge Fix",          "StaggerFillScaleY", 0.4f, 0.05f, 2.0f };
 
+    inline Item<bool>  KeepRunningWhenUnfocused { "Background Behaviour", "KeepRunningWhenUnfocused", false };
+
+    // Master switch for the in-game overlay (hooks are only installed when
+    // enabled), and whether F12 (the overlay toggle) also freezes game time
+    // while the overlay is open.
+    inline Item<bool>  OverlayEnabled           { "Overlay", "Enabled", true };
+    inline Item<bool>  OverlayFreeze            { "Overlay", "FreezeOnF12", true };
+
+    inline Item<bool>  FixDLSSStartup           { "Upscaler", "FixDLSSStartup", true };
+
     inline Item<bool>  DisableCameraLag   { "Camera Smoothing",         "DisableCameraLag", false };
     inline Item<bool>  DisableMouseSmoothing { "Camera Smoothing",      "DisableMouseSmoothing", false };
 

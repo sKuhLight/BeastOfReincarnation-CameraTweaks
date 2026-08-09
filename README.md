@@ -31,9 +31,16 @@ Based on the excellent [BeastOfReincarnationFix by Lyall](https://codeberg.org/L
 - Runtime hotkeys for tuning every profile without affecting cutscenes.
 - Optional removal of the game's camera smoothing ("camera lag") and of the engine's mouse smoothing, so the camera follows input 1:1 instead of swaying behind fast mouse turns.
 
+### Alt-Tab
+- Optionally keeps the game running and audible while its window is in the background, instead of hard-pausing and muting the moment it loses focus.
+
+### Upscaler
+- Fixes DLSS resetting to FSR 1 on startup (upstream fix by Lyall).
+
 ### General
+- In-game overlay (F12) with every feature of the mod, grouped into checkboxes with their settings folded underneath; the camera profile currently driving the camera is highlighted in green with an "(Active)" tag.
+- Opening the overlay freezes game time (the near-freeze that F12 always toggled) while camera controls and rendering stay active; the freeze can be turned off in the overlay or via `FreezeOnF12` in `[Overlay]`.
 - Enable the developer console.
-- Near-freeze mode (F12) for inspecting camera angles and preparing screenshots.
 - Runtime INI hot reload (F5) and runtime saving of all profiles (F11).
 
 ## Installation
@@ -60,6 +67,14 @@ Based on the excellent [BeastOfReincarnationFix by Lyall](https://codeberg.org/L
 - Applies to the gameplay, buddy, and vehicle cameras; cutscenes are not affected.
 - The engine additionally smooths raw mouse deltas over frames before they reach the camera (Unreal's "Enable Mouse Smoothing", which the game ships enabled). Set `DisableMouseSmoothing = true` to disable that as well for a fully raw 1:1 mouse response. This only affects the mouse; gamepads are never smoothed.
 
+### Alt-Tab behaviour
+- Set `KeepRunningWhenUnfocused = true` in `[Background Behaviour]` to keep the game running and audible while another window has focus. The game hangs its pause on its window being deactivated, so the window is simply never told that it lost focus; the engine's foreground poll is answered with the game's own window as well, which is what keeps the audio alive.
+- Input is unaffected: Windows only delivers keyboard and mouse messages to the focused window, and the mouse cursor is released and kept free for as long as another window is really in front.
+- A minimized window is deliberately left alone and pauses as before. Alt-Tab out of exclusive fullscreen minimizes the game, so use borderless or windowed mode.
+
+### DLSS startup fix
+- `FixDLSSStartup = true` in `[Upscaler]` (the default) keeps the game from coming up on FSR 1. On startup the game asks the DLSS plugin whether DLSS may be used before that plugin has finished initialising, gets a no, falls back to FSR 1 and saves that as your choice. The fix answers that one check with yes. Ported from the upstream fix by Lyall.
+
 ### Hotkeys
 | Key | Action |
 |:---|:---|
@@ -70,7 +85,7 @@ Based on the excellent [BeastOfReincarnationFix by Lyall](https://codeberg.org/L
 | Numpad 2 / 8 | Move the subject down / up |
 | F10 | Reset runtime adjustments to the INI values |
 | F11 | Save all current runtime camera profiles to the INI |
-| F12 | Toggle near-freeze for live camera tuning |
+| F12 | Open/close the in-game overlay (freezes game time while open, configurable) |
 
 The camera keys select the profile through the held modifier:
 
@@ -89,7 +104,7 @@ If a profile currently inherits gameplay values, its first adjustment copies the
 
 F5 reloads all runtime-safe settings and resets the current camera values to the newly read INI values. F10 resets the selected profile to those most recently loaded or saved values. F11 safely writes all current profile values—including their `UseGameplayValues` state—back to the INI while preserving its other settings and comments; INI files from older versions are upgraded automatically. MS Store/WinGDK installations automatically use an overwrite fallback when their package permissions prohibit atomic file replacement. F5, F11, and F12 remain available when camera adjustments or their regular hotkeys are disabled. Changes to `Developer Console` still require a game restart.
 
-F12 adds a removable `0.0001x` entry to the game's native slow-motion stack. This effectively freezes gameplay while keeping rendering, the active camera profile, camera hotkeys, and F11 saving operational. Press F12 again to remove only the mod's entry; menu pauses and authored combat slow motion can be added or removed in between without being captured as a new restore value.
+F12 opens the in-game overlay and, while it is open, adds a removable `0.0001x` entry to the game's native slow-motion stack. This effectively freezes gameplay while keeping rendering, the active camera profile, camera hotkeys, and F11 saving operational. Closing the overlay (F12 or Escape) removes only the mod's entry; menu pauses and authored combat slow motion can be added or removed in between without being captured as a new restore value. Set `FreezeOnF12 = false` in `[Overlay]` to keep game time running while the overlay is open.
 
 ### Combat, Vehicle, and Obstructed camera adjustments
 - Each profile has its own configuration section with `Enabled`, `UseGameplayValues`, and the four camera offsets.

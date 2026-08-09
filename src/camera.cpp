@@ -1,6 +1,8 @@
 #include "stdafx.h"
 #include "camera.h"
 #include "config.h"
+#include "focus.h"
+#include "overlay.h"
 #include "screen.h"
 
 #include <cmath>
@@ -131,6 +133,10 @@ namespace Camera
         bool ArrowUpWasDown = false;
         bool ArrowDownWasDown = false;
         bool TimeFreezeActive = false;
+        // Overlay requests, set on the render thread and drained in Tick.
+        std::atomic<bool> OverlaySaveRequested{false};
+        std::atomic<bool> OverlayReloadRequested{false};
+        bool LastOverlayWantFreeze = false;
         SDK::UWorld* FrozenWorld = nullptr;
         SDK::UAibouSlomoSubsystem* FreezeSlomoSubsystem = nullptr;
         int FreezeSlomoSubsystemIndex = -1;
@@ -151,6 +157,7 @@ namespace Camera
         SDK::FName StaggerWidgetClassName{};
         SDK::FName StaggerUpdateEventName{};
         SDK::FName ConversationItemClassName{};
+        SDK::FName ConversationContainerClassName{};
         SDK::FName DialogueWidgetClassName{};
         SDK::FName TelopStartEventName{};
         SDK::FName DialoguePlayEventName{};
@@ -185,6 +192,27 @@ namespace Camera
         bool EffectNamesResolved = false;
         ULONGLONG LastEffectNameResolve = 0;
 
+        // StaticClass() caches only on success: a class that stops resolving
+        // (say, renamed by a game patch) would re-scan the whole object array -
+        // materializing a string per object compared - on every call. All
+        // per-frame lookups go through this cache instead, which retries a
+        // missing class at most once per second, so a lost class degrades the
+        // feature instead of freezing the game.
+        template <auto ResolveClass>
+        SDK::UClass* CachedClass()
+        {
+            static SDK::UClass* cached = nullptr;
+            static ULONGLONG lastAttempt = 0;
+            if (cached)
+                return cached;
+            const ULONGLONG now = GetTickCount64();
+            if (lastAttempt != 0 && now - lastAttempt < 1000)
+                return nullptr;
+            lastAttempt = now;
+            cached = ResolveClass();
+            return cached;
+        }
+
         bool IsUsableObject(const SDK::UObject* object, int expectedIndex)
         {
             if (!object || expectedIndex < 0 || object->Index != expectedIndex)
@@ -207,7 +235,7 @@ namespace Camera
 
         bool IsUsableActivePlayer()
         {
-            return IsUsableObjectOfClass(ActivePlayer, ActivePlayerIndex, SDK::AAibouPlayer::StaticClass());
+            return IsUsableObjectOfClass(ActivePlayer, ActivePlayerIndex, CachedClass<&SDK::AAibouPlayer::StaticClass>());
         }
 
         bool IsUsablePlayerCamera()
@@ -215,7 +243,7 @@ namespace Camera
             return IsUsableObjectOfClass(
                 PlayerCamera,
                 PlayerCameraIndex,
-                SDK::UAibouPlayerCameraComponent::StaticClass()
+                CachedClass<&SDK::UAibouPlayerCameraComponent::StaticClass>()
             );
         }
 
@@ -224,7 +252,7 @@ namespace Camera
             return IsUsableObjectOfClass(
                 PlayerCameraManager,
                 PlayerCameraManagerIndex,
-                SDK::APlayerCameraManager::StaticClass()
+                CachedClass<&SDK::APlayerCameraManager::StaticClass>()
             );
         }
 
@@ -233,7 +261,7 @@ namespace Camera
             return IsUsableObjectOfClass(
                 CameraModifier,
                 CameraModifierIndex,
-                SDK::UCameraModifier::StaticClass()
+                CachedClass<&SDK::UCameraModifier::StaticClass>()
             );
         }
 
@@ -275,7 +303,7 @@ namespace Camera
                 && IsUsableObjectOfClass(
                     BattleStateSubsystem,
                     BattleStateSubsystemIndex,
-                    SDK::UAibouBattleStateSubsystem::StaticClass()
+                    CachedClass<&SDK::UAibouBattleStateSubsystem::StaticClass>()
                 ))
                 return;
 
@@ -284,7 +312,7 @@ namespace Camera
             BattleStateWorld = nullptr;
             LastInCombatTick = 0;
 
-            auto* subsystemClass = SDK::UAibouBattleStateSubsystem::StaticClass();
+            auto* subsystemClass = CachedClass<&SDK::UAibouBattleStateSubsystem::StaticClass>();
             auto* subsystem = subsystemClass
                 ? SDK::USubsystemBlueprintLibrary::GetWorldSubsystem(world, subsystemClass)
                 : nullptr;
@@ -303,7 +331,7 @@ namespace Camera
                 || !IsUsableObjectOfClass(
                     BattleStateSubsystem,
                     BattleStateSubsystemIndex,
-                    SDK::UAibouBattleStateSubsystem::StaticClass()
+                    CachedClass<&SDK::UAibouBattleStateSubsystem::StaticClass>()
                 )) {
                 LastInCombatTick = 0;
                 return false;
@@ -348,7 +376,7 @@ namespace Camera
 
         bool IsKuAttackTarget(const SDK::AActor* target)
         {
-            const auto* buddyClass = SDK::AAibouAIBuddy::StaticClass();
+            const auto* buddyClass = CachedClass<&SDK::AAibouAIBuddy::StaticClass>();
             return target
                 && target != ActivePlayer
                 && buddyClass
@@ -357,7 +385,7 @@ namespace Camera
 
         bool IsVehicleTarget(const SDK::AActor* target)
         {
-            const auto* vehicleClass = SDK::AAibouVehicle::StaticClass();
+            const auto* vehicleClass = CachedClass<&SDK::AAibouVehicle::StaticClass>();
             return target
                 && vehicleClass
                 && target->IsA(vehicleClass);
@@ -368,8 +396,8 @@ namespace Camera
             if (!IsUsableActivePlayer() || !ActivePlayer->AbilitySystemComponent)
                 return false;
 
-            const auto* finishAttackClass = SDK::UAibouPlayerAbilityFinishAttack::StaticClass();
-            const auto* buddyFinishAttackClass = SDK::UAibouPlayerAbilityBuddyFinishAttack::StaticClass();
+            const auto* finishAttackClass = CachedClass<&SDK::UAibouPlayerAbilityFinishAttack::StaticClass>();
+            const auto* buddyFinishAttackClass = CachedClass<&SDK::UAibouPlayerAbilityBuddyFinishAttack::StaticClass>();
             if (!finishAttackClass || !buddyFinishAttackClass)
                 return false;
 
@@ -387,7 +415,7 @@ namespace Camera
 
         bool IsFinisherCameraTarget(const SDK::AActor* target)
         {
-            const auto* cineCameraClass = SDK::AAibouCineCameraActor::StaticClass();
+            const auto* cineCameraClass = CachedClass<&SDK::AAibouCineCameraActor::StaticClass>();
             if (!target || !cineCameraClass || !target->IsA(cineCameraClass)) {
                 LatchedFinisherCamera = nullptr;
                 LatchedFinisherCameraIndex = -1;
@@ -403,7 +431,7 @@ namespace Camera
 
             if (!IsLatchedFinisherCamera) {
                 const auto* cineCamera = static_cast<const SDK::AAibouCineCameraActor*>(target);
-                const auto* grappleClass = SDK::AAibouGrappleLevelSequenceActor::StaticClass();
+                const auto* grappleClass = CachedClass<&SDK::AAibouGrappleLevelSequenceActor::StaticClass>();
                 const bool isGrappleSequence = cineCamera->OLSA
                     && cineCamera->OLSA->Class
                     && grappleClass
@@ -514,8 +542,8 @@ namespace Camera
                     );
                 }
                 else if (target
-                    && SDK::AAibouCineCameraActor::StaticClass()
-                    && target->IsA(SDK::AAibouCineCameraActor::StaticClass())) {
+                    && CachedClass<&SDK::AAibouCineCameraActor::StaticClass>()
+                    && target->IsA(CachedClass<&SDK::AAibouCineCameraActor::StaticClass>())) {
                     const auto* cineCamera = static_cast<const SDK::AAibouCineCameraActor*>(target);
                     LOG_INFO(
                         "Camera Adjustments: Leaving CineCamera target {} ({}) with sequence {} ({}) unmodified; finisher ability active: {}.",
@@ -710,7 +738,7 @@ namespace Camera
                 baseDistance = springArm->TargetArmLength;
             }
             else if (const auto* target = PlayerCameraManager->ViewTarget.Target;
-                target && target->IsA(SDK::AAibouAIBuddy::StaticClass())) {
+                target && target->IsA(CachedClass<&SDK::AAibouAIBuddy::StaticClass>())) {
                 const auto* buddy = static_cast<const SDK::AAibouAIBuddy*>(target);
                 if (buddy->BuddyCamera && buddy->BuddyCamera->CameraBoom) {
                     springArm = buddy->BuddyCamera->CameraBoom;
@@ -718,7 +746,7 @@ namespace Camera
                 }
             }
             else if (const auto* vehicleTarget = PlayerCameraManager->ViewTarget.Target;
-                vehicleTarget && vehicleTarget->IsA(SDK::AAibouVehicle::StaticClass())) {
+                vehicleTarget && vehicleTarget->IsA(CachedClass<&SDK::AAibouVehicle::StaticClass>())) {
                 const auto* vehicle = static_cast<const SDK::AAibouVehicle*>(vehicleTarget);
                 if (vehicle->VehicleCamera && vehicle->VehicleCamera->CameraBoom) {
                     springArm = vehicle->VehicleCamera->CameraBoom;
@@ -1034,14 +1062,28 @@ namespace Camera
         };
         KnownSubtitleWidget KnownSubtitleWidgets[16]{};
         int KnownSubtitleWidgetCount = 0;
+        // Mirrors the number of unresolved registry entries so the maintenance
+        // check on every ProcessEvent call stays two loads instead of a scan.
+        int UnresolvedSubtitleWidgetCount = 0;
         float AppliedSubtitleScale = 1.0f;
         ULONGLONG LastSubtitleMaintenance = 0;
+
+        void RecountUnresolvedSubtitleWidgets()
+        {
+            int unresolved = 0;
+            for (int i = 0; i < KnownSubtitleWidgetCount; ++i) {
+                if (!KnownSubtitleWidgets[i].Resolved)
+                    ++unresolved;
+            }
+            UnresolvedSubtitleWidgetCount = unresolved;
+        }
 
         void RegisterSubtitleWidget(SDK::UWidget* widget, bool resolved)
         {
             for (int i = 0; i < KnownSubtitleWidgetCount; ++i) {
                 if (KnownSubtitleWidgets[i].Widget == widget && KnownSubtitleWidgets[i].Index == widget->Index) {
                     KnownSubtitleWidgets[i].Resolved = resolved;
+                    RecountUnresolvedSubtitleWidgets();
                     return;
                 }
             }
@@ -1053,9 +1095,10 @@ namespace Camera
                     KnownSubtitleWidgets[alive++] = KnownSubtitleWidgets[i];
             }
             KnownSubtitleWidgetCount = alive;
-            if (KnownSubtitleWidgetCount >= static_cast<int>(std::size(KnownSubtitleWidgets)))
-                return; // fail safe: the per-event path still covers this widget
-            KnownSubtitleWidgets[KnownSubtitleWidgetCount++] = {widget, widget->Index, resolved};
+            if (KnownSubtitleWidgetCount < static_cast<int>(std::size(KnownSubtitleWidgets)))
+                KnownSubtitleWidgets[KnownSubtitleWidgetCount++] = {widget, widget->Index, resolved};
+            // else fail safe: the per-event path still covers this widget
+            RecountUnresolvedSubtitleWidgets();
         }
 
         // The dialogue window's layout does not adapt to the font size: the
@@ -1184,8 +1227,11 @@ namespace Camera
         }
 
         // Walks the dialogue widget and scales every fixed layout extent it
-        // contains (nested user widgets included).
-        void ScaleSubtitleLayout(SDK::UWidget* widget, float scale)
+        // contains (nested user widgets included). skipBox stays at its shipped
+        // extents: the telop container recomputes its item box from the line
+        // count, and a scaled "original" captured mid-recompute would pin the
+        // box to whatever line count happened to be on screen first.
+        void ScaleSubtitleLayout(SDK::UWidget* widget, float scale, const SDK::USizeBox* skipBox = nullptr)
         {
             if (!widget)
                 return;
@@ -1193,13 +1239,13 @@ namespace Camera
             if (widget->Slot && widget->Slot->IsA(SDK::UCanvasPanelSlot::StaticClass()))
                 ScaleCanvasSlot(static_cast<SDK::UCanvasPanelSlot*>(widget->Slot), scale);
 
-            if (widget->IsA(SDK::USizeBox::StaticClass()))
+            if (widget != skipBox && widget->IsA(SDK::USizeBox::StaticClass()))
                 ScaleSizeBox(static_cast<SDK::USizeBox*>(widget), scale);
 
             if (widget->IsA(SDK::UUserWidget::StaticClass())) {
                 auto* userWidget = static_cast<SDK::UUserWidget*>(widget);
                 if (userWidget->WidgetTree && userWidget->WidgetTree->RootWidget)
-                    ScaleSubtitleLayout(userWidget->WidgetTree->RootWidget, scale);
+                    ScaleSubtitleLayout(userWidget->WidgetTree->RootWidget, scale, skipBox);
                 return;
             }
 
@@ -1207,7 +1253,7 @@ namespace Camera
                 auto* panel = static_cast<SDK::UPanelWidget*>(widget);
                 for (SDK::UPanelSlot* slot : panel->Slots) {
                     if (slot)
-                        ScaleSubtitleLayout(slot->Content, scale);
+                        ScaleSubtitleLayout(slot->Content, scale, skipBox);
                 }
             }
         }
@@ -1580,9 +1626,68 @@ namespace Camera
             return resolved;
         }
 
+        // The exploration and cutscene subtitles ("telop") are pooled items
+        // inside a conversation container. The container carries the placement
+        // that has to move with the font, but it fires none of the matched
+        // events itself, so it is reached from an item that does.
+        SDK::UWidget* FindOwningTelopContainer(SDK::UWidget* widget)
+        {
+            if (ConversationContainerClassName.IsNone())
+                return nullptr;
+
+            SDK::UWidget* current = widget;
+            for (int level = 0; level < 8 && current; ++level) {
+                // Climb to the root of the widget tree this widget sits in.
+                // Bounded: a parent chain that ever pointed back at itself
+                // would otherwise hang the game thread.
+                for (int hop = 0; hop < 32 && current->Slot && current->Slot->Parent; ++hop)
+                    current = current->Slot->Parent;
+
+                // A widget tree's outer is the user widget that owns it.
+                SDK::UObject* tree = current->Outer;
+                SDK::UObject* owner = tree ? tree->Outer : nullptr;
+                if (!owner || !owner->IsA(SDK::UUserWidget::StaticClass()))
+                    return nullptr;
+                if (owner->IsA(ConversationContainerClassName))
+                    return static_cast<SDK::UWidget*>(owner);
+
+                current = static_cast<SDK::UWidget*>(owner);
+            }
+            return nullptr;
+        }
+
+        void ScaleTelopContainerLayout(SDK::UWidget* widget, float scale)
+        {
+            auto* container = static_cast<SDK::UAibouConversationContainerWidget*>(widget);
+
+            static SDK::UWidget* loggedContainer = nullptr;
+            if (loggedContainer != widget) {
+                loggedContainer = widget;
+                LOG_INFO(
+                    "Subtitles: Telop container {} ({}): line height {}, max lines {}, container size {}x{}.",
+                    widget->GetName(), widget->Class->GetName(),
+                    container->LineHeight, container->MaxTextLine,
+                    container->ContainerSize.X, container->ContainerSize.Y
+                );
+            }
+
+            ScaleSubtitleLayout(widget, scale, container->ItemContainerSizeBox);
+        }
+
         bool ScaleSubtitleWidget(SDK::UWidget* widget, float scale)
         {
             bool resolved = ScaleSubtitleTreeFonts(widget, scale);
+
+            // A telop item carries no placement of its own; the container it
+            // hangs in does, and it is reached from the item because it fires
+            // none of the matched events itself.
+            if (widget->IsA(ConversationItemClassName)) {
+                if (auto* container = FindOwningTelopContainer(widget))
+                    ScaleTelopContainerLayout(container, scale);
+            }
+            else if (widget->IsA(ConversationContainerClassName)) {
+                ScaleTelopContainerLayout(widget, scale);
+            }
 
             // The dialogue window exposes its text blocks as native members;
             // scale them directly so the fix cannot depend on how deeply the
@@ -1617,6 +1722,15 @@ namespace Camera
             // long-lived widget that may never fire another matching event,
             // so a later F5 change can only reach it through the sweep.
             RegisterSubtitleWidget(widget, resolved || scale == 1.0f);
+
+            // The telop container outlives the pooled items it shows, and it
+            // fires no matched event of its own; registering it here (never
+            // from inside the sweep, which iterates this registry) is what
+            // lets an F5 change and the restore to 1.0 reach its placement.
+            if (widget->IsA(ConversationItemClassName)) {
+                if (auto* container = FindOwningTelopContainer(widget))
+                    RegisterSubtitleWidget(container, true);
+            }
             if (scale == 1.0f)
                 return;
 
@@ -1726,13 +1840,11 @@ namespace Camera
             if (KnownSubtitleWidgetCount == 0)
                 return;
 
+            // This runs on every ProcessEvent call in the game; the steady
+            // state must get out on these two compares alone.
             const float scale = Config::SubtitleScale.Get();
-            bool needsWork = scale != AppliedSubtitleScale;
-            if (!needsWork && scale != 1.0f) {
-                for (int i = 0; i < KnownSubtitleWidgetCount && !needsWork; ++i)
-                    needsWork = !KnownSubtitleWidgets[i].Resolved;
-            }
-            if (!needsWork)
+            if (scale == AppliedSubtitleScale
+                && (scale == 1.0f || UnresolvedSubtitleWidgetCount == 0))
                 return;
 
             const ULONGLONG now = GetTickCount64();
@@ -1761,6 +1873,7 @@ namespace Camera
                 KnownSubtitleWidgets[i].Resolved =
                     ScaleSubtitleWidget(KnownSubtitleWidgets[i].Widget, scale) || scale == 1.0f;
             }
+            RecountUnresolvedSubtitleWidgets();
             if (scale == 1.0f) {
                 RestoreKnownTextStyles();
                 RestoreKnownStyleRows();
@@ -1868,6 +1981,21 @@ namespace Camera
             }
         }
 
+        // Reads a scalar parameter straight from the dynamic instance's
+        // override array. K2_GetScalarParameterValue would dispatch through
+        // ProcessEvent (re-entering the mod's own hook) on every read at the
+        // input-poll rate; the game writes these parameters onto the instance
+        // itself, so the override array is authoritative here. Returns
+        // fallback while the game has not written the parameter yet.
+        float ReadOverriddenScalar(const SDK::UMaterialInstanceDynamic* material, const SDK::FName& name, float fallback)
+        {
+            for (const auto& scalar : material->ScalarParameterValues) {
+                if (scalar.ParameterInfo.Name == name)
+                    return scalar.ParameterValue;
+            }
+            return fallback;
+        }
+
         // The game keeps writing its damage prediction (aiming with the bow)
         // to PredictionRatio, which the donor graph does not know. Render the
         // preview through the donor's diff layer instead: drop the solid fill
@@ -1883,7 +2011,7 @@ namespace Camera
                 if (!IsUsableObject(entry.Material, entry.Index))
                     continue;
 
-                const float prediction = entry.Material->K2_GetScalarParameterValue(PredictionRatioParamName);
+                const float prediction = ReadOverriddenScalar(entry.Material, PredictionRatioParamName, 0.0f);
                 if (prediction <= 0.0f) {
                     if (entry.PreviewActive) {
                         entry.PreviewActive = false;
@@ -1894,7 +2022,7 @@ namespace Camera
                     }
                     else {
                         // Track the authoritative fill while not previewing.
-                        entry.GameFillrate = entry.Material->K2_GetScalarParameterValue(FillrateParamName);
+                        entry.GameFillrate = ReadOverriddenScalar(entry.Material, FillrateParamName, entry.GameFillrate);
                     }
                     continue;
                 }
@@ -1904,7 +2032,7 @@ namespace Camera
                 entry.LastPrediction = prediction;
                 entry.PreviewActive = true;
                 if (entry.GameFillrate < 0.0f)
-                    entry.GameFillrate = entry.Material->K2_GetScalarParameterValue(FillrateParamName);
+                    entry.GameFillrate = ReadOverriddenScalar(entry.Material, FillrateParamName, 0.0f);
 
                 const float previewFill = entry.GameFillrate - prediction > 0.0f
                     ? entry.GameFillrate - prediction
@@ -2103,7 +2231,9 @@ namespace Camera
                 && (function->Name == WidgetConstructName
                     || function->Name == TelopStartEventName
                     || function->Name == DialoguePlayEventName)
-                && (context->IsA(ConversationItemClassName) || context->IsA(DialogueWidgetClassName))) {
+                && (context->IsA(ConversationItemClassName)
+                    || context->IsA(ConversationContainerClassName)
+                    || context->IsA(DialogueWidgetClassName))) {
                 ApplySubtitleScale(static_cast<SDK::UWidget*>(const_cast<SDK::UObject*>(context)));
             }
             MaintainSubtitleScale(context);
@@ -2202,6 +2332,7 @@ namespace Camera
             StaggerWidgetClassName = SDK::UAibouStatusStaggerGaugeWidget::StaticName();
             StaggerUpdateEventName = SDK::BasicFilesImplUtils::StringToName(L"OnUpdateStaggerValue");
             ConversationItemClassName = SDK::UAibouConversationItemWidget::StaticName();
+            ConversationContainerClassName = SDK::UAibouConversationContainerWidget::StaticName();
             DialogueWidgetClassName = SDK::UAibouDialogueWidget::StaticName();
             TelopStartEventName = SDK::BasicFilesImplUtils::StringToName(L"PlayStartTelop");
             DialoguePlayEventName = SDK::BasicFilesImplUtils::StringToName(L"BP_OnPlayDialogue");
@@ -2407,13 +2538,10 @@ namespace Camera
 
         bool IsGameWindowForeground()
         {
-            const HWND foregroundWindow = GetForegroundWindow();
-            if (!foregroundWindow)
-                return false;
-
-            DWORD processId = 0;
-            GetWindowThreadProcessId(foregroundWindow, &processId);
-            return processId == GetCurrentProcessId();
+            // Through Focus: with the background-behaviour option enabled the
+            // game is handed its own window while it is in the background, and
+            // the hotkeys must keep seeing the real state.
+            return Focus::IsGameWindowForeground();
         }
 
         bool WasPressed(int virtualKey, bool& wasDown)
@@ -2640,7 +2768,7 @@ namespace Camera
                     && IsUsableObjectOfClass(
                         FreezeSlomoSubsystem,
                         FreezeSlomoSubsystemIndex,
-                        SDK::UAibouSlomoSubsystem::StaticClass()
+                        CachedClass<&SDK::UAibouSlomoSubsystem::StaticClass>()
                     )) {
                     if (EndFreezeSlomo(FreezeSlomoSubsystem, FreezeSlomoHandle)) {
                         if (const auto currentRate = GetCurrentSlomoRate(FreezeSlomoSubsystem)) {
@@ -2669,7 +2797,7 @@ namespace Camera
                 return;
             }
 
-            auto* slomoClass = SDK::UAibouSlomoSubsystem::StaticClass();
+            auto* slomoClass = CachedClass<&SDK::UAibouSlomoSubsystem::StaticClass>();
             auto* subsystem = slomoClass
                 ? SDK::USubsystemBlueprintLibrary::GetWorldSubsystem(world, slomoClass)
                 : nullptr;
@@ -2713,8 +2841,32 @@ namespace Camera
             if (WasPressed(VK_F11, F11WasDown))
                 SaveRuntimeSettings();
 
+            // F12 drives the overlay; the freeze follows the overlay state in
+            // SyncOverlayRequests so Escape (handled on the render thread)
+            // unfreezes exactly like a second F12.
             if (WasPressed(VK_F12, F12WasDown))
-                ToggleTimeFreeze();
+                Overlay::Toggle();
+        }
+
+        // Applies overlay-side state changes on the game thread: the freeze
+        // uses engine calls and the save/reload do file I/O, neither of which
+        // may run in the Present hook.
+        void SyncOverlayRequests()
+        {
+            // Only desired-state transitions call the engine, so a freeze that
+            // fails (no world yet) does not retry-spam every poll.
+            const bool wantFreeze = Overlay::IsOpen() && Config::OverlayFreeze;
+            if (wantFreeze != LastOverlayWantFreeze) {
+                LastOverlayWantFreeze = wantFreeze;
+                if (wantFreeze != TimeFreezeActive)
+                    ToggleTimeFreeze();
+            }
+
+            if (OverlayReloadRequested.exchange(false) && Config::Reload())
+                LoadSettingsFromConfig("overlay reload");
+
+            if (OverlaySaveRequested.exchange(false))
+                SaveRuntimeSettings();
         }
 
         bool HandleHotkeys(bool gameWindowForeground)
@@ -2897,14 +3049,22 @@ namespace Camera
         // The vehicle interior keeps the player as the view target and only
         // blends the camera, so the profile trigger is the game's own
         // "is in vehicle" flag, polled through its Lua command interface.
+        ULONGLONG LastVehicleInteriorPoll = 0;
+
         void UpdateVehicleInteriorState()
         {
-            PlayerInVehicleInterior = false;
+            if (!Config::AdjustVehicleCamera || VehicleUseGameplayValues || !IsUsableActivePlayer()) {
+                PlayerInVehicleInterior = false;
+                return;
+            }
 
-            if (!Config::AdjustVehicleCamera || VehicleUseGameplayValues)
+            // The poll is a ProcessEvent dispatch through the game's Lua
+            // command interface; entering or leaving the interior is not a
+            // sub-200 ms event, so it does not need the full input-poll rate.
+            const ULONGLONG now = GetTickCount64();
+            if (LastVehicleInteriorPoll != 0 && now - LastVehicleInteriorPoll < 200)
                 return;
-            if (!IsUsableActivePlayer())
-                return;
+            LastVehicleInteriorPoll = now;
 
             auto* commandDefault = SDK::UAibouLuaObjectVehicleCommand::GetDefaultObj();
             if (!commandDefault || !commandDefault->Class)
@@ -2945,7 +3105,7 @@ namespace Camera
                 && IsUsableObjectOfClass(
                     MouseSmoothingSettings,
                     MouseSmoothingSettingsIndex,
-                    SDK::UInputSettings::StaticClass()
+                    CachedClass<&SDK::UInputSettings::StaticClass>()
                 );
 
             if (!Config::DisableMouseSmoothing) {
@@ -3070,13 +3230,13 @@ namespace Camera
             auto* target = PlayerCameraManager->ViewTarget.Target;
             if (!target)
                 return;
-            if (const auto* buddyClass = SDK::AAibouAIBuddy::StaticClass();
+            if (const auto* buddyClass = CachedClass<&SDK::AAibouAIBuddy::StaticClass>();
                 buddyClass && target->IsA(buddyClass)) {
                 const auto* buddy = static_cast<const SDK::AAibouAIBuddy*>(target);
                 if (buddy->BuddyCamera)
                     OverrideSpringArmLag(buddy->BuddyCamera->CameraBoom);
             }
-            else if (const auto* vehicleClass = SDK::AAibouVehicle::StaticClass();
+            else if (const auto* vehicleClass = CachedClass<&SDK::AAibouVehicle::StaticClass>();
                 vehicleClass && target->IsA(vehicleClass)) {
                 const auto* vehicle = static_cast<const SDK::AAibouVehicle*>(target);
                 if (vehicle->VehicleCamera)
@@ -3099,14 +3259,14 @@ namespace Camera
                 ResolveBattleStateSubsystem(world);
 
             auto* character = SDK::UGameplayStatics::GetPlayerCharacter(world, 0);
-            const auto* playerClass = SDK::AAibouPlayer::StaticClass();
+            const auto* playerClass = CachedClass<&SDK::AAibouPlayer::StaticClass>();
             if (!character || !playerClass)
                 return;
 
             // While driving, the possessed pawn is the vehicle; the player pawn
             // survives on board. Redirect so the camera caches stay fresh and
             // the modifier can be recreated mid-ride.
-            if (const auto* vehicleClass = SDK::AAibouVehicle::StaticClass();
+            if (const auto* vehicleClass = CachedClass<&SDK::AAibouVehicle::StaticClass>();
                 vehicleClass && character->IsA(vehicleClass)) {
                 auto* playerPawn = static_cast<SDK::AAibouVehicle*>(character)->PlayerPawn;
                 if (!playerPawn)
@@ -3119,12 +3279,12 @@ namespace Camera
 
             auto* player = static_cast<SDK::AAibouPlayer*>(character);
             auto* camera = player->PlayerCamera;
-            const auto* cameraClass = SDK::UAibouPlayerCameraComponent::StaticClass();
+            const auto* cameraClass = CachedClass<&SDK::UAibouPlayerCameraComponent::StaticClass>();
             if (!camera || !cameraClass || !camera->IsA(cameraClass))
                 return;
 
             auto* manager = SDK::UGameplayStatics::GetPlayerCameraManager(world, 0);
-            const auto* managerClass = SDK::APlayerCameraManager::StaticClass();
+            const auto* managerClass = CachedClass<&SDK::APlayerCameraManager::StaticClass>();
             if (!manager || !managerClass || !manager->IsA(managerClass))
                 return;
 
@@ -3167,6 +3327,122 @@ namespace Camera
         Initialized = true;
     }
 
+    namespace
+    {
+        Settings* OverlayProfileSettings(OverlayProfile profile)
+        {
+            switch (profile) {
+            case OverlayProfile::Gameplay:   return &RuntimeSettings;
+            case OverlayProfile::Combat:     return &CombatSettings;
+            case OverlayProfile::Vehicle:    return &VehicleSettings;
+            case OverlayProfile::Obstructed: return &ObstructedSettings;
+            case OverlayProfile::KuAttack:   return &KuAttackSettings;
+            case OverlayProfile::Finisher:   return &FinisherSettings;
+            default:                         return nullptr;
+            }
+        }
+
+        bool* OverlayUseGameplayFlag(OverlayProfile profile)
+        {
+            switch (profile) {
+            case OverlayProfile::Combat:     return &CombatUseGameplayValues;
+            case OverlayProfile::Vehicle:    return &VehicleUseGameplayValues;
+            case OverlayProfile::Obstructed: return &ObstructedUseGameplayValues;
+            case OverlayProfile::KuAttack:   return &KuAttackUseGameplayValues;
+            case OverlayProfile::Finisher:   return &FinisherUseGameplayValues;
+            default:                         return nullptr;
+            }
+        }
+    }
+
+    OverlayProfileValues GetProfileValues(OverlayProfile profile)
+    {
+        const Settings* settings = OverlayProfileSettings(profile);
+        if (!settings)
+            return {};
+        return {
+            settings->FOVOffset,
+            settings->DistanceOffset,
+            settings->HorizontalOffset,
+            settings->VerticalOffset,
+        };
+    }
+
+    void SetProfileValues(OverlayProfile profile, const OverlayProfileValues& values)
+    {
+        Settings* settings = OverlayProfileSettings(profile);
+        if (!settings)
+            return;
+        settings->FOVOffset = std::clamp(values.FOVOffset, -60.0f, 60.0f);
+        settings->DistanceOffset = std::clamp(values.DistanceOffset, -500.0f, 2000.0f);
+        settings->HorizontalOffset = std::clamp(values.HorizontalOffset, MinPositionOffset, MaxPositionOffset);
+        settings->VerticalOffset = std::clamp(values.VerticalOffset, MinPositionOffset, MaxPositionOffset);
+
+        // Overlay edits must read as instant, exactly like the hotkeys; only
+        // the automatic profile transitions are eased.
+        if (profile == OverlayProfile::Gameplay
+            || profile == OverlayProfile::Combat
+            || profile == OverlayProfile::Obstructed)
+            BlendInitialized = false;
+    }
+
+    bool GetUseGameplayValues(OverlayProfile profile)
+    {
+        const bool* flag = OverlayUseGameplayFlag(profile);
+        return flag && *flag;
+    }
+
+    void SetUseGameplayValues(OverlayProfile profile, bool value)
+    {
+        bool* flag = OverlayUseGameplayFlag(profile);
+        if (!flag || *flag == value)
+            return;
+
+        if (!value) {
+            // Seed from what is currently rendered so the first edit does not
+            // pop - the hotkey path does the same. Deliberately no engine
+            // calls here (this runs on the render thread): the combat check is
+            // the last profile the game thread reported.
+            const Settings* seed = LastCameraProfile == CameraProfile::Combat
+                ? &CombatSettings
+                : &RuntimeSettings;
+            if (Settings* settings = OverlayProfileSettings(profile); settings && settings != seed)
+                *settings = *seed;
+        }
+        *flag = value;
+        BlendInitialized = false;
+    }
+
+    int GetActiveProfile()
+    {
+        if (!Config::AdjustCamera)
+            return -1;
+        switch (LastCameraProfile) {
+        case CameraProfile::Gameplay:   return static_cast<int>(OverlayProfile::Gameplay);
+        case CameraProfile::Combat:     return static_cast<int>(OverlayProfile::Combat);
+        case CameraProfile::Vehicle:    return static_cast<int>(OverlayProfile::Vehicle);
+        case CameraProfile::Obstructed: return static_cast<int>(OverlayProfile::Obstructed);
+        case CameraProfile::KuAttack:   return static_cast<int>(OverlayProfile::KuAttack);
+        case CameraProfile::Finisher:   return static_cast<int>(OverlayProfile::Finisher);
+        default:                        return -1;
+        }
+    }
+
+    bool IsTimeFreezeActive()
+    {
+        return TimeFreezeActive;
+    }
+
+    void RequestConfigSave()
+    {
+        OverlaySaveRequested.store(true);
+    }
+
+    void RequestConfigReload()
+    {
+        OverlayReloadRequested.store(true);
+    }
+
     void Tick()
     {
         if (!Initialized)
@@ -3188,6 +3464,7 @@ namespace Camera
         const bool gameWindowForeground = IsGameWindowForeground();
         LogInputDiagnostics();
         HandleConfigHotkeys(gameWindowForeground);
+        SyncOverlayRequests();
         UpdateVehicleInteriorState();
         UpdateGaugePredictions();
         UpdateMouseSmoothingOverride();
