@@ -45,6 +45,11 @@ namespace GfxInit
             KindRelated,     // contains dxgi/d3d12/nvngx/sl. but is not one of the above
         };
 
+        // ID3D12DeviceFactory: IUnknown 0-2, then InitializeFromGlobalState,
+        // ApplyToGlobalState, SetFlags, GetFlags, GetConfigurationInterface,
+        // EnableExperimentalFeatures, CreateDevice - read off d3d12.h, not guessed.
+        constexpr size_t DeviceFactoryCreateDeviceIndex = 9;
+
         // The entry points mode 2 takes over. The first four have real wrappers, the last
         // two are handed to the interposer directly if it exports them.
         constexpr const char* RedirectedNames[] = {
@@ -54,6 +59,10 @@ namespace GfxInit
             "D3D12CreateDevice",
             "D3D12GetDebugInterface",
             "D3D12EnableExperimentalFeatures",
+            // The Agility SDK route. This build never calls D3D12CreateDevice - the loader
+            // detour only ever records D3D12GetInterface - so without this one Streamline
+            // learns about the device far too late (docs, Addendum 16).
+            "D3D12GetInterface",
         };
 
         //
@@ -527,6 +536,7 @@ namespace GfxInit
         WrapperTarget targetCreateDXGIFactory;
         WrapperTarget targetCreateDXGIFactory1;
         WrapperTarget targetCreateDXGIFactory2;
+        WrapperTarget targetD3D12GetInterface;
 
         WrapperTarget* WrapperSlotFor(const char* name)
         {
@@ -534,6 +544,7 @@ namespace GfxInit
             if (strcmp(name, "CreateDXGIFactory") == 0)  return &targetCreateDXGIFactory;
             if (strcmp(name, "CreateDXGIFactory1") == 0) return &targetCreateDXGIFactory1;
             if (strcmp(name, "CreateDXGIFactory2") == 0) return &targetCreateDXGIFactory2;
+            if (strcmp(name, "D3D12GetInterface") == 0)  return &targetD3D12GetInterface;
             return nullptr;
         }
 
@@ -1105,6 +1116,136 @@ namespace GfxInit
             return hr;
         }
 
+        //
+        // ------------------------------------------------------- the Agility SDK device path
+        //
+        // Why this exists at all: the loader detour's own 60 second summary lists exactly two
+        // functions this build ever resolves out of d3d12.dll - D3D12GetInterface and
+        // D3D12SerializeVersionedRootSignature. D3D12CreateDevice appears NOWHERE. The game
+        // creates its device through ID3D12DeviceFactory, the Agility SDK route, matching the
+        // D3D12 subfolder next to the executable.
+        //
+        // The consequence is a matter of TIMING, not of a missing call. Handing the device to
+        // Streamline from swapchain creation (swapchain.cpp) works, but by then the game's
+        // command queue already exists - it is the argument of that very call. sl.dlss_g
+        // installs a slHookCreateCommandQueue hook; if Streamline does not know the device
+        // when the queue is made, that hook never fires and DLSS-G has no present queue to
+        // attach to. The reference run gets the device at device-creation time, ~230 ms before
+        // its swapchain, and its chain comes out expanded. Ours learns it at swapchain time
+        // and Streamline allocates the frame-generation working set only to free it again.
+        //
+        // So the factory is wrapped here and the device is announced the moment it exists.
+        //
+        safetyhook::VmtHook deviceFactoryVmt{};
+        safetyhook::VmHook  deviceFactoryCreateDevice{};
+        std::atomic<bool>   deviceFactoryHooked{ false };
+
+        using CreateDeviceFn = HRESULT (STDMETHODCALLTYPE*)(
+            ID3D12DeviceFactory*, IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+
+        void AnnounceDeviceToStreamline(void* device, const char* origin)
+        {
+            if (!device || Streamline::Device()) return;
+
+            int code = 0;
+            const char* resultName = "";
+            if (!Streamline::SetD3DDevice(device, code, resultName)) {
+                Log(std::format("{}: slSetD3DDevice is unavailable - Streamline is not initialised yet.", origin));
+                return;
+            }
+            if (code != 0) {
+                Log(std::format("{}: slSetD3DDevice returned {} ({}) - the device was NOT accepted.",
+                    origin, code, resultName));
+                return;
+            }
+
+            Log(std::format("{}: slSetD3DDevice returned {} ({}). Streamline now knows the device BEFORE the game "
+                            "creates its command queues, which is the ordering the reference run has and the "
+                            "swapchain-time hand-over could never reach.", origin, code, resultName));
+
+            DlssG::OnStreamlineDeviceSet();
+        }
+
+        HRESULT STDMETHODCALLTYPE DeviceFactoryCreateDevice_Detour(
+            ID3D12DeviceFactory* self, IUnknown* adapter, D3D_FEATURE_LEVEL featureLevel,
+            REFIID riid, void** ppvDevice)
+        {
+            EnsureStreamlineReady("ID3D12DeviceFactory::CreateDevice");
+
+            const HRESULT hr = deviceFactoryCreateDevice.original<CreateDeviceFn>()(
+                self, adapter, featureLevel, riid, ppvDevice);
+
+            if (SUCCEEDED(hr) && ppvDevice && *ppvDevice) {
+                if (RecordAndAskToLog("wrapper!ID3D12DeviceFactory::CreateDevice")) {
+                    Log(std::format("ID3D12DeviceFactory::CreateDevice(featureLevel 0x{:04X}, riid {}) -> device "
+                                    "0x{:016x}. This is the Agility SDK route; D3D12CreateDevice is never called on "
+                                    "this build.", static_cast<uint32_t>(featureLevel), DescribeIid(riid),
+                        reinterpret_cast<uintptr_t>(*ppvDevice)));
+                }
+                AnnounceDeviceToStreamline(*ppvDevice, "ID3D12DeviceFactory::CreateDevice");
+            }
+
+            return hr;
+        }
+
+        HRESULT WINAPI D3D12GetInterface_Hook(REFCLSID rclsid, REFIID riid, void** ppvDebug)
+        {
+            void* raw = ResolveWrapperTarget(targetD3D12GetInterface, "D3D12GetInterface", KindD3D12);
+            if (!raw)
+                return E_FAIL;
+
+            HRESULT hr = E_FAIL;
+            try {
+                hr = reinterpret_cast<HRESULT (WINAPI*)(REFCLSID, REFIID, void**)>(raw)(rclsid, riid, ppvDebug);
+            }
+            catch (...) {
+                Log("D3D12GetInterface raised a C++ exception; the call is reported as failed.");
+                return E_FAIL;
+            }
+
+            if (FAILED(hr) || !ppvDebug || !*ppvDebug)
+                return hr;
+
+            // Only the device factory is of interest. Every other CLSID - the SDK
+            // configuration, the debug interfaces - is handed back untouched.
+            if (riid != __uuidof(ID3D12DeviceFactory))
+                return hr;
+
+            if (deviceFactoryHooked.exchange(true))
+                return hr;   // one factory is enough; a second would clone the same vtable
+
+            try {
+                auto vmt = safetyhook::VmtHook::create(*ppvDebug);
+                if (!vmt) {
+                    Log("the ID3D12DeviceFactory vtable could not be cloned; the device will only reach Streamline "
+                        "at swapchain creation.");
+                    deviceFactoryHooked.store(false);
+                    return hr;
+                }
+                deviceFactoryVmt = std::move(*vmt);
+
+                auto hook = deviceFactoryVmt.hook_method(
+                    DeviceFactoryCreateDeviceIndex, reinterpret_cast<void*>(&DeviceFactoryCreateDevice_Detour));
+                if (!hook) {
+                    Log("ID3D12DeviceFactory::CreateDevice could not be hooked.");
+                    deviceFactoryVmt.reset();
+                    deviceFactoryHooked.store(false);
+                    return hr;
+                }
+                deviceFactoryCreateDevice = std::move(*hook);
+
+                Log(std::format("ID3D12DeviceFactory 0x{:016x} hooked (CreateDevice, vtable index {}). The device will "
+                                "be announced to Streamline the moment it is created.",
+                    reinterpret_cast<uintptr_t>(*ppvDebug), DeviceFactoryCreateDeviceIndex));
+            }
+            catch (...) {
+                Log("hooking ID3D12DeviceFactory raised an exception; it is handed back untouched.");
+                deviceFactoryHooked.store(false);
+            }
+
+            return hr;
+        }
+
         HRESULT WINAPI CreateDXGIFactory_Hook(REFIID riid, void** ppFactory)
         {
             return CreateFactoryCommon("CreateDXGIFactory", targetCreateDXGIFactory, 0, false, riid, ppFactory);
@@ -1244,6 +1385,10 @@ namespace GfxInit
             }
 
             if (kind == KindDxgi) {
+                if (strcmp(name, "D3D12GetInterface") == 0)
+                    return wrapper(reinterpret_cast<void*>(&D3D12GetInterface_Hook),
+                                   "our D3D12GetInterface_Hook (forwards to the real d3d12.dll and wraps "
+                                   "ID3D12DeviceFactory so the device reaches Streamline when it is created)");
                 if (strcmp(name, "CreateDXGIFactory") == 0)
                     return wrapper(reinterpret_cast<void*>(&CreateDXGIFactory_Hook),
                                    "our CreateDXGIFactory_Hook (forwards to sl.interposer.dll!CreateDXGIFactory)");

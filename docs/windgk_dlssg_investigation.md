@@ -1179,3 +1179,43 @@ dimensionieren, die zu diesem Zeitpunkt noch gar nicht vollständig sein können
 
 **Default umgestellt:** `[DLSSG] EarlyEnable = false`. Das ist die Reihenfolge des
 Referenzlaufs — Optionen erst, wenn die Swapchain steht und echte Größen bekannt sind.
+
+---
+
+## Addendum 16: Nicht der Aufruf fehlte, sondern der Zeitpunkt
+
+Lauf vom 2026-08-09, 10:18–10:20, mit `EarlyEnable = false`.
+
+**Auch der Early-Enable war es nicht.** Kein `slDLSSGSetOptions` vor der Erstellung — und
+weiterhin `Created swap-chain … buffers 2 (requested 3)`, kein `interpolation state
+changed`, `FRAMES PRESENTED` 1. Damit ist die Hypothese aus Addendum 15 widerlegt; der
+Default bleibt trotzdem `false`, weil der Referenzlauf belegt, dass der frühe Aufruf
+jedenfalls nicht nötig ist.
+
+**Was der Lauf stattdessen zeigt, ist ein Zeitpunkt.** Die Reihenfolge auf unserer Seite:
+
+```
++4922 ms  CreateSwapChain: the game asked for BufferCount 3   <- die Command-Queue des
+                                                                 Spiels ist das Argument,
+                                                                 existiert also bereits
++6750 ms  slSetD3DDevice returned 0 (eOk) - handed over HERE, from swapchain creation
++6797 ms  linkSwapchainToCmdQueue] Created swap-chain … buffers 2
+```
+
+Im Referenzlauf bekommt Streamline das Device bei dessen **Erzeugung**, rund 230 ms vor der
+Swapchain — und damit bevor das Spiel seine Command-Queues anlegt.
+
+`sl.dlss_g` installiert einen `slHookCreateCommandQueue`-Hook. Kennt Streamline das Device
+nicht, wenn die Queue entsteht, feuert dieser Hook nie und DLSS-G hat keine Present-Queue,
+an die es sich hängen könnte. Genau dazu passt das beobachtete Verhalten: Streamline legt
+den kompletten Arbeitssatz an (dieselben fünf Blöcke wie die Referenz) und gibt ihn
+unmittelbar wieder frei.
+
+Die Übergabe aus der Swapchain-Erstellung (Addendum 12) war also richtig, aber
+prinzipbedingt zu spät: an dieser Stelle ist die Queue schon da.
+
+**Korrektur.** `D3D12GetInterface` wird jetzt mit umgeleitet. Fragt das Spiel darüber eine
+`ID3D12DeviceFactory` an, wird deren vtable geklont und `CreateDevice` (Index 9, aus
+`d3d12.h` abgelesen, nicht geraten) abgefangen. Das Device geht in dem Moment an
+`slSetD3DDevice`, in dem es entsteht — vor jeder Command-Queue. Die Übergabe aus der
+Swapchain bleibt als Auffangnetz bestehen; wer zuerst kommt, gewinnt.
