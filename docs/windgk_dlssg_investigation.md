@@ -1084,3 +1084,52 @@ gewinnen ist.
 Nebenbei korrigiert: die Zeile `redirection state: … device handed to SL = no` fragt jetzt
 Streamline statt der eigenen Buchführung von gfxinit. Sie meldete „no", während die
 Übergabe über den neuen Weg längst stattgefunden hatte.
+
+---
+
+## Addendum 14: Der Referenzlauf — Streamline erweitert die Kette bei OptiScaler, bei uns nicht
+
+Referenzlauf vom 2026-08-09, 09:37, OptiScaler mit `FrameGen.FGInput: Upscaler` und
+`FrameGen.FGOutput: DLSSGWithNvngx`, dieselbe Maschine, dasselbe Spiel, derselbe
+Streamline 2.12. Dieser Lauf **generiert** — belegt durch
+`dlfgPresent.cpp:1030[presentCommon] DLSS-G interpolation state changed from disabled to
+enabled (mode=sl::DLSSGMode::eOn)`. Diese Zeile fehlt in jedem unserer Läufe.
+
+**Der harte, quantitative Unterschied:**
+
+```
+OptiScaler:  Created swap-chain 0x263423da850 (5120,1440) - buffers 6 (requested 3)
+unser Port:  Created swap-chain 0x18e51d04020 (5120,1440) - buffers 2 (requested 3)
+```
+
+Die vollständige Erstellungssequenz im Referenzlauf zeigt, woher die 6 kommen. Das Spiel
+fordert `Count: 3, Flags: 802` an. Danach ruft **Streamline selbst** ein zweites
+`CreateSwapChain` mit `Count: 6, Flags: 842` — es verdoppelt die Kette und setzt
+`DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`. Unmittelbar danach laufen
+`cloneFakeBuffers` und fünf `vram alloc [sl.dlss_g …]`. Bei uns passiert diese Erweiterung
+nicht.
+
+**Was den Unterschied NICHT erklärt.** Die Reihenfolge widerlegt unsere `EarlyEnable`-
+Prämisse: OptiScaler ruft `slDLSSGSetOptions` zum ersten Mal bei +09:38:05, also
+**23 Sekunden nach** der Swapchain-Erstellung um +09:37:42. Streamline erweitert die Kette
+trotzdem — zu einem Zeitpunkt, an dem DLSS-G noch nie eingeschaltet war. Die Annahme aus
+dem `EarlyEnable`-Block, SL entscheide beim Swapchain-Bau anhand des DLSS-G-Modus, ist
+damit hinfällig.
+
+**Was ihn erklären könnte.** Der Weg zur Factory ist ein anderer:
+
+| | Factory |
+|---|---|
+| OptiScaler | Spiel bekommt die **echte** DXGI-Factory; bei der Swapchain-Erstellung ruft OptiScaler `slUpgradeInterface` darauf → SL-Log: `sl.cpp:679 Upgrading IDXGIFactory to use SL proxy` |
+| unser Port | `CreateDXGIFactory*` wird auf `sl.interposer.dll` umgeleitet, das Spiel bekommt sofort SLs Proxy |
+
+`Upgrading IDXGIFactory to use SL proxy` kommt in unserem Log **null Mal** vor. Eine
+Factory, die direkt aus dem Interposer stammt, durchläuft also einen anderen Pfad als eine
+nachträglich hochgerüstete — und offenbar einen, bei dem DLSS-G sich nicht an die Swapchain
+hängt.
+
+**Nächster Schritt:** den Weg des Referenzlaufs nachbauen. Die Umleitung von
+`CreateDXGIFactory*` auf den Interposer entfällt; das Spiel bekommt die echte Factory, und
+unser Detour ruft `slUpgradeInterface` darauf, bevor die Swapchain erzeugt wird. Das ist
+kein Rateversuch mehr, sondern das Nachstellen einer Sequenz, die auf dieser Maschine
+nachweislich generiert.
