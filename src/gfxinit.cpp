@@ -50,6 +50,11 @@ namespace GfxInit
         // EnableExperimentalFeatures, CreateDevice - read off d3d12.h, not guessed.
         constexpr size_t DeviceFactoryCreateDeviceIndex = 9;
 
+        // ID3D12SDKConfiguration1: IUnknown 0-2, SetSDKVersion (from the base interface),
+        // CreateDeviceFactory, FreeUnusedSDKs. The game reaches the device factory through
+        // here, not by asking D3D12GetInterface for it directly.
+        constexpr size_t SdkConfigCreateDeviceFactoryIndex = 4;
+
         // The entry points mode 2 takes over. The first four have real wrappers, the last
         // two are handed to the interposer directly if it exports them.
         constexpr const char* RedirectedNames[] = {
@@ -1189,6 +1194,67 @@ namespace GfxInit
             return hr;
         }
 
+        // Shared by both routes into the device factory: the game may ask D3D12GetInterface
+        // for one directly, or - as this build does - go through ID3D12SDKConfiguration1.
+        void HookDeviceFactory(void* factory)
+        {
+            if (!factory || deviceFactoryHooked.exchange(true))
+                return;
+
+            try {
+                auto vmt = safetyhook::VmtHook::create(factory);
+                if (!vmt) {
+                    Log("the ID3D12DeviceFactory vtable could not be cloned; the device will only reach Streamline "
+                        "at swapchain creation.");
+                    deviceFactoryHooked.store(false);
+                    return;
+                }
+                deviceFactoryVmt = std::move(*vmt);
+
+                auto hook = deviceFactoryVmt.hook_method(
+                    DeviceFactoryCreateDeviceIndex, reinterpret_cast<void*>(&DeviceFactoryCreateDevice_Detour));
+                if (!hook) {
+                    Log("ID3D12DeviceFactory::CreateDevice could not be hooked.");
+                    deviceFactoryVmt.reset();
+                    deviceFactoryHooked.store(false);
+                    return;
+                }
+                deviceFactoryCreateDevice = std::move(*hook);
+
+                Log(std::format("ID3D12DeviceFactory 0x{:016x} hooked (CreateDevice, vtable index {}). The device will "
+                                "be announced to Streamline the moment it is created.",
+                    reinterpret_cast<uintptr_t>(factory), DeviceFactoryCreateDeviceIndex));
+            }
+            catch (...) {
+                Log("hooking ID3D12DeviceFactory raised an exception; it is handed back untouched.");
+                deviceFactoryHooked.store(false);
+            }
+        }
+
+        using CreateDeviceFactoryFn = HRESULT (STDMETHODCALLTYPE*)(
+            ID3D12SDKConfiguration1*, UINT, LPCSTR, REFIID, void**);
+
+        safetyhook::VmtHook sdkConfigVmt{};
+        safetyhook::VmHook  sdkConfigCreateDeviceFactory{};
+        std::atomic<bool>   sdkConfigHooked{ false };
+
+        HRESULT STDMETHODCALLTYPE SdkConfigCreateDeviceFactory_Detour(
+            ID3D12SDKConfiguration1* self, UINT sdkVersion, LPCSTR sdkPath, REFIID riid, void** ppvFactory)
+        {
+            const HRESULT hr = sdkConfigCreateDeviceFactory.original<CreateDeviceFactoryFn>()(
+                self, sdkVersion, sdkPath, riid, ppvFactory);
+
+            if (SUCCEEDED(hr) && ppvFactory && *ppvFactory) {
+                Log(std::format("ID3D12SDKConfiguration1::CreateDeviceFactory(SDKVersion {}, path \"{}\", riid {}) -> "
+                                "0x{:016x}. THIS is how this build reaches its device factory.",
+                    sdkVersion, sdkPath ? sdkPath : "(null)", DescribeIid(riid),
+                    reinterpret_cast<uintptr_t>(*ppvFactory)));
+                HookDeviceFactory(*ppvFactory);
+            }
+
+            return hr;
+        }
+
         HRESULT WINAPI D3D12GetInterface_Hook(REFCLSID rclsid, REFIID riid, void** ppvDebug)
         {
             // The REAL d3d12.dll, never the interposer: it does not export this function, and
@@ -1210,41 +1276,65 @@ namespace GfxInit
             if (FAILED(hr) || !ppvDebug || !*ppvDebug)
                 return hr;
 
-            // Only the device factory is of interest. Every other CLSID - the SDK
-            // configuration, the debug interfaces - is handed back untouched.
-            if (riid != __uuidof(ID3D12DeviceFactory))
-                return hr;
-
-            if (deviceFactoryHooked.exchange(true))
-                return hr;   // one factory is enough; a second would clone the same vtable
-
-            try {
-                auto vmt = safetyhook::VmtHook::create(*ppvDebug);
-                if (!vmt) {
-                    Log("the ID3D12DeviceFactory vtable could not be cloned; the device will only reach Streamline "
-                        "at swapchain creation.");
-                    deviceFactoryHooked.store(false);
-                    return hr;
-                }
-                deviceFactoryVmt = std::move(*vmt);
-
-                auto hook = deviceFactoryVmt.hook_method(
-                    DeviceFactoryCreateDeviceIndex, reinterpret_cast<void*>(&DeviceFactoryCreateDevice_Detour));
-                if (!hook) {
-                    Log("ID3D12DeviceFactory::CreateDevice could not be hooked.");
-                    deviceFactoryVmt.reset();
-                    deviceFactoryHooked.store(false);
-                    return hr;
-                }
-                deviceFactoryCreateDevice = std::move(*hook);
-
-                Log(std::format("ID3D12DeviceFactory 0x{:016x} hooked (CreateDevice, vtable index {}). The device will "
-                                "be announced to Streamline the moment it is created.",
-                    reinterpret_cast<uintptr_t>(*ppvDebug), DeviceFactoryCreateDeviceIndex));
+            // Logged for every CLSID, once each: the last run proved that guessing which one
+            // the game asks for is how an hour gets spent. The line names what came through.
+            if (RecordAndAskToLog(std::format("D3D12GetInterface!{}", DescribeIid(riid)))) {
+                Log(std::format("D3D12GetInterface(riid {}) -> 0x{:016x}.",
+                    DescribeIid(riid), reinterpret_cast<uintptr_t>(*ppvDebug)));
             }
-            catch (...) {
-                Log("hooking ID3D12DeviceFactory raised an exception; it is handed back untouched.");
-                deviceFactoryHooked.store(false);
+
+            // The direct route: some builds ask for the device factory here.
+            if (riid == __uuidof(ID3D12DeviceFactory)) {
+                HookDeviceFactory(*ppvDebug);
+                return hr;
+            }
+
+            // The route this build takes: it asks for the SDK configuration and creates the
+            // device factory from it. ID3D12SDKConfiguration (without the 1) has no
+            // CreateDeviceFactory, so the QueryInterface below is what decides whether index 4
+            // exists at all - hooking it blindly would write past the end of that vtable.
+            if (riid == __uuidof(ID3D12SDKConfiguration) || riid == __uuidof(ID3D12SDKConfiguration1)) {
+                if (sdkConfigHooked.exchange(true))
+                    return hr;
+
+                ID3D12SDKConfiguration1* config1 = nullptr;
+                auto* unknown = static_cast<IUnknown*>(*ppvDebug);
+                if (FAILED(unknown->QueryInterface(IID_PPV_ARGS(&config1))) || !config1) {
+                    Log("D3D12GetInterface returned an ID3D12SDKConfiguration without the "
+                        "ID3D12SDKConfiguration1 interface - it has no CreateDeviceFactory and is left alone.");
+                    sdkConfigHooked.store(false);
+                    return hr;
+                }
+                config1->Release();     // identity only; no reference is kept
+
+                try {
+                    auto vmt = safetyhook::VmtHook::create(*ppvDebug);
+                    if (!vmt) {
+                        Log("the ID3D12SDKConfiguration1 vtable could not be cloned.");
+                        sdkConfigHooked.store(false);
+                        return hr;
+                    }
+                    sdkConfigVmt = std::move(*vmt);
+
+                    auto hook = sdkConfigVmt.hook_method(
+                        SdkConfigCreateDeviceFactoryIndex,
+                        reinterpret_cast<void*>(&SdkConfigCreateDeviceFactory_Detour));
+                    if (!hook) {
+                        Log("ID3D12SDKConfiguration1::CreateDeviceFactory could not be hooked.");
+                        sdkConfigVmt.reset();
+                        sdkConfigHooked.store(false);
+                        return hr;
+                    }
+                    sdkConfigCreateDeviceFactory = std::move(*hook);
+
+                    Log(std::format("ID3D12SDKConfiguration1 0x{:016x} hooked (CreateDeviceFactory, vtable index {}). "
+                                    "The device factory it hands out will be wrapped in turn.",
+                        reinterpret_cast<uintptr_t>(*ppvDebug), SdkConfigCreateDeviceFactoryIndex));
+                }
+                catch (...) {
+                    Log("hooking ID3D12SDKConfiguration1 raised an exception; it is handed back untouched.");
+                    sdkConfigHooked.store(false);
+                }
             }
 
             return hr;

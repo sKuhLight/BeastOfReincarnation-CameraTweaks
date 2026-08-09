@@ -1219,3 +1219,44 @@ prinzipbedingt zu spät: an dieser Stelle ist die Queue schon da.
 `d3d12.h` abgelesen, nicht geraten) abgefangen. Das Device geht in dem Moment an
 `slSetD3DDevice`, in dem es entsteht — vor jeder Command-Queue. Die Übergabe aus der
 Swapchain bleibt als Auffangnetz bestehen; wer zuerst kommt, gewinnt.
+
+---
+
+## Addendum 17: Der Weg zur Device-Factory führt über ID3D12SDKConfiguration1
+
+Lauf vom 2026-08-09, 10:51. Die Umleitung von `D3D12GetInterface` steht jetzt korrekt
+(`REDIRECT GetProcAddress(d3d12.dll, D3D12GetInterface): original … -> replacement …`,
+danach `forwarding to the REAL d3d12.dll!D3D12GetInterface`), unser Hook läuft — aber die
+`ID3D12DeviceFactory`-Zeile bleibt aus. Das Spiel fragt `D3D12GetInterface` also **nicht**
+nach der Device-Factory.
+
+Zwei eigene Fehler auf dem Weg dahin, beide behoben und beide lehrreich:
+
+1. Der Fall stand im DXGI-Zweig von `RedirectionFor`, das Spiel fragt aber `d3d12.dll`
+   (`KindD3D12`) — er konnte nie greifen. `GetProcAddress` lieferte weiter die echte
+   Adresse.
+2. Die Zieladresse wurde über `ResolveWrapperTarget` aufgelöst. Das fragt zuerst den
+   Interposer und ruft `DisableRedirect`, wenn der Export fehlt — `sl.interposer.dll`
+   exportiert `D3D12GetInterface` nicht. Der erste Aufruf hätte die gesamte Umleitung für
+   die Sitzung abgeschaltet.
+
+**Der tatsächliche Weg** ist eine Ebene höher: das Spiel holt sich über `D3D12GetInterface`
+die `ID3D12SDKConfiguration` und erzeugt die Device-Factory daraus, per
+`ID3D12SDKConfiguration1::CreateDeviceFactory` (vtable-Index 4; `SetSDKVersion` stammt aus
+der Basisschnittstelle). Genau das wird jetzt geklont und abgefangen; die
+zurückgegebene Factory wird ihrerseits gewickelt und `CreateDevice` (Index 9) abgefangen.
+
+`ID3D12SDKConfiguration` ohne die `1` hat kein `CreateDeviceFactory` — deshalb entscheidet
+ein `QueryInterface`, ob Index 4 überhaupt existiert, statt blind hinter das Ende der
+vtable zu schreiben.
+
+Außerdem loggt der Hook ab jetzt **jede** CLSID/IID, die durch `D3D12GetInterface` geht,
+einmal je Wert. Zweimal auf die falsche Schnittstelle zu tippen hat je einen Lauf gekostet;
+die Zeile beantwortet das künftig ohne Rateschritt.
+
+**Nebenbefund vom Nutzer:** Das Spiel läuft mit dem Mod flüssiger als ohne, obwohl keine
+Frame Generation aktiv ist. Das ist erklärbar und kein Zufall — `slReflexSetOptions`
+(`eLowLatency`) plus `slReflexSleep` laufen pro Frame, und Streamlines Proxy-Swapchain
+setzt laut Log `SetMaximumFrameLatency changed from 0 to 1`. Beides verkürzt die
+Frame-Queue. Reflex ist damit ein eigenständiger Gewinn dieses Ports, unabhängig davon, ob
+DLSS-G je anläuft.
