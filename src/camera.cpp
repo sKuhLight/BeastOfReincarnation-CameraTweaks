@@ -1,9 +1,15 @@
 #include "stdafx.h"
 #include "camera.h"
 #include "config.h"
+// The runtime modules keep their live values in atomics of their own. The game thread is
+// where the INI is read and written, so it is also where those two representations are
+// reconciled - see SaveRuntimeSettings and LoadSettingsFromConfig.
+#include "dlssg.h"
+#include "dlssupgrade.h"
 #include "focus.h"
 #include "overlay.h"
 #include "screen.h"
+#include "swapchain.h"
 
 #include <cmath>
 #include <cstring>
@@ -2652,6 +2658,16 @@ namespace Camera
             FinisherSettings = InitialFinisherSettings;
             InitialFinisherUseGameplayValues = Config::FinisherUseGameplayValues.Get();
             FinisherUseGameplayValues = InitialFinisherUseGameplayValues;
+
+            // The counterpart of the write-back in SaveRuntimeSettings: a reload has just
+            // replaced every item from disk, and the graphics modules would otherwise keep
+            // running on the values they were configured with - the items and the runtime
+            // would diverge without a single log line saying so. All three are no-ops while
+            // their module is unarmed, which is also the case on the start-up call.
+            DlssG::ApplyConfigSnapshot();
+            SwapChainFix::ApplyConfigSnapshot();
+            DlssUpgrade::ApplyConfigSnapshot();
+
             LastCameraProfile = CameraProfile::None;
             BlendInitialized = false;
             BlendPaceObstructed = false;
@@ -2742,7 +2758,18 @@ namespace Camera
                 .KuAttack = {ToConfigValues(KuAttackSettings), KuAttackUseGameplayValues},
                 .Finisher = {ToConfigValues(FinisherSettings), FinisherUseGameplayValues},
             };
-            if (!Config::SaveCameraSettings(state))
+            Config::ApplyCameraState(state);
+
+            // Everything the overlay can change has to be in a Config item BEFORE the file
+            // is written, or it is simply not part of the save. The camera keeps its values
+            // in this module, the graphics modules keep theirs in atomics; each of the three
+            // calls is a no-op while that module is unarmed, so an unconfigured module can
+            // never overwrite the INI with its defaults.
+            DlssG::WriteBackToConfig();
+            SwapChainFix::WriteBackToConfig();
+            DlssUpgrade::WriteBackToConfig();
+
+            if (!Config::SaveAllSettings())
                 return;
 
             InitialSettings = RuntimeSettings;
@@ -2894,6 +2921,14 @@ namespace Camera
             const float wanted = Config::UpscalerSharpness.Get();
             if (wanted == LastAppliedSharpness)
                 return;
+
+            // The initial LastAppliedSharpness of -1 would otherwise make the first tick
+            // "apply" the default 0 - a console command that sets the variable to its own
+            // current value. An unused sharpness slider must cost zero engine calls.
+            if (wanted == 0.0f && !SharpenOriginalKnown) {
+                LastAppliedSharpness = 0.0f;
+                return;
+            }
 
             // Dragging the overlay slider changes the value on every frame; a console
             // command per frame would be pointless traffic through ProcessEvent.

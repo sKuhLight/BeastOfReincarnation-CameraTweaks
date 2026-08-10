@@ -1,6 +1,9 @@
 #include "stdafx.h"
 #include "globals.h"
 #include "dlssupgrade.h"
+// Only for the two INI round-trip functions at the bottom; the NGX detours read the
+// atomics this module owns, never an INI item.
+#include "config.h"
 
 // d3d12.h FIRST, for the same reason dlssg.cpp does it: the NGX headers forward declare
 // ID3D11Resource / ID3D12Resource as plain structs, which is only compatible with the real
@@ -526,7 +529,10 @@ namespace DlssUpgrade
 
     const wchar_t* RedirectLibraryLoad(const wchar_t* requested) noexcept
     {
-        if (!armed.load(std::memory_order_relaxed)) return nullptr;
+        // Acquire, not relaxed: this is the load that makes Configure()'s plain writes
+        // (replacementPath, replacementPresent) visible to the loader thread. x86 would
+        // forgive a relaxed load; the C++ memory model would not.
+        if (!armed.load(std::memory_order_acquire)) return nullptr;
         if (!upgradeWanted.load(std::memory_order_relaxed)) return nullptr;
         if (!replacementPresent || !requested || !*requested) return nullptr;
 
@@ -729,5 +735,30 @@ namespace DlssUpgrade
         }
         catch (...) {
         }
+    }
+
+    void WriteBackToConfig()
+    {
+        if (!armed.load(std::memory_order_acquire))
+            return;
+
+        // QualityName(-1) answers "the game's choice" - readable in a log line, but not a
+        // name ParseQuality knows. "Off" is the spelling the INI template and the overlay
+        // combo use, so that is what goes back into the file.
+        const int quality = qualityOverride.load(std::memory_order_relaxed);
+        Config::UpscalerQuality = std::string(quality < 0 ? "Off" : QualityName(quality));
+        Config::UpscalerPreset  = std::string(PresetName(presetOverride.load(std::memory_order_relaxed)));
+    }
+
+    void ApplyConfigSnapshot()
+    {
+        if (!armed.load(std::memory_order_acquire))
+            return;
+
+        // Through the setters: they validate the range and log the change the way an
+        // overlay edit does, including the reminder that a preset only shows after DLSS
+        // rebuilds its feature.
+        SetQuality(ParseQuality(Config::UpscalerQuality.Get()));
+        SetPreset(ParsePreset(Config::UpscalerPreset.Get()));
     }
 }
