@@ -2516,6 +2516,7 @@ namespace Diagnostics
                 dlssgSettings.motionVectorsJittered = Config::DlssgMotionVectorsJittered;
                 dlssgSettings.nullTags              = Config::DlssgNullTags;
                 dlssgSettings.renderSubmitMarkers   = Config::DlssgRenderSubmitMarkers;
+                dlssgSettings.ownFgLimiter          = Config::DlssgOwnFgLimiter;
 
                 DlssG::Configure(
                     [](std::string_view message) { Emit(TagNgx, message); },
@@ -2545,6 +2546,7 @@ namespace Diagnostics
                 upscaler.upgradeDll = Config::UpgradeDLSS;
                 upscaler.quality    = DlssUpgrade::ParseQuality(Config::UpscalerQuality.Get());
                 upscaler.preset     = DlssUpgrade::ParsePreset(Config::UpscalerPreset.Get());
+                upscaler.ultraPerformancePercentage = Config::UpscalerUltraPerformance;
 
                 // An unreadable name would otherwise silently mean "off", which is the one
                 // outcome a user who typed something is not expecting.

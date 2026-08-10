@@ -62,6 +62,12 @@ namespace DlssUpgrade
         // [Upscaler] RenderPreset, already resolved to an NVSDK_NGX_DLSS_Hint_Render_Preset.
         // 0 is the NGX default, i.e. "do not force anything".
         int preset = 0;
+
+        // [Upscaler] UltraPerformanceScreenPercentage - what QualityScreenPercentage answers
+        // for UltraPerformance instead of the mode's real 33.3. MEASURED (Addendum 23.3): at
+        // 33 this game abandons its DLSS pass entirely, so the default is the lowest value
+        // that was seen to keep it. Clamped to [33, 99] by Configure.
+        float ultraPerformancePercentage = 50.0f;
     };
 
     // INI string -> enum. Both are tolerant: an unknown name resolves to "off"/"default" and
@@ -95,7 +101,21 @@ namespace DlssUpgrade
     //
     // Lives here rather than in camera.cpp so the NVSDK_NGX_PerfQuality_Value numbering stays
     // in the one file that includes the NGX headers.
+    //
+    // ONE mode does not get its published ratio: UltraPerformance answers
+    // [Upscaler] UltraPerformanceScreenPercentage (default 50) instead of 33. MEASURED
+    // (Addendum 23.3, five switches in one session): with 33 in r.ScreenPercentage this game
+    // stops calling NVSDK_NGX_D3D12_EvaluateFeature altogether and never creates another DLSS
+    // feature - it drops its DLSS pass and upscales with its own temporal upsampler instead,
+    // which is the only engine-visible difference between the UltraPerformance and the
+    // Performance path in this module. Every mode at or above 50 keeps DLSS. The value is a
+    // knob rather than a constant because the exact threshold is not known: the user can walk
+    // it down (45? 40?) and read the answer off the log.
     float QualityScreenPercentage(int quality);
+
+    // The real 1/3 ratio of the mode, i.e. what UltraPerformance would ask for if this game
+    // tolerated it. Only for log lines and the overlay hint that name both numbers.
+    float UltraPerformanceRealPercentage();
 
     // Must run before the loader detours are installed: the game resolves the NGX entry
     // points about eleven seconds in, but _nvngx.dll can be loaded at any time and the DLL
@@ -262,6 +282,29 @@ namespace DlssUpgrade
 
     // Game thread.
     void PublishScreenPercentage(const ScreenPercentage& state);
+
+    // The same event, lock-free, for the ONE reader that cannot take a lock: the FG heartbeat
+    // in dlssg.cpp runs on the present thread and has to be able to say "the evaluates stopped
+    // when the render resolution moved" - the failure mode UltraPerformance walked into (see
+    // QualityScreenPercentage above). Four relaxed loads and nothing else; no lock, no engine
+    // call, no allocation.
+    //
+    // `serial` counts the times the mod really took r.ScreenPercentage to a NEW value (a
+    // readback-proven write, so a build where the variable is refused never stamps anything).
+    // 0 means it has not happened yet. `tick` is the GetTickCount64 of that write.
+    //
+    // The four values are read one after another, so a stamp taken exactly while the game
+    // thread writes one can pair a new serial with an old percentage. That is acceptable here
+    // and nowhere else: the reader is a once-per-second diagnostic that sees the next stamp a
+    // second later anyway.
+    struct ScreenPercentageStamp
+    {
+        uint64_t serial = 0;
+        uint64_t tick = 0;
+        int      quality = -1;      // the mode that asked for it
+        float    percentage = 0.0f; // what went into r.ScreenPercentage
+    };
+    ScreenPercentageStamp GetScreenPercentageStamp() noexcept;
 
     // A flag, not a queue: one rebuild satisfies any number of changes made before it runs.
     // SetQuality and SetPreset raise it themselves, so the overlay combos and an F5 reload

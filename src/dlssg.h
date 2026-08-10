@@ -152,14 +152,23 @@ namespace DlssG
         // more power and heat.
         bool reflexBoost = false;
 
-        // [DLSSG] ReflexFpsLimit -> ReflexOptions::frameLimitUs (0 = off). Limits the
-        // RENDERED rate; with 2x frame generation the presented rate is twice this.
-        // sl_reflex.h documents the limiter as independent of the Reflex mode.
+        // [DLSSG] ReflexFpsLimit (0 = off). The cap always means the PRESENTED rate, i.e.
+        // the rate on screen: with 2x frame generation a cap of 120 renders 60 frames and
+        // puts 120 up. WHO holds it, and what that does to the frame's single slReflexSleep
+        // (Addendum 23):
         //
-        // It also decides WHERE the frame's single slReflexSleep is made: the limiter
-        // waits inside that call, and waiting after the Present lets the render thread
-        // run an evaluate ahead until sl.dlss_g rejects the present markers as stale. A
-        // non-zero limit therefore moves the sleep to the start of the frame.
+        //   frame generation requested - our own pacer. It waits out cap interval x the
+        //     presents per rendered frame at the start of every client present and
+        //     sl.reflex is given frameLimitUs 0, so the sleep STAYS after the Present where
+        //     the first working generation was verified. The multiplier only applies once
+        //     DLSS-G has provably attached; until then the cap is paced undivided.
+        //   otherwise - ReflexOptions::frameLimitUs as before, with the interval divided by
+        //     the presents per rendered frame because that limiter paces presents.
+        //     sl_reflex.h documents it as independent of the Reflex mode. A non-zero value
+        //     makes the sleep BLOCK, and a block behind the Present lets the render thread
+        //     run an evaluate ahead until sl.dlss_g rejects the present markers as stale -
+        //     which is why that combination, and only that one, moves the sleep to the
+        //     start of the frame.
         int reflexFpsLimit = 0;
 
         // [DLSSG] SkipReset. Forces Constants::reset to eFalse even when the game's NGX
@@ -195,6 +204,15 @@ namespace DlssG
         // thing it brackets is the present-path payload instead - so it is a candidate for
         // an A/B run. slReflexSleep and the present markers are never affected by it.
         bool renderSubmitMarkers = true;
+
+        // [DLSSG] OwnFgLimiter. Who enforces reflexFpsLimit while frame generation multiplies
+        // the presents: true (default) = our own pacer at the start of every client present,
+        // and sl.reflex gets frameLimitUs = 0; false = the pre-Addendum-23 behaviour (divided
+        // interval to sl.reflex, sleep moved to the frame start). Addendum 23 measured the
+        // driver limiter blocking 13-16.6 ms per frame under FG regardless of the cap value,
+        // which is the whole reason this exists. Without frame generation nothing changes -
+        // the driver limiter keeps the cap either way.
+        bool ownFgLimiter = true;
     };
 
     // ngxLog     - "[BoR][NGX]"   : what we read out of the NGX parameters.

@@ -696,6 +696,33 @@ namespace Overlay
                          : up.screenPercentageWritable ? "applies live (r.ScreenPercentage)"
                                                        : "NGX hint only - see below");
 
+                    // The one entry in the combo that does not mean what its name says. Shown
+                    // whenever it is selected, not only in the log: a mode that silently runs
+                    // at half the ratio it promises has to say so where it is picked, and the
+                    // number is the one that is really in effect (the INI key below sets it).
+                    if (up.quality == DlssUpgrade::ParseQuality("UltraPerformance")) {
+                        const float ultra = DlssUpgrade::QualityScreenPercentage(up.quality);
+                        const float real  = DlssUpgrade::UltraPerformanceRealPercentage();
+
+                        ImGui::PushStyleColor(ImGuiCol_Text,
+                            ultra > real ? HintGray : ImVec4(0.95f, 0.55f, 0.45f, 1.0f));
+                        if (ultra > real)
+                            ImGui::TextWrapped(
+                                "Ultra Performance runs at %g%% here, not at the mode's own %g%%: this game was "
+                                "measured to drop its DLSS pass below ~50%% - no NGX evaluates, no new DLSS feature "
+                                "and no frame generation for as long as the mode is selected. [Upscaler] "
+                                "UltraPerformanceScreenPercentage sets the value, so the real threshold can be "
+                                "walked down from here.",
+                                ultra, real);
+                        else
+                            ImGui::TextWrapped(
+                                "Ultra Performance is running at the mode's real %g%% because [Upscaler] "
+                                "UltraPerformanceScreenPercentage says so. On this game that switches DLSS off "
+                                "entirely, and frame generation with it; 50 brings both back.",
+                                ultra);
+                        ImGui::PopStyleColor();
+                    }
+
                     if (up.quality >= 0 && !up.callbackHooked) {
                         ImGui::TextColored(HintGray,
                             "Waiting for the game to ask NGX for its optimal settings - nothing is overridden yet.");
@@ -923,7 +950,7 @@ namespace Overlay
                             if (ImGui::SliderInt("FPS Limit", &limit, 0, 240, limit == 0 ? "off" : "%d fps"))
                                 DlssG::SetReflexFpsLimit(limit);
                             ImGui::TextColored(HintGray,
-                                "Caps the RENDERED rate - presented is double that with 2x generation.");
+                                "Caps the PRESENTED rate - what you see. With 2x generation half of it is rendered.");
                             ImGui::Unindent();
                         }
                     }

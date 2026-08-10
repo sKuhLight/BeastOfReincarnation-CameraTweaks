@@ -187,6 +187,12 @@ namespace Config
     // in the parameter object, so the ENGINE renders at the overridden resolution -
     // this is not a post-hoc rescale.
     inline Item<std::string> UpscalerQuality    { "Upscaler", "QualityMode", "Off" };
+    // What QualityMode = UltraPerformance really drives r.ScreenPercentage to. The mode's own
+    // ratio is 1/3, and MEASURED on this game (Addendum 23.3) that value makes the engine drop
+    // its DLSS pass altogether: no NGX evaluate, no further DLSS feature, no frame generation,
+    // for as long as the mode is selected. 50 is the lowest value that was seen to keep DLSS,
+    // so that is the default; the range allows walking it down to find the real threshold.
+    inline Item<float> UpscalerUltraPerformance { "Upscaler", "UltraPerformanceScreenPercentage", 50.0f, 33.0f, 99.0f };
     // The DLSS render preset (the AI model): "Default" leaves the game's choice alone,
     // "E", "F" are the last CNN presets and "J".."M" the transformer family. "K" is the
     // one worth having - the 310.x transformer default and the reason to upgrade the DLL.
@@ -356,8 +362,10 @@ namespace Config
     // eLowLatencyWithBoost instead of eLowLatency: the driver holds GPU clocks up when the
     // GPU is not the bottleneck - slightly less latency for more power and heat.
     inline Item<bool> DlssgReflexBoost { "DLSSG", "ReflexBoost", false };
-    // ReflexOptions::frameLimitUs as an FPS value, 0 = off. Caps the RENDERED rate; with
-    // 2x frame generation the presented rate is twice this.
+    // The frame cap as an FPS value, 0 = off. It ALWAYS means the rate the user SEES
+    // (presented): with 2x frame generation a cap of 240 renders 120 and presents 240.
+    // Enforced by our own present pacer while frame generation multiplies the presents
+    // (OwnFgLimiter below) and by ReflexOptions::frameLimitUs otherwise.
     inline Item<int> DlssgReflexFpsLimit { "DLSSG", "ReflexFpsLimit", 0, 0, 500 };
     // DLSSGFlags::eEnableFullscreenMenuDetection: DLSS-G pauses interpolation while it
     // detects a full-screen menu, where artefacts are most visible.
@@ -437,6 +445,13 @@ namespace Config
     // RENDER submission, and what it brackets on this port is the present-path payload - so it
     // is an A/B candidate. slReflexSleep and the present markers are unaffected.
     inline Item<bool> DlssgRenderSubmitMarkers { "DLSSG", "RenderSubmitMarkers", true };
+    // Who enforces ReflexFpsLimit while frame generation multiplies the presents. true
+    // (default): our own pacer waits out (interval x presents per rendered frame) at the start
+    // of every client present and sl.reflex gets frameLimitUs = 0. false: the pre-Addendum-23
+    // behaviour (divided interval to sl.reflex, sleep moved to the frame start) as an A/B door -
+    // Addendum 23 measured that limiter blocking 13-16.6 ms per frame under FG no matter which
+    // cap it was given. Without frame generation this switch changes nothing.
+    inline Item<bool> DlssgOwnFgLimiter { "DLSSG", "OwnFgLimiter", true };
 
     // The generic engine console-variable injector: a comma separated list of "name=value"
     // pairs written to the engine console once a world exists, e.g.

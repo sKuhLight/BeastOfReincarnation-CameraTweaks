@@ -57,6 +57,29 @@ namespace DlssUpgrade
         std::atomic<int> qualityOverride{ -1 };
         std::atomic<int> presetOverride{ 0 };
 
+        // What UltraPerformance drives r.ScreenPercentage to. See the header: the mode's real
+        // 33 provably takes this game's DLSS pass out, so the value is configurable and
+        // defaults to the lowest one that was measured to keep it.
+        constexpr float UltraPerformanceRealRatio = 33.0f;
+        constexpr float UltraPerformanceMin       = 33.0f;
+        constexpr float UltraPerformanceMax       = 99.0f;
+        constexpr float UltraPerformanceSafe      = 50.0f;
+
+        // Written by Configure and by every F5 reload (ApplyConfigSnapshot), read from the game
+        // thread every tick through QualityScreenPercentage.
+        std::atomic<float> ultraPerformancePercentage{ UltraPerformanceSafe };
+
+        // Clamped here as well as by the Config item: this is the value the render resolution
+        // is derived from, and a NaN or a 5 out of a hand-edited INI would be a black screen.
+        // The NaN case is why the test is a range and not a pair of min/max clamps - every
+        // comparison against a NaN is false, so it falls through to the safe value.
+        float SanitizeUltraPercentage(float value)
+        {
+            return (value >= UltraPerformanceMin && value <= UltraPerformanceMax)
+                 ? value
+                 : UltraPerformanceSafe;
+        }
+
         // The engine bridge. The struct is only written by the game thread and read by the
         // overlay, but "only" is not "never", so it gets a lock like the resident-module
         // cache does; the flags next to it are on the hot path of neither.
@@ -64,6 +87,14 @@ namespace DlssUpgrade
         EngineBridge engineBridge;
         // Same owner, same lock: the game thread writes it, the overlay reads it.
         ScreenPercentage screenPercentage;
+
+        // The lock-free half of the same publication, for the present-thread drought detector
+        // in dlssg.cpp - see GetScreenPercentageStamp in the header.
+        std::atomic<uint64_t> stampSerial{ 0 };
+        std::atomic<uint64_t> stampTick{ 0 };
+        std::atomic<int>      stampQuality{ -1 };
+        std::atomic<float>    stampPercentage{ 0.0f };
+        float                 stampLastWanted = 0.0f;   // game thread only, guarded by engineMutex
         std::atomic<bool>     rebuildRequested{ false };
         std::atomic<uint64_t> rebuildsRequested{ 0 };
         std::atomic<uint64_t> rebuildsPerformed{ 0 };
@@ -417,6 +448,40 @@ namespace DlssUpgrade
             }
         }
 
+        // The one thing a user selecting UltraPerformance has to be told, whether the mode came
+        // from the INI or from the overlay combo: it does NOT run at 1/3 here, and why.
+        // Written on every switch TO the mode rather than once per session - a knob whose value
+        // is a workaround for a game bug is worth repeating at the moment it is used.
+        void LogUltraPerformanceChoice(int quality)
+        {
+            if (quality != NVSDK_NGX_PerfQuality_Value_UltraPerformance)
+                return;
+
+            const float applied = ultraPerformancePercentage.load(std::memory_order_relaxed);
+
+            try {
+                if (applied > UltraPerformanceRealRatio) {
+                    Log(std::format("UltraPerformance would drive {:g}% but this game abandons its DLSS pass below "
+                                    "~50% - clamped to {:g}, see [Upscaler] UltraPerformanceScreenPercentage. "
+                                    "MEASURED at {:g}%: no NVSDK_NGX_D3D12_EvaluateFeature at all, no further DLSS "
+                                    "feature, and frame generation left with nothing to interpolate. Walk the value "
+                                    "down (45? 40?) if you want to find the real threshold - the heartbeat says when "
+                                    "you crossed it.",
+                        UltraPerformanceRealRatio, applied, UltraPerformanceRealRatio));
+                }
+                else {
+                    Log(std::format("UltraPerformance runs at the mode's real {:g}% because [Upscaler] "
+                                    "UltraPerformanceScreenPercentage says so. MEASURED on this game: at {:g}% it "
+                                    "stops calling DLSS entirely - expect no NGX evaluates, no new DLSS feature and "
+                                    "no frame generation for as long as the mode is selected. Raise the value to 50 "
+                                    "to get DLSS back.",
+                        applied, UltraPerformanceRealRatio));
+                }
+            }
+            catch (...) {
+            }
+        }
+
         bool ReadCreateSizeGuarded(NVSDK_NGX_Parameter* parameters,
                                    unsigned int* width, unsigned int* height,
                                    unsigned int* outWidth, unsigned int* outHeight) noexcept
@@ -507,13 +572,22 @@ namespace DlssUpgrade
         case NVSDK_NGX_PerfQuality_Value_MaxQuality:       return 66.666f;
         case NVSDK_NGX_PerfQuality_Value_Balanced:         return 58.0f;
         case NVSDK_NGX_PerfQuality_Value_MaxPerf:          return 50.0f;
-        case NVSDK_NGX_PerfQuality_Value_UltraPerformance: return 33.0f;
+        // NOT 33: this game abandons its DLSS pass below ~50% (Addendum 23.3), so the value is
+        // the [Upscaler] UltraPerformanceScreenPercentage knob. Configure logs which one it is
+        // and what it costs.
+        case NVSDK_NGX_PerfQuality_Value_UltraPerformance:
+            return ultraPerformancePercentage.load(std::memory_order_relaxed);
         // UltraQuality is unimplemented in every shipped DLSS runtime and has no published
         // ratio, so there is nothing honest to drive the resolution with. It is offered
         // neither by the INI nor by the overlay; 0 keeps r.ScreenPercentage untouched if it
         // ever turns up anyway.
         default:                                           return 0.0f;
         }
+    }
+
+    float UltraPerformanceRealPercentage()
+    {
+        return UltraPerformanceRealRatio;
     }
 
     const char* PresetName(int preset)
@@ -547,6 +621,9 @@ namespace DlssUpgrade
         qualityOverride.store(settings.quality, std::memory_order_relaxed);
         presetOverride.store(settings.preset, std::memory_order_relaxed);
         upgradeWanted.store(settings.upgradeDll, std::memory_order_relaxed);
+
+        ultraPerformancePercentage.store(SanitizeUltraPercentage(settings.ultraPerformancePercentage),
+                                        std::memory_order_relaxed);
 
         // The payload folder sits next to the ASI, exactly like the Streamline runtime -
         // derived at runtime because the game can be installed anywhere.
@@ -587,6 +664,7 @@ namespace DlssUpgrade
                             "settings and renders at a fixed percentage of its own, the game thread additionally drives "
                             "r.ScreenPercentage to {:g} so the ENGINE really renders at that resolution.",
                             QualityName(quality), QualityScreenPercentage(quality)));
+        LogUltraPerformanceChoice(quality);
         if (preset != 0) {
             Log(std::format("render preset override: {} - written before every feature creation. A preset is only read "
                             "when the DLSS feature is BUILT; the game thread asks the DLSS plugin for such a rebuild "
@@ -857,6 +935,10 @@ namespace DlssUpgrade
         }
         catch (...) {
         }
+
+        // After the line above, so the two read in the order they happen: the mode was
+        // selected, and this is what the mode really means on this game.
+        LogUltraPerformanceChoice(quality);
     }
 
     int GetQualityOverride() noexcept
@@ -913,6 +995,30 @@ namespace DlssUpgrade
     {
         std::lock_guard<std::mutex> lock(engineMutex);
         screenPercentage = state;
+
+        // The lock-free stamp, only for a value that really MOVED and really took. The game
+        // thread republishes the same state once a second (the drift watch), and a stamp per
+        // second would make the heartbeat's "the evaluates stopped at the switch" test
+        // meaningless - every drought would look like it started at a switch.
+        if (!state.writable || !state.driven || state.wanted == stampLastWanted)
+            return;
+
+        stampLastWanted = state.wanted;
+        stampQuality.store(qualityOverride.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        stampPercentage.store(state.wanted, std::memory_order_relaxed);
+        stampTick.store(GetTickCount64(), std::memory_order_relaxed);
+        // Last, and the only one the reader compares: everything it might read is in place.
+        stampSerial.fetch_add(1, std::memory_order_release);
+    }
+
+    ScreenPercentageStamp GetScreenPercentageStamp() noexcept
+    {
+        ScreenPercentageStamp stamp;
+        stamp.serial     = stampSerial.load(std::memory_order_acquire);
+        stamp.tick       = stampTick.load(std::memory_order_relaxed);
+        stamp.quality    = stampQuality.load(std::memory_order_relaxed);
+        stamp.percentage = stampPercentage.load(std::memory_order_relaxed);
+        return stamp;
     }
 
     void RequestRebuild() noexcept
@@ -1001,10 +1107,39 @@ namespace DlssUpgrade
         if (!armed.load(std::memory_order_acquire))
             return;
 
+        const int wantedQuality = ParseQuality(Config::UpscalerQuality.Get());
+
+        // UltraPerformanceScreenPercentage has no setter (it is not a mode, it is what ONE mode
+        // means) and it is the knob whose whole purpose is being walked down between reloads, so
+        // an F5 that moves it has to land. BEFORE SetQuality on purpose: a reload that changes
+        // the mode AND the percentage must have SetQuality's LogUltraPerformanceChoice line read
+        // the NEW value, and the game thread's screen-percentage driver picks the value up on its
+        // next tick through QualityScreenPercentage (see camera.cpp, UpdateScreenPercentage).
+        {
+            const float ultra    = SanitizeUltraPercentage(Config::UpscalerUltraPerformance.Get());
+            const float previous = ultraPerformancePercentage.exchange(ultra, std::memory_order_relaxed);
+
+            // Only when the mode is NOT changing as well: a switch to UltraPerformance already
+            // gets this line out of SetQuality below, and printing it twice would read as two
+            // separate events.
+            if (previous != ultra
+                && wantedQuality == NVSDK_NGX_PerfQuality_Value_UltraPerformance
+                && wantedQuality == qualityOverride.load(std::memory_order_relaxed)) {
+                try {
+                    Log(std::format("[Upscaler] UltraPerformanceScreenPercentage reloaded: {:g} -> {:g}. "
+                                    "UltraPerformance is the selected mode, so the game thread drives "
+                                    "r.ScreenPercentage to the new value on its next tick.", previous, ultra));
+                }
+                catch (...) {
+                }
+                LogUltraPerformanceChoice(wantedQuality);
+            }
+        }
+
         // Through the setters: they validate the range and log the change the way an
         // overlay edit does, including the reminder that a preset only shows after DLSS
         // rebuilds its feature.
-        SetQuality(ParseQuality(Config::UpscalerQuality.Get()));
+        SetQuality(wantedQuality);
         SetPreset(ParsePreset(Config::UpscalerPreset.Get()));
     }
 }

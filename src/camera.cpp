@@ -3136,8 +3136,10 @@ namespace Camera
         // What this engine does derive the render resolution from is its own screen
         // percentage. So the quality mode is mapped to a percentage
         // (DlssUpgrade::QualityScreenPercentage: DLAA 100, Quality 66.666, Balanced 58,
-        // Performance 50, Ultra Performance 33) and written to r.ScreenPercentage from the
-        // game thread - the same route the sharpness slider takes to r.Tonemapper.Sharpen.
+        // Performance 50, Ultra Performance [Upscaler] UltraPerformanceScreenPercentage - the
+        // mode's real 33 provably makes this game drop its DLSS pass, see that function) and
+        // written to r.ScreenPercentage from the game thread - the same route the sharpness
+        // slider takes to r.Tonemapper.Sharpen.
         // DLSS then upscales from whatever the engine renders, and the "DLSS feature created"
         // line reports the render WxH that came out of it. That line is the verdict; nothing
         // here claims success on its own.
@@ -3273,10 +3275,19 @@ namespace Camera
                                "\"DLSS feature created\" line carries the answer.");
             }
 
-            const int   quality = DlssUpgrade::GetQualityOverride();
-            const float wanted  = DlssUpgrade::QualityScreenPercentage(quality);
+            const int quality = DlssUpgrade::GetQualityOverride();
 
-            if (quality != ScreenPercentageQuality) {
+            // Derived FRESH every tick instead of being remembered alongside the quality mode:
+            // UltraPerformance does not map to a constant, it maps to the [Upscaler]
+            // UltraPerformanceScreenPercentage knob, and an F5 reload can move that knob without
+            // the mode changing at all. Recomputing is what makes such a reload reach
+            // r.ScreenPercentage - a "did the quality change?" test alone would swallow it and the
+            // engine would keep rendering at the old percentage until the next mode switch. Every
+            // other mode maps to a constant, so for those this value never moves and the two
+            // comparisons below behave exactly as they did before.
+            const float wanted = DlssUpgrade::QualityScreenPercentage(quality);
+
+            if (quality != ScreenPercentageQuality || !NearlyEqual(wanted, ScreenPercentageWanted)) {
                 ScreenPercentageQuality = quality;
 
                 // "Off" while nothing was ever written: nothing to restore and nothing to set.
@@ -3374,7 +3385,11 @@ namespace Camera
             ScreenPercentageEffective = current;
             PublishScreenPercentageState();
 
-            if (NearlyEqual(current, ScreenPercentageWanted)) {
+            // Against the freshly derived value, not the stashed one, for the same reason the
+            // change test above uses it: the two agree here by construction (a moved knob went
+            // through the write path already), and comparing the number that was just computed
+            // keeps the watch from ever defending a percentage the config no longer asks for.
+            if (NearlyEqual(current, wanted)) {
                 ScreenPercentageReasserts = 0;   // the budget counts one drift episode
                 return ScreenPercentageProbePending;
             }
@@ -3385,19 +3400,19 @@ namespace Camera
                     LOG_INFO("Upscaler: something else keeps writing r.ScreenPercentage (ours {:g}, now {:g}) and won "
                              "{} times in a row - the override stops taking it back. The render resolution belongs to "
                              "the game (graphics menu or dynamic resolution) and the quality mode is an NGX hint again.",
-                             ScreenPercentageWanted, current, ScreenPercentageReasserts);
+                             wanted, current, ScreenPercentageReasserts);
                 }
                 return ScreenPercentageProbePending;
             }
 
             ++ScreenPercentageReasserts;
-            SetConsoleVariable(world, ScreenPercentageVariable, ScreenPercentageWanted);
+            SetConsoleVariable(world, ScreenPercentageVariable, wanted);
             ScreenPercentageEffective = ReadScreenPercentage();
             PublishScreenPercentageState();
 
             if (!ScreenPercentageDriftLogged)
                 LOG_INFO("Upscaler: r.ScreenPercentage had moved to {:g}; re-asserted {:g} (attempt {} of {}).",
-                         current, ScreenPercentageWanted, ScreenPercentageReasserts, ScreenPercentageReassertBudget);
+                         current, wanted, ScreenPercentageReasserts, ScreenPercentageReassertBudget);
             return ScreenPercentageProbePending;
         }
 
@@ -3497,11 +3512,12 @@ namespace Camera
         //
         // Nothing else has to be reset for the catch-up, and both halves were checked:
         //   * UpdateScreenPercentage's change detection compares against
-        //     ScreenPercentageQuality, which is only ever written INSIDE that function, so it
-        //     still holds its -2 "nothing applied yet, ever" sentinel when the gate opens - the
-        //     first ungated tick sees a change and applies percentage plus nudge. Its one-shot
-        //     600 ms probe starts with that first write too, which is the point: before the
-        //     gate it measured into the void ("0 features, render 0x0 -> 0x0").
+        //     ScreenPercentageQuality and ScreenPercentageWanted, both of which are only ever
+        //     written INSIDE that function, so they still hold their "nothing applied yet, ever"
+        //     values (-2 and 0) when the gate opens - the first ungated tick sees a change and
+        //     applies percentage plus nudge. Its one-shot 600 ms probe starts with that first
+        //     write too, which is the point: before the gate it measured into the void
+        //     ("0 features, render 0x0 -> 0x0").
         //   * a pending rebuild request is NOT consumed while the gate is shut - the flag stays
         //     raised and is honoured on the first tick after it opens. That matters for
         //     dlssg.cpp's FG kick, whose one request per session must not be thrown away

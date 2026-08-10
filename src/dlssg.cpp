@@ -143,16 +143,27 @@ namespace DlssG
         // tunable from the overlay; the per-frame path re-sends slReflexSetOptions when
         // the resulting (mode, frameLimitUs) pair changes.
         //
-        // reflexFrameLimitUs also decides WHERE the frame's single slReflexSleep is made:
-        // a non-zero limit turns the sleep into a real block, and a real block must not sit
-        // behind the Present - see the note above ReflexBeginFrame.
+        // reflexFrameLimitUs holds the interval of the rate the user SEES, i.e. of the
+        // PRESENTED frames (Addendum 23 collapsed the old "cap = rendered" reading: the
+        // driver limiter never honoured it under frame generation, so there was no working
+        // behaviour to preserve). Without frame generation presented == rendered and nothing
+        // about this changed. Who enforces it:
         //
-        // It holds the interval of the RENDER rate the user asked for. What sl.reflex gets is
-        // that interval divided by the presents per rendered frame, because the limiter paces
-        // presents - see EffectiveReflexLimitUs.
+        //   own pacer active  - nobody sends frameLimitUs at all; PaceOwnFrameLimit waits out
+        //                       the interval at the start of every present (see the pacer
+        //                       section below), and the sleep stays where it was verified.
+        //   otherwise         - sl.reflex gets the interval divided by the presents per
+        //                       rendered frame, because its limiter paces presents, and a
+        //                       non-zero frameLimitUs turns the frame's single slReflexSleep
+        //                       into a real block that must not sit behind the Present - see
+        //                       EffectiveReflexLimitUs and the note above ReflexBeginFrame.
         std::atomic<bool> reflexRequested{ true };
         std::atomic<bool> reflexBoostRequested{ false };
         std::atomic<uint32_t> reflexFrameLimitUs{ 0 };
+        // [DLSSG] OwnFgLimiter. true (default) = the pacer below owns the cap whenever frame
+        // generation multiplies the presents; false = the pre-Addendum-23 behaviour (divided
+        // frameLimitUs to sl.reflex plus the sleep moved to the frame start) as the A/B door.
+        std::atomic<bool> ownFgLimiter{ true };
         // [DLSSG] FramesToGenerate (1 = 2x). Clamped per frame against the
         // numFramesToGenerateMax the driver reports - see DesiredGenerateCount().
         std::atomic<uint32_t> framesToGenerateRequested{ 1 };
@@ -934,6 +945,14 @@ namespace DlssG
         uint64_t hbMaxPresentGapMs = 0;
         uint32_t hbLines           = 0;
 
+        // How long our own frame limiter deliberately held the CURRENT present back, in
+        // milliseconds. Written by PaceOwnFrameLimit (see the pacer section far below), which
+        // SubmitFromPresent runs immediately before HeartbeatNotePresent, and consumed there -
+        // both on the present thread, both plain state, no synchronisation for the same reason
+        // none of the counters above have any. It lives up here only because the heartbeat is
+        // declared first and has to be able to read it.
+        uint64_t pacerPlannedWaitMs = 0;
+
         // The last DLSSGStatus the state poller saw. Read here instead of taking the state
         // lock: a stale bit field is good enough to answer "did this second happen while
         // DLSS-G was complaining?", and the per-present path must not block.
@@ -964,6 +983,33 @@ namespace DlssG
         // was visible in this second at all".
         uint32_t hbPresentedMin = NoPresentedSample;
         uint32_t hbPresentedMax = 0;
+
+        // ---- the quality-override drought detector ------------------------------------------
+        //
+        // The failure it names, MEASURED (Addendum 23.3): [Upscaler] QualityMode =
+        // UltraPerformance takes r.ScreenPercentage to 33, the game thereupon drops its DLSS
+        // pass entirely - no NVSDK_NGX_D3D12_EvaluateFeature for the next 72 s, no further DLSS
+        // feature - and frame generation is left presenting marker-only frames with nothing to
+        // interpolate. Every number in the [FG-hb] line above is consistent with a game hitch,
+        // so without this the log says "evaluate gap 40000 ms" and never says why.
+        //
+        // Why HERE and not in the 500 ms poller inside the evaluate detour: during a drought
+        // that detour does not run at all. The present side does, and it already holds both
+        // halves of the evidence - the evaluate gap and the fact that presents keep coming.
+        //
+        // Reads two counters and one lock-free stamp. No engine call, no D3D call, no lock.
+        constexpr uint64_t DroughtMs      = 3000;   // "and stays at 0 for more than 3 s"
+        constexpr uint64_t DroughtLinkMs  = 1000;   // the last evaluate has to sit AT the switch
+        constexpr uint32_t MaxDroughtLines = 5;     // the budget for the whole session
+
+        // The percentage at or above which the measured "this game drops its DLSS pass" failure
+        // was never seen (Addendum 23.3). Only a switch BELOW it - or the UltraPerformance mode,
+        // whose whole percentage is the knob in question - gets the advice about that knob.
+        constexpr float DroughtLowPercentage = 50.0f;
+
+        uint64_t hbDroughtSerial = 0;      // the switch the current verdict belongs to
+        bool     hbDroughtLogged = false;  // one line per switch, not one per second
+        uint32_t hbDroughtLines  = 0;
 
         void HeartbeatFlush(uint64_t now)
         {
@@ -1003,6 +1049,61 @@ namespace DlssG
                     hbLines == MaxHeartbeatLines ? " [last heartbeat line - the budget is used up]" : ""));
             }
 
+            // The drought verdict, after the line it explains. A new switch re-arms it, so a
+            // session that toggles the quality mode ten times gets one line per occurrence up
+            // to the budget - and nothing at all while the mode is left alone.
+            const DlssUpgrade::ScreenPercentageStamp stamp = DlssUpgrade::GetScreenPercentageStamp();
+            if (stamp.serial != hbDroughtSerial) {
+                hbDroughtSerial = stamp.serial;
+                hbDroughtLogged = false;
+            }
+
+            // The link is the timing, and it is bounded on BOTH sides: the last evaluate has to
+            // sit within a second of the switch. Later than that and the drought started on its
+            // own - a hitch, not the switch's fault. EARLIER than that and the evaluates had
+            // already stopped before the switch happened, so the switch either fell into a
+            // running drought or ended one, and blaming it would be exactly the kind of guess
+            // this log does not make. The window is deliberately symmetric: what makes a switch
+            // the suspect is that the evaluates were still running when it went out.
+            const bool droughtAtSwitch = stamp.serial != 0
+                                      && lastEval != 0
+                                      && lastEval <= stamp.tick + DroughtLinkMs
+                                      && lastEval + DroughtLinkMs >= stamp.tick
+                                      && evalGapMs > DroughtMs
+                                      && hbPresents > 0;
+
+            if (droughtAtSwitch && !hbDroughtLogged && hbDroughtLines < MaxDroughtLines) {
+                hbDroughtLogged = true;
+                ++hbDroughtLines;
+
+                // WHICH advice depends on the switch. The measured failure belongs to the low
+                // percentages: UltraPerformance, whose percentage IS the knob, and anything a
+                // user hand-set below the threshold. Telling somebody who just picked Quality to
+                // raise UltraPerformanceScreenPercentage would be advice about a knob that is not
+                // in play, and a wrong pointer is worse than none.
+                const bool lowPercentage =
+                    stamp.quality == NVSDK_NGX_PerfQuality_Value_UltraPerformance
+                    || stamp.percentage < DroughtLowPercentage;
+
+                const std::string advice = lowPercentage
+                    ? std::format("This build was measured to do exactly that below ~{:g}% - raise [Upscaler] "
+                                  "UltraPerformanceScreenPercentage (or pick another quality mode) and the evaluates "
+                                  "come back.", DroughtLowPercentage)
+                    : std::format("{:g}% for quality {} is NOT the measured low-percentage failure (that one was only "
+                                  "ever seen below ~{:g}%), so the screen percentage is not the obvious suspect here: "
+                                  "check whether the graphics menu moved the upscaler off DLSS, and compare against a "
+                                  "run with [Upscaler] QualityMode = Off.",
+                                  stamp.percentage, DlssUpgrade::QualityName(stamp.quality), DroughtLowPercentage);
+
+                LogDlssg(std::format(
+                    "[FG-hb] DLSS SUPER RESOLUTION HAS STOPPED: no NVSDK_NGX_D3D12_EvaluateFeature for {} ms while "
+                    "{} presents went out in the last second, and the last one was the moment r.ScreenPercentage "
+                    "went to {:g} for quality {}. The game has dropped its DLSS pass, so frame generation has no "
+                    "upscaled frame to interpolate and every present is marker-only. {}{}",
+                    evalGapMs, hbPresents, stamp.percentage, DlssUpgrade::QualityName(stamp.quality), advice,
+                    hbDroughtLines == MaxDroughtLines ? " [last of these lines - the budget is used up]" : ""));
+            }
+
             hbPresents        = 0;
             hbWithFrame       = 0;
             hbMarkerOnly      = 0;
@@ -1021,8 +1122,18 @@ namespace DlssG
             if (now - hbWindowStart >= HeartbeatWindowMs) HeartbeatFlush(now);
 
             if (hbLastPresentTick != 0) {
-                const uint64_t gap = now - hbLastPresentTick;
-                if (gap > hbMaxPresentGapMs) hbMaxPresentGapMs = gap;
+                // The gap measures UNPLANNED holes - a hitch, an evaluate drought, a present
+                // thread that lost the CPU. Our own frame limiter opens a planned one right
+                // before this runs (PaceOwnFrameLimit is the first thing SubmitFromPresent does),
+                // and counting that as a gap made every healthy capped run "conspicuous": at 60
+                // fps presented the pacer waits ~33 ms per client present, six times
+                // HeartbeatGapMs, so the 600-line budget was gone in ten minutes with nothing
+                // whatsoever wrong. Clamped rather than signed: the tick counter's 15.6 ms
+                // granularity can put the gap below the wait it contains.
+                const uint64_t gap    = now - hbLastPresentTick;
+                const uint64_t paced  = pacerPlannedWaitMs;
+                const uint64_t unplanned = gap > paced ? gap - paced : 0;
+                if (unplanned > hbMaxPresentGapMs) hbMaxPresentGapMs = unplanned;
             }
             hbLastPresentTick = now;
 
@@ -1068,8 +1179,10 @@ namespace DlssG
         // does per present - structurally out of the gap series instead of turning it into one
         // multi-millisecond gap sample per second.
         //
-        // The sub-series measure single Streamline calls at their own call sites, so a slow
-        // phase can be attributed instead of guessed at. They share this aggregator through
+        // The sub-series measure single Streamline calls at their own call sites - plus `pace`,
+        // the one wait that is OURS (the frame limiter of Addendum 23; it is taken before t1, so
+        // it is also part of `submit`) - so a slow phase can be attributed instead of guessed
+        // at. They share this aggregator through
         // RecordTimingSample. Each of them prints its OWN sample count (name[N]), because none
         // of them is sampled once per present: Reflex off means no sleep, OptionsEveryFrame
         // decides how often setopt goes out, and a second without a single evaluate has no
@@ -1125,7 +1238,7 @@ namespace DlssG
         enum TimingSeries : uint32_t
         {
             TsGap = 0, TsSubmit, TsPresent, TsPost,
-            TsSleep, TsSetOptions, TsTags, TsConstants, TsToken,
+            TsSleep, TsPace, TsSetOptions, TsTags, TsConstants, TsToken,
             TsCount
         };
 
@@ -1522,6 +1635,7 @@ namespace DlssG
             const TimingStats present   = TakeTimingSeries(TsPresent);
             const TimingStats post      = TakeTimingSeries(TsPost);
             const TimingStats sleep     = TakeTimingSeries(TsSleep);
+            const TimingStats pace      = TakeTimingSeries(TsPace);
             const TimingStats setOpts   = TakeTimingSeries(TsSetOptions);
             const TimingStats tags      = TakeTimingSeries(TsTags);
             const TimingStats constants = TakeTimingSeries(TsConstants);
@@ -1538,16 +1652,17 @@ namespace DlssG
             SampleCoreCpu(cores);
 
             const uint32_t dropped = gap.dropped + submit.dropped + present.dropped + post.dropped
-                                   + sleep.dropped + setOpts.dropped + tags.dropped
+                                   + sleep.dropped + pace.dropped + setOpts.dropped + tags.dropped
                                    + constants.dropped + token.dropped;
 
             ++timingLines;
             LogDlssg(std::format(
                 "[FG-time] n={} eval={} | gap {} ms | submit {} us | present {} ms | post {} us | {} | {} | {} | "
-                "{} | {} | thread busy {}{}{}{}{}",
+                "{} | {} | {} | thread busy {}{}{}{}{}",
                 presents, evaluates,
                 TimingMs(gap), TimingUs(submit), TimingMs(present), TimingUs(post),
-                TimingSub("sleep", sleep), TimingSub("setopt", setOpts), TimingSub("tags", tags),
+                TimingSub("sleep", sleep), TimingSub("pace", pace),
+                TimingSub("setopt", setOpts), TimingSub("tags", tags),
                 TimingSub("const", constants), TimingSub("token", token),
                 haveThread ? std::format("{}%", threadPercent) : std::string("n/a"),
                 cores.have ? std::format(" | core max {}% (#{}), cores>{}%: {}",
@@ -2288,7 +2403,10 @@ namespace DlssG
         // (it divides its limit interval by numFramesToGenerate + 1).
         //
         // reflexFrameLimitUs itself is left alone: the INI value, the overlay slider and
-        // GetStatus() all keep meaning the RENDER rate, which is the rate a user cares about.
+        // GetStatus() all keep meaning the PRESENTED rate - the rate on screen, which is the one
+        // a user sets a cap for. On this path the division is what makes that true; under frame
+        // generation our own pacer holds the same number from the other side, by MULTIPLYING its
+        // interval by the presents per rendered frame (Addendum 23, see the pacer section below).
         //
 
         // How many presents one rendered frame turns into.
@@ -2304,10 +2422,367 @@ namespace DlssG
             return DesiredGenerateCount() + 1u;
         }
 
+        //
+        // ------------------------------------------------- our own frame limiter (Addendum 23)
+        //
+        // WHY sl.reflex's limiter cannot hold the cap under frame generation, measured over one
+        // instrumented session (Addendum 23.2): with ANY frameLimitUs > 0 the frame-start
+        // slReflexSleep blocks 13-16.6 ms per frame REGARDLESS of the value - a 240 fps cap
+        // (which would allow 480 presents/s) paced to ~83 presents/s just like a 111 fps one,
+        // and the block crept upwards over seconds like an integrating controller while the GPU
+        // fell to 70-85 %. With frameLimitUs = 0 everything is healthy. The division by the
+        // presents per frame (the earlier fix) was necessary but does not touch this: the sleep
+        // itself paces wrong. So under frame generation the driver limiter is switched OFF and
+        // the cap is held here.
+        //
+        // WHAT it paces: the CLIENT presents, i.e. the frames the game really renders - that is
+        // the only rate we can influence, because the generated frames are presented by
+        // sl.dlss_g behind our back. Interval = user interval x presents per rendered frame, so
+        // the cap keeps meaning PRESENTED fps: cap 240 with 2x FG waits out 8333 us per client
+        // present (120 rendered, 240 on screen).
+        //
+        // THE MULTIPLIER IS GATED ON A PROVEN ATTACH, not on the request: peakPresentedSample -
+        // the high-water mark of numFramesActuallyPresented that the 500 ms state poller feeds -
+        // has to have reached 2 at least once this session, and the Streamline brake must not
+        // have fired (slDisabled). Otherwise the multiplier is 1 and the cap is paced UNDIVIDED.
+        // What that buys and what it costs:
+        //
+        //   * the cost is bounded and it is early: between the moment frame generation is
+        //     requested and the moment the poller sees the first generated frame (0.5-2.5 s) the
+        //     pacer holds the CLIENT presents at the full cap, so as soon as generation really
+        //     starts the presented rate can reach up to multiplier x cap for the rest of that
+        //     window.
+        //   * what it avoids is unbounded: an FG request that never attaches - no driver support,
+        //     DLSS-G stuck in an eFail state, the game's upscaler dropped so there is nothing to
+        //     interpolate - used to halve the paced rate for the WHOLE session, and nothing in
+        //     the frame rate said why. A couple of seconds of a soft cap is the cheaper error.
+        //   * after slDisabled the gate closes again on the next present and the pacer holds the
+        //     full cap, which is the honest interval when nobody is generating anything.
+        //
+        // KNOWN CAVEAT that survives the gate (KISS): once FG HAS attached, a later stretch in
+        // which it is requested but not interpolating - fullscreen menus, an evaluate drought, a
+        // paused DLSS-G - keeps the multiplier, so the visible rate halves to cap / multiplier for
+        // as long as that lasts. peakPresentedSample is a high-water mark on purpose: following
+        // the live interpolation state per frame would mean pacing off a value that lags the
+        // poller and flip-flops. Switching FG off in menus is the user's lever.
+        //
+        // COST in the present path: one QPC read plus a few atomic loads per present when the
+        // pacer is off, and when it is on one SetWaitableTimer + one wait + a 500 us spin (two
+        // waits and 2 ms on a kernel without high-resolution timers - see PacerWaitUntil). No
+        // lock, no engine call, no D3D call, no Streamline call. Everything below the wait
+        // primitive is plain state owned by the present thread.
+        //
+
+        // Older Windows 10 SDKs do not carry the flag although the kernel does.
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+        // How much of the interval is spun out instead of slept away. A high-resolution
+        // waitable timer is documented to the 100 ns tick but scheduled like any wait, so the
+        // last stretch is the difference between "< 100 us off" and "one scheduler quantum off".
+        constexpr int64_t PacerSpinUs = 500;
+
+        // The same tail for a COARSE timer, which only exists on kernels that reject the
+        // high-resolution flag. Such a timer never fires early but can fire up to a scheduler
+        // tick late, so the request goes out one tick EARLY (PacerCoarseTickUs) and whatever is
+        // left is re-armed rather than spun: 2 ms of spin is the price of not burning up to a
+        // whole tick of CPU per frame. See PacerWaitUntil.
+        constexpr int64_t PacerCoarseSpinUs = 2000;
+        constexpr int64_t PacerCoarseTickUs = 16000;
+
+        // Bound on the re-arm loop in PacerWaitUntil. A high-resolution timer uses exactly one
+        // pass; the coarse path needs two in the normal case (the tick of lead, then the
+        // remainder) and this leaves room for one more before it gives up and spins.
+        constexpr int PacerMaxWaits = 4;
+
+        // The wait primitive, created ONCE from Configure (CreateWaitableTimerExW takes the
+        // loader path and a kernel object - neither belongs in a present). Null means the pacer
+        // stands down entirely and the driver limiter keeps the cap, which is why every
+        // activation check reads this handle.
+        std::atomic<void*> pacerTimer{ nullptr };
+        std::atomic<bool>  pacerTimerHighRes{ false };
+        bool               pacerTimerCreated = false;   // Configure thread only
+
+        // Present thread only, no synchronisation of any kind - see pacerOwnerThreadId, which is
+        // what makes "the present thread" a single thread instead of an assumption.
+        int64_t  pacerNextDeadline = 0;   // QPC of the deadline of the NEXT client present
+        uint32_t pacerIntervalUs   = 0;   // the interval this deadline series was built on
+        bool     pacerEngaged      = false;
+
+        // The thread that owns the three values above, pacerPlannedWaitMs up in the heartbeat
+        // section and the timer's due time. Claimed by the first present that reaches
+        // PaceOwnFrameLimit and never given back - the same pattern
+        // and the same reason as timingOwnerThreadId (a second hooked swapchain brings a second
+        // present thread). Atomic although only the owner writes it, because the READER can be a
+        // foreign thread and that is exactly the race this closes.
+        std::atomic<uint32_t> pacerOwnerThreadId{ 0 };
+        std::atomic<bool>     pacerForeignThreadLogged{ false };
+
+        // The multiplier OwnPacerIntervalUs applies, i.e. how many presents one paced client
+        // present really turns into ON SCREEN. ReflexPresentsPerFrame answers what was REQUESTED;
+        // this answers what is happening, and the difference is deliberate - see "THE MULTIPLIER
+        // IS GATED ON A PROVEN ATTACH" above. Three relaxed loads.
+        uint32_t OwnPacerMultiplier()
+        {
+            const uint32_t presents = ReflexPresentsPerFrame();
+            if (presents <= 1) return 1;                                   // FG not even requested
+            if (slDisabled.load(std::memory_order_relaxed)) return 1;      // nothing is generating
+            // The high-water mark of numFramesActuallyPresented: >= 2 means frame generation
+            // really attached at least once this session. 0 = not polled yet, 1 = polled and
+            // never generating - both pace the cap undivided.
+            if (peakPresentedSample.load(std::memory_order_relaxed) < 2) return 1;
+            return presents;
+        }
+
+        // The interval the own pacer enforces, or 0 when it is not the one holding the cap.
+        // Cheap enough to call per frame: a handful of relaxed loads and a multiply.
+        uint32_t OwnPacerIntervalUs(uint32_t userLimitUs)
+        {
+            if (userLimitUs == 0) return 0;
+            if (!ownFgLimiter.load(std::memory_order_relaxed)) return 0;
+            // No present-path submission means no site to pace from (legacy A/B run).
+            if (!submitFromPresent.load(std::memory_order_relaxed)) return 0;
+            if (!pacerTimer.load(std::memory_order_acquire)) return 0;
+            // Covers frameGenerationRequested as well - the helper returns 1 without it. The
+            // pacer only takes the cap over from the driver limiter while frame generation is
+            // REQUESTED; whether it has attached decides the multiplier, not the ownership,
+            // because the driver limiter is the thing measured to block 13-16.6 ms per frame the
+            // moment DLSS-G is in the chain at all.
+            const uint32_t presents = ReflexPresentsPerFrame();
+            if (presents <= 1) return 0;
+            // 1e6 us (1 fps) x 6 presents is 6e6 - nowhere near the 32-bit range.
+            return userLimitUs * OwnPacerMultiplier();
+        }
+
+        // Called from Configure ONLY.
+        void CreatePacerTimer()
+        {
+            if (pacerTimerCreated) return;
+            pacerTimerCreated = true;
+
+            HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr,
+                                                  CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                  TIMER_ALL_ACCESS);
+            bool highRes = timer != nullptr;
+
+            if (!timer) {
+                // Pre-1803 kernels reject the flag with ERROR_INVALID_PARAMETER. A coarse timer
+                // still beats no cap at all, but it is worth being precise about what it costs.
+                const DWORD error = GetLastError();
+                timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+                LogDlssg(std::format("own FG limiter: CREATE_WAITABLE_TIMER_HIGH_RESOLUTION was rejected "
+                                     "(GetLastError = {}) - falling back to a normal waitable timer{}. Such a timer "
+                                     "fires on a scheduler tick and never early, so the wait is requested one tick "
+                                     "({} us) ahead, re-armed once and then spun out for at most {} us. What the spin "
+                                     "tail CANNOT absorb is a wait that comes back LATE: the cap may undershoot by up "
+                                     "to one scheduler tick per frame on such a kernel.",
+                    error, timer ? "" : ", and that failed too", PacerCoarseTickUs, PacerCoarseSpinUs));
+            }
+
+            if (!timer) {
+                LogDlssg(std::format("own FG limiter DISABLED: no waitable timer could be created "
+                                     "(GetLastError = {}). [DLSSG] ReflexFpsLimit falls back to sl.reflex's own "
+                                     "limiter for this session - which is the limiter Addendum 23 measured as "
+                                     "blocking 13-16.6 ms per frame under frame generation.", GetLastError()));
+                return;
+            }
+
+            pacerTimerHighRes.store(highRes, std::memory_order_relaxed);
+            // Release, so a present that sees the handle also sees the flag above it.
+            pacerTimer.store(timer, std::memory_order_release);
+        }
+
+        // The mid-session fail-closed exit, the exact mirror of what CreatePacerTimer does when no
+        // timer can be made: the handle goes to null, which closes the gate in OwnPacerIntervalUs,
+        // so the pacer disengages on the next present and ApplyReflexOptions sends the DIVIDED
+        // driver limit again (the effective limit moves off 0, so its own change test triggers
+        // that re-send by itself). Idempotent - the exchange decides who logs and who closes.
+        void DisablePacerTimer(std::string_view reason)
+        {
+            void* timer = pacerTimer.exchange(nullptr, std::memory_order_acq_rel);
+            if (!timer) return;
+
+            LogDlssg(std::format("own FG limiter DISABLED mid-session: {}. [DLSSG] ReflexFpsLimit goes back to "
+                                 "sl.reflex's own limiter from the next frame on - the limiter Addendum 23 measured "
+                                 "blocking 13-16.6 ms per frame under frame generation. Logged once; the pacer does "
+                                 "not try this timer again.", reason));
+
+            CloseHandle(static_cast<HANDLE>(timer));
+        }
+
+        // Waits until `deadline` (QPC). Timer first, then a short spin - see PacerSpinUs and, for
+        // the coarse fallback, PacerCoarseSpinUs / PacerCoarseTickUs.
+        void PacerWaitUntil(int64_t deadline)
+        {
+            const HANDLE timer   = static_cast<HANDLE>(pacerTimer.load(std::memory_order_relaxed));
+            const bool   highRes = pacerTimerHighRes.load(std::memory_order_relaxed);
+
+            const int64_t spinQpc = (highRes ? PacerSpinUs : PacerCoarseSpinUs) * QpcFrequency / 1000000;
+            // A coarse timer fires on a scheduler tick boundary, i.e. at or AFTER the requested
+            // time, so the first request is placed a tick early. Only the first: once that lead
+            // has been consumed the remainder is aimed straight at the spin tail.
+            const int64_t leadQpc = highRes ? 0 : PacerCoarseTickUs * QpcFrequency / 1000000;
+
+            for (int pass = 0; timer && pass < PacerMaxWaits; ++pass) {
+                const int64_t now        = QpcNow();
+                const int64_t sleepUntil = deadline - spinQpc - (pass == 0 ? leadQpc : 0);
+                if (sleepUntil <= now) break;
+
+                // Negative duetime = relative, in 100 ns units.
+                const int64_t hundredNs = (sleepUntil - now) * 10000000ll / QpcFrequency;
+                if (hundredNs <= 0) break;
+
+                LARGE_INTEGER due{};
+                due.QuadPart = -hundredNs;
+                if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+                    // NOT the spin: falling through to the tail here would busy-spin a whole
+                    // frame interval on the present thread, every frame, for the rest of the
+                    // session - far worse than the missed cap. So the pacer stands down for
+                    // good and hands the cap back, and this present does not wait at all.
+                    DisablePacerTimer(std::format("SetWaitableTimer failed (GetLastError = {})", GetLastError()));
+                    return;
+                }
+
+                // Bounded, never INFINITE: a wait that does not come back would hang the
+                // present thread, and a missed cap is the cheaper failure.
+                const DWORD timeoutMs = static_cast<DWORD>(hundredNs / 10000ll) + 2;
+                WaitForSingleObject(timer, timeoutMs);
+
+                // One pass is all a high-resolution timer needs; the coarse one comes back
+                // somewhere inside its tick and re-arms for whatever is left.
+                if (highRes) break;
+            }
+
+            // The tail. Bounded by the deadline itself, so a timer that overslept costs
+            // nothing here.
+            while (QpcNow() < deadline)
+                _mm_pause();
+        }
+
+        // One line per STATE CHANGE, never per frame - the same contract the
+        // slReflexSetOptions lines follow. The attach gate needs no line of its own: flipping it
+        // changes the interval, and a changed interval is a RE-SYNC by definition.
+        void LogPacerEngaged(bool wasEngaged, uint32_t intervalUs, uint32_t userLimitUs, uint32_t multiplier)
+        {
+            const bool highRes  = pacerTimerHighRes.load(std::memory_order_relaxed);
+            const bool attached = multiplier > 1;
+
+            LogDlssg(std::format("own FG limiter {} (interval {} us, cap {} fps, {} present(s) per rendered frame -> "
+                                 "{} fps rendered) - frame generation is {}. sl.reflex gets frameLimitUs 0 from here "
+                                 "on. The wait happens at the start of every client present, with a {} waitable timer "
+                                 "plus a {} us spin tail; the frame's slReflexSleep stays where it was verified, "
+                                 "after the Present.{}",
+                wasEngaged ? "RE-SYNCED" : "ENGAGED",
+                intervalUs, 1000000u / userLimitUs, multiplier, 1000000u / intervalUs,
+                attached ? "ATTACHED (numFramesActuallyPresented reached 2), so the cap counts PRESENTED frames"
+                         : "requested but NOT attached yet, so the cap is paced UNDIVIDED and counts client presents",
+                highRes ? "high-resolution" : "coarse",
+                highRes ? PacerSpinUs : PacerCoarseSpinUs,
+                attached ? ""
+                         : " Until the state poller sees the first generated frame (0.5-2.5 s) the presented rate can "
+                           "therefore reach the multiplier above the cap; a session paced at half rate because frame "
+                           "generation never attached is the worse of the two errors, so this is the deliberate one."));
+        }
+
+        void LogPacerDisengaged()
+        {
+            LogDlssg("own FG limiter DISENGAGED - the cap is back with sl.reflex, or gone. Reason: frame generation "
+                     "stopped multiplying the presents, the limit was removed, or [DLSSG] OwnFgLimiter is off.");
+        }
+
+        // The FIRST thing every present does (see the call site in SubmitFromPresent), so both
+        // the real-frame branch and the marker-only branch are paced. [FG-time]: the wait shows
+        // up as pace[N] and, because t0 is taken before this runs, inside "submit" as well.
+        void PaceOwnFrameLimit()
+        {
+            // The owner check comes FIRST, before a single piece of state is touched - the same
+            // pattern and the same reason as NoteTimingFrame: a second hooked swapchain
+            // presenting on its own thread would otherwise interleave two deadline series into
+            // one, and both threads would wait on the same timer handle whose due time the other
+            // one had just overwritten.
+            const uint32_t thisThread = GetCurrentThreadId();
+            const uint32_t owner      = pacerOwnerThreadId.load(std::memory_order_relaxed);
+            if (owner == 0) {
+                pacerOwnerThreadId.store(thisThread, std::memory_order_relaxed);
+            }
+            else if (owner != thisThread) {
+                if (!pacerForeignThreadLogged.exchange(true, std::memory_order_relaxed))
+                    LogDlssg(std::format("own FG limiter: second present thread {} observed - its presents are NOT "
+                                         "paced. The cap keeps describing thread {}, the one that took the first "
+                                         "present; one deadline series and one timer cannot serve two present "
+                                         "streams. Logged once.", thisThread, owner));
+                return;
+            }
+
+            const uint32_t userLimitUs = reflexFrameLimitUs.load(std::memory_order_relaxed);
+            const uint32_t intervalUs  = OwnPacerIntervalUs(userLimitUs);
+
+            // Cleared on EVERY path through this function, so the heartbeat can never subtract a
+            // wait from a frame that did not wait - see HeartbeatNotePresent.
+            pacerPlannedWaitMs = 0;
+
+            if (intervalUs == 0) {
+                if (pacerEngaged) {
+                    pacerEngaged      = false;
+                    pacerIntervalUs   = 0;
+                    pacerNextDeadline = 0;
+                    LogPacerDisengaged();
+                }
+                return;
+            }
+
+            const int64_t now         = QpcNow();
+            const int64_t intervalQpc = static_cast<int64_t>(intervalUs) * QpcFrequency / 1000000;
+
+            // Engage or re-sync. A changed interval (cap edited, FG toggled, multiplier moved)
+            // invalidates the whole deadline series, and carrying the old one over would either
+            // burst or stall for one frame.
+            if (!pacerEngaged || intervalUs != pacerIntervalUs) {
+                const bool wasEngaged = pacerEngaged;
+                pacerEngaged      = true;
+                pacerIntervalUs   = intervalUs;
+                pacerNextDeadline = now + intervalQpc;
+                LogPacerEngaged(wasEngaged, intervalUs, userLimitUs, OwnPacerMultiplier());
+                return;
+            }
+
+            // Late. NO catch-up: after a hitch the missed frames are gone, and paying them back
+            // as a burst is exactly the stutter the cap is supposed to prevent.
+            if (now >= pacerNextDeadline) {
+                pacerNextDeadline = now + intervalQpc;
+                return;
+            }
+
+            // What the heartbeat has to discount. The PLANNED wait, not the measured one: it
+            // costs nothing (the deadline and `now` are both already here), and the difference -
+            // the timer's overshoot past the deadline - is real lateness that the heartbeat may
+            // keep. Not read from the TsPace series because that one only exists while [DLSSG]
+            // PresentTimingLog is on.
+            pacerPlannedWaitMs = QpcDeltaUs(now, pacerNextDeadline) / 1000;
+
+            {
+                TimingScope paceTiming(TsPace);
+                PacerWaitUntil(pacerNextDeadline);
+            }
+
+            // The one case in which the wait above did NOT happen: it found the timer unarmable
+            // and stood the pacer down for good. Nothing may be discounted from a present that
+            // never waited, so the planned figure is taken back.
+            if (!pacerTimer.load(std::memory_order_relaxed)) pacerPlannedWaitMs = 0;
+
+            // Absolute, not "now + interval": the deadline series is what keeps the average rate
+            // exact instead of drifting by the wait error of every single frame.
+            pacerNextDeadline += intervalQpc;
+        }
+
         // The frameLimitUs that actually goes into ReflexOptions.
         uint32_t EffectiveReflexLimitUs(uint32_t userLimitUs)
         {
             if (userLimitUs == 0) return 0;                 // no limit stays no limit
+            // Our own pacer holds the cap - the driver limiter has to be OFF, not merely
+            // generous, because it blocks whatever value it is given (Addendum 23).
+            if (OwnPacerIntervalUs(userLimitUs) != 0) return 0;
             const uint32_t presents = ReflexPresentsPerFrame();
             if (presents <= 1) return userLimitUs;
             // The floor matters: a 0 would read as "limiter off" and silently drop the cap
@@ -2348,12 +2823,25 @@ namespace DlssG
             // and a log that showed only one of them is what hid the halved render rate.
             std::string capNote;
             if (userLimitUs != 0) {
-                const uint32_t userFps = 1000000u / userLimitUs;
-                capNote = presents <= 1
-                    ? std::format(" (~{} fps cap on the RENDERED rate)", userFps)
-                    : std::format(" (user cap {} rendered -> frameLimitUs for {} presents while {}x FG is active; "
-                                  "sl.reflex paces presents, so the user interval {} us is divided by {})",
-                                  userFps, userFps * presents, presents, userLimitUs, presents);
+                const uint32_t userFps  = 1000000u / userLimitUs;
+                const uint32_t pacerUs  = OwnPacerIntervalUs(userLimitUs);
+                if (pacerUs != 0)
+                    capNote = std::format(" (frameLimitUs is 0 ON PURPOSE: the {} fps cap is held by our own pacer at "
+                                          "{} us per client present, i.e. the interval x{} - the multiplier stays 1 "
+                                          "until frame generation has provably attached, and the cap counts PRESENTED "
+                                          "frames from then on. sl.reflex's limiter blocks 13-16.6 ms per frame under "
+                                          "frame generation whatever value it is given - Addendum 23)",
+                                          userFps, pacerUs, OwnPacerMultiplier());
+                else if (presents <= 1)
+                    capNote = std::format(" (~{} fps cap; without frame generation presented == rendered, so this "
+                                          "is the driver limiter doing exactly what the user asked for)", userFps);
+                else
+                    capNote = std::format(" (own pacer OFF - [DLSSG] OwnFgLimiter = false or SubmitFromPresent = "
+                                          "false: the pre-Addendum-23 behaviour, user interval {} us divided by {} "
+                                          "presents. LIMITATION of this fallback: the cap then means RENDERED fps "
+                                          "again ({} rendered, {} presented) and sl.reflex will hold neither - it "
+                                          "exists to reproduce the old measurement, not to be used)",
+                                          userLimitUs, presents, userFps, userFps * presents);
             }
 
             const sl::Result result = Sl.ReflexSetOptions(options);
@@ -2408,11 +2896,12 @@ namespace DlssG
                 LogDlssg("      The DLSS-G guide requires this pair with frame indices matching the common constants, and");
                 LogDlssg("      sl.dlss_g reads sl.param.latency.markerPresentFrame (Addendum 20).");
                 LogDlssg("    slReflexSleep(frameToken)  - immediately AFTER the original Present, where OptiScaler's");
-                LogDlssg("      working backend calls it, BUT only while [DLSSG] ReflexFpsLimit is 0. A limit makes the");
-                LogDlssg("      sleep block instead of return, and a block behind the Present lets the render thread run");
-                LogDlssg("      an evaluate ahead until the present markers name a frame sl.dlss_g is no longer on. With");
-                LogDlssg("      a limit the sleep therefore moves to the start of the frame; the exact placement in use");
-                LogDlssg("      is logged whenever it changes.");
+                LogDlssg("      working backend calls it, BUT only while sl.reflex gets no frameLimitUs. A driver limit");
+                LogDlssg("      makes the sleep block instead of return, and a block behind the Present lets the render");
+                LogDlssg("      thread run an evaluate ahead until the present markers name a frame sl.dlss_g is no longer");
+                LogDlssg("      on; the sleep then moves to the start of the frame. Under frame generation our own pacer");
+                LogDlssg("      holds the cap and sl.reflex gets 0, so the sleep stays here ([DLSSG] OwnFgLimiter). The");
+                LogDlssg("      exact placement in use is logged whenever it changes.");
             }
             else {
                 LogDlssg("    slReflexSleep(frameToken)  - called once per submission, BEFORE our own work. The correct");
@@ -2433,15 +2922,29 @@ namespace DlssG
         }
 
         // Where the frame's single slReflexSleep last went: -1 nothing logged yet,
-        // 0 after the Present, 1 at the start of the frame. Only ever touched from the
-        // per-frame path, like reflexGapsLogged.
+        // 0 after the Present (no limit anywhere), 1 at the start of the frame, 2 after the
+        // Present with our own pacer holding the cap. Only ever touched from the per-frame
+        // path, like reflexGapsLogged.
         int loggedSleepPlacement = -1;
 
-        void LogSleepPlacement(bool atFrameStart, uint32_t limitUs)
+        // limitUs is the EFFECTIVE driver limit, not the user's cap: it is the blocking sleep
+        // that forces the move to the frame start, and with the own pacer engaged the driver
+        // limit is 0, so the sleep can stay where the first working frame generation was
+        // verified.
+        void LogSleepPlacement(bool atFrameStart, uint32_t limitUs, uint32_t pacerIntervalUs)
         {
-            const int placement = atFrameStart ? 1 : 0;
+            const int placement = atFrameStart ? 1 : (pacerIntervalUs != 0 ? 2 : 0);
             if (placement == loggedSleepPlacement) return;
             loggedSleepPlacement = placement;
+
+            if (placement == 2) {
+                LogDlssg(std::format("slReflexSleep placement: own pacer active, driver limiter off, sleep stays "
+                                     "after the Present (OnPresentCompleted). frameLimitUs is 0, so the sleep "
+                                     "returns instead of blocking and cannot push the PCL present markers behind "
+                                     "sl.dlss_g's presents; the {} us cap is waited out at the START of the present "
+                                     "instead, before any Streamline call of this frame.", pacerIntervalUs));
+                return;
+            }
 
             if (!atFrameStart) {
                 LogDlssg("slReflexSleep placement: AFTER the original Present (OnPresentCompleted), where OptiScaler's "
@@ -2459,7 +2962,8 @@ namespace DlssG
             }
 
             LogDlssg(std::format("slReflexSleep placement: moved to the START of the frame (ReflexBeginFrame, before "
-                                 "our own submission) because the Reflex FPS limiter is on ({} us, ~{} fps rendered). "
+                                 "our own submission) because the Reflex FPS limiter is on ({} us effective, ~{} "
+                                 "presents/s). "
                                  "With a limit the sleep really BLOCKS, and blocking behind the Present stalls the "
                                  "present thread while the render thread runs one evaluate ahead - the PCL present "
                                  "markers then carry a frame id one behind the frame sl.dlss_g is presenting, it "
@@ -2501,11 +3005,16 @@ namespace DlssG
             //                            ("sl.reflex must be enabled and active <n> != <n+1>",
             //                            frame generation off for as long as it lasts). The
             //                            Reflex guide's own placement is the frame start.
+            //
+            // The decision hangs on the EFFECTIVE driver limit, not on the user's cap: with our
+            // own pacer engaged sl.reflex gets 0, nothing blocks in here, and the sleep stays at
+            // the reference-verified post-Present site (Addendum 23).
             const bool     markers   = presentMarkersRequested.load(std::memory_order_relaxed);
-            const uint32_t limitUs   = reflexFrameLimitUs.load(std::memory_order_relaxed);
+            const uint32_t userLimit = reflexFrameLimitUs.load(std::memory_order_relaxed);
+            const uint32_t limitUs   = EffectiveReflexLimitUs(userLimit);
             const bool     sleepHere = !markers || limitUs > 0;
 
-            LogSleepPlacement(sleepHere, limitUs);
+            LogSleepPlacement(sleepHere, limitUs, OwnPacerIntervalUs(userLimit));
 
             // Handed over as a flag rather than re-read after the Present: the overlay may
             // change the limit in between, and a second read could double the sleep or drop
@@ -3562,9 +4071,12 @@ namespace DlssG
 
             // Same placement decision ReflexBeginFrame makes for a real frame, taken locally
             // because there is no ReflexBeginFrame on this path: markers are on (gated above),
-            // so the sleep belongs after the Present while the limiter is off, and in front of
-            // the Present as soon as [DLSSG] ReflexFpsLimit turns it into a real block.
-            const uint32_t limitUs   = reflexFrameLimitUs.load(std::memory_order_relaxed);
+            // so the sleep belongs after the Present while the DRIVER limiter is off, and in
+            // front of the Present as soon as sl.reflex really gets a frameLimitUs. With our own
+            // pacer engaged that value is 0 - the cap was already waited out at the start of
+            // this present.
+            const uint32_t limitUs   = EffectiveReflexLimitUs(
+                                           reflexFrameLimitUs.load(std::memory_order_relaxed));
             const bool     sleepHere = limitUs > 0;
 
             // With MarkerOnlyAdvance the present markers are preceded by a simulation pair on
@@ -3699,6 +4211,12 @@ namespace DlssG
         //
         void SubmitFromPresent()
         {
+            // The frame limiter, FIRST - ahead of the hand-over lock and ahead of the
+            // heartbeat, so BOTH branches below (real frame and marker-only) are paced and the
+            // wait sits in front of every Streamline call of this present rather than between
+            // two of them. Returns after a handful of atomic loads unless it owns the cap.
+            PaceOwnFrameLimit();
+
             PendingFrame frame{};
             bool haveFrame = false;
             {
@@ -3976,6 +4494,7 @@ namespace DlssG
         // (TagCore) is untouched by this and can still take them out mid-session.
         nullTagsEnabled.store(settings.nullTags, std::memory_order_release);
         renderSubmitMarkers.store(settings.renderSubmitMarkers, std::memory_order_release);
+        ownFgLimiter.store(settings.ownFgLimiter, std::memory_order_release);
         // Not part of Settings: these keys are owned by this module (see markerOnlyAdvanceItem
         // and presentTimingItem).
         markerOnlyAdvance.store(markerOnlyAdvanceItem.Get(), std::memory_order_release);
@@ -4017,7 +4536,8 @@ namespace DlssG
             presentTimingItem.Get()
                 ? "One [FG-time] line per second, from the Present detour: p50/p95/max of the four phases of a present "
                   "(gap, submit, present, post), of the single Streamline calls inside them (sleep, setopt, tags, "
-                  "const, token), the present thread's own busy percentage and the busiest CPU core. It costs four "
+                  "const, token), of our own frame-limiter wait (pace), the present thread's own busy percentage and "
+                  "the busiest CPU core. It costs four "
                   "QueryPerformanceCounter reads per present and no Streamline, D3D or engine call at all, and it is "
                   "written whether or not frame generation is running so A/B runs stay comparable."
                 : "No [FG-time] line; the timing hooks return on a single relaxed load."));
@@ -4028,6 +4548,13 @@ namespace DlssG
         // graphics stack that is still loading its DLLs". Unconditional on purpose - the switch
         // can be turned on later by an INI reload, and this side must not depend on it.
         ResolveCoreQuery();
+
+        // Same reasoning for the pacer's wait primitive: CreateWaitableTimerExW creates a kernel
+        // object and may take the loader path, so it happens HERE, on the diagnostics thread,
+        // and the present path only ever loads the finished handle. Unconditional on purpose -
+        // the switch below and the FG state can both change later, and a missing handle would
+        // silently hand the cap back to the limiter Addendum 23 measured.
+        CreatePacerTimer();
 
         LogDlssg(std::format("[DLSSG] Enable = {}. {}", enableFrameGeneration ? "true" : "false",
             enableFrameGeneration
@@ -4110,6 +4637,14 @@ namespace DlssG
                              "nothing, so the number of these lines can be counted against the number of visible "
                              "frame-generation glitches. Needs SubmitFromPresent = true and stops after {} lines.",
                              HeartbeatGapMs, HeartbeatGapMs, MaxHeartbeatLines));
+        LogDlssg(std::format("    The same line carries the ONE verdict frame generation cannot give itself: if the "
+                             "evaluates stop within {} ms of the mod driving r.ScreenPercentage to a new value and "
+                             "stay away for more than {} ms while presents keep going, a \"DLSS SUPER RESOLUTION HAS "
+                             "STOPPED\" line names the switch, the percentage and [Upscaler] "
+                             "UltraPerformanceScreenPercentage. That is this game dropping its own DLSS pass at a low "
+                             "screen percentage, not frame generation failing - one line per switch, {} for the "
+                             "session.",
+                             DroughtLinkMs, DroughtMs, MaxDroughtLines));
         LogDlssg(std::format("    \"dlssg presented/sample min <a> max <b>\" is the blind spot of \"presents\" being "
                              "closed. \"presents\" is counted on the proxy swapchain: one per RENDERED frame, whether "
                              "or not DLSS-G interpolated anything. min/max are instead the smallest and largest "
@@ -4142,15 +4677,31 @@ namespace DlssG
                 : "No slReflexSetOptions / slReflexSleep / slPCLSetMarker call is made at all. DLSS-G may then report "
                   "eFailReflexNotDetectedAtRuntime."));
         LogDlssg(std::format("[DLSSG] ReflexBoost = {}, ReflexFpsLimit = {}. Boost = eLowLatencyWithBoost instead of "
-                             "eLowLatency; the FPS limit caps the RENDERED rate via ReflexOptions::frameLimitUs "
-                             "(0 = off) and works independent of the Reflex mode. sl.reflex paces PRESENTS, so with "
-                             "frame generation on the interval sent is the user interval divided by "
-                             "numFramesToGenerate + 1 - without that division a 114 fps limit measurably rendered at "
-                             "49 fps. A non-zero limit also moves the "
-                             "frame's slReflexSleep to the START of the frame, because that is the sleep that does "
-                             "the waiting and waiting behind the Present desynchronises the present markers. Both "
-                             "are runtime-tunable from the overlay.",
+                             "eLowLatency; both are runtime-tunable from the overlay. THE CAP ALWAYS MEANS THE FPS "
+                             "THE USER SEES (presented): with 2x frame generation a cap of 240 is 120 rendered and "
+                             "240 on screen. 0 = off. Without frame generation presented == rendered and the driver "
+                             "limiter (ReflexOptions::frameLimitUs) enforces it exactly as before; a non-zero driver "
+                             "limit also moves the frame's slReflexSleep to the START of the frame, because that is "
+                             "the sleep that does the waiting and waiting behind the Present desynchronises the "
+                             "present markers.",
             settings.reflexBoost ? "true" : "false", settings.reflexFpsLimit));
+        LogDlssg(std::format("[DLSSG] OwnFgLimiter = {}. {}", settings.ownFgLimiter ? "true" : "false",
+            settings.ownFgLimiter
+                ? "While frame generation multiplies the presents, sl.reflex gets frameLimitUs = 0 and the cap is "
+                  "held by our own pacer: it waits out (user interval x presents per rendered frame) at the START of "
+                  "every client present, with a high-resolution waitable timer and a short spin tail, on an absolute "
+                  "deadline series that never pays back a missed frame as a burst. Reason (Addendum 23, one "
+                  "instrumented session): sl.reflex's limiter blocks 13-16.6 ms per frame under frame generation "
+                  "NO MATTER what cap it is given - a 240 fps cap that should allow 480 presents/s paced to ~83 - "
+                  "while frameLimitUs = 0 is measurably healthy. Watch pace[N] in the [FG-time] line: it should sit "
+                  "at the interval minus the frame's production time, and sleep[N] should no longer show 13-16 ms."
+                : "The pre-Addendum-23 behaviour as an A/B door: the divided interval goes to sl.reflex and the "
+                  "frame's slReflexSleep moves to the frame start. The cap then reads as RENDERED again and, per the "
+                  "measurement, sl.reflex will hold neither rate."));
+        if (!settings.submitFromPresent && settings.ownFgLimiter)
+            LogDlssg("[DLSSG] OwnFgLimiter is true but SubmitFromPresent is false: the pacer has no present-path site "
+                     "to wait in and stands down for this run. The cap goes to sl.reflex divided as before - i.e. "
+                     "this A/B run carries the Addendum 23 defect by construction.");
         LogDlssg(std::format("[DLSSG] FramesToGenerate = {} ({}x requested). The applied value is clamped to the "
                              "numFramesToGenerateMax the driver reports (unknown until the first slDLSSGGetState; "
                              "1, i.e. 2x, until then). FullscreenMenuDetection = {}, ShowOnlyInterpolatedFrame = {}, "
@@ -4423,14 +4974,18 @@ namespace DlssG
         const uint32_t previous = reflexFrameLimitUs.exchange(limitUs, std::memory_order_relaxed);
         if (previous == limitUs) return;
         LogDlssg(limitUs == 0
-            ? std::string("the overlay removed the Reflex FPS limit. The next frame hands slReflexSleep back to the "
-                          "post-Present site, where it returns immediately.")
-            : std::format("the overlay set the Reflex FPS limit to {} fps ({} us) - this caps the RENDERED rate; "
-                          "with 2x frame generation the presented rate is twice this, and the interval handed to "
-                          "sl.reflex is halved because the limiter paces presents. The limiter does its waiting "
-                          "inside slReflexSleep, so from the next frame on that sleep runs at the START of the frame "
-                          "instead of after the Present (a blocking sleep behind the Present makes sl.dlss_g reject "
-                          "the present markers as one frame stale).", fps, limitUs));
+            ? std::string("the overlay removed the FPS limit. Our own pacer disengages and slReflexSleep goes back to "
+                          "the post-Present site (or stays there), where it returns immediately.")
+            : std::format("the overlay set the FPS limit to {} fps ({} us) - this caps the PRESENTED rate, the one "
+                          "the user sees; at the current {} present(s) per rendered frame that is {} fps rendered. "
+                          "Who enforces it is "
+                          "logged by the next frame: our own pacer while frame generation multiplies the presents "
+                          "([DLSSG] OwnFgLimiter), otherwise ReflexOptions::frameLimitUs - and that one does its "
+                          "waiting inside slReflexSleep, which then runs at the START of the frame instead of after "
+                          "the Present (a blocking sleep behind the Present makes sl.dlss_g reject the present "
+                          "markers as one frame stale).",
+                          fps, limitUs, ReflexPresentsPerFrame(),
+                          static_cast<uint32_t>(fps) / ReflexPresentsPerFrame()));
     }
 
     void SetFramesToGenerate(int frames) noexcept
@@ -4580,6 +5135,26 @@ namespace DlssG
         // RetainResourcesWhenOff has no setter (it is only read when an eOff goes out), so
         // it is the one value that is stored directly.
         retainResourcesRequested.store(Config::DlssgRetainResourcesWhenOff.Get(), std::memory_order_relaxed);
+
+        // OwnFgLimiter, same shape again: no setter, no overlay entry, read by the pacer on the
+        // next present. Nothing has to push the LIMITER side after this - both halves follow by
+        // themselves. The flip moves what EffectiveReflexLimitUs returns (pacer active -> 0,
+        // inactive -> the user interval divided by the presents per rendered frame), and
+        // ApplyReflexOptions compares against appliedReflexLimitUs, i.e. against exactly that
+        // effective value, so the next frame's call re-sends instead of early-outing. The pacer's
+        // half reads the atomic through OwnPacerIntervalUs and engages or disengages with its own
+        // line. With ReflexFpsLimit = 0 both sides stay 0 and nothing moves, which is correct -
+        // there is no cap for either of them to hold.
+        {
+            const bool wanted   = Config::DlssgOwnFgLimiter.Get();
+            const bool previous = ownFgLimiter.exchange(wanted, std::memory_order_relaxed);
+            if (previous != wanted) {
+                LogDlssg(std::format("[DLSSG] OwnFgLimiter is now {} - {}.", wanted ? "true" : "false",
+                    wanted ? "the pacer takes the cap over on the next present and sl.reflex is sent frameLimitUs 0"
+                           : "the cap goes back to sl.reflex's own limiter (the divided interval) and the pacer "
+                             "disengages on the next present"));
+            }
+        }
 
         // Same tolerant parse as Configure(); an unrecognised value falls back to auto
         // rather than guessing.
