@@ -6,6 +6,11 @@ namespace Logger
 {
     static std::ofstream logFile;
     static std::mutex logMutex;
+    static std::atomic<bool> logOpen = false;
+    static std::atomic<std::streamoff> bytesWritten = 0;
+    static constexpr std::streamoff maxSize = 1 * 1024 * 1024;
+    static constexpr ULONGLONG flushIntervalMs = 1000;
+    static ULONGLONG lastFlush = 0; // guarded by logMutex
 
     uint32_t GetModuleTimestamp(void* module)
     {
@@ -26,28 +31,44 @@ namespace Logger
         return std::filesystem::path(path);
     }
 
+    bool Enabled()
+    {
+        return logOpen.load(std::memory_order_relaxed)
+            && bytesWritten.load(std::memory_order_relaxed) < maxSize;
+    }
+
     void Log(std::string_view level, std::string_view msg)
     {
         std::lock_guard<std::mutex> lock(logMutex);
 
         if (!logFile.is_open()) return;
-
-        static constexpr std::streamoff maxSize = 1 * 1024 * 1024;
-        static std::streamoff bytesWritten = 0;
-
-        if (bytesWritten >= maxSize) return;
+        if (bytesWritten.load(std::memory_order_relaxed) >= maxSize) return;
 
         SYSTEMTIME st;
         GetLocalTime(&st);
 
         std::string line = std::format("[{:04d}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}] [{}] {}\n", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, level, msg);
-        bytesWritten += static_cast<std::streamoff>(line.size());
+        const std::streamoff total = bytesWritten.fetch_add(
+            static_cast<std::streamoff>(line.size()),
+            std::memory_order_relaxed
+        ) + static_cast<std::streamoff>(line.size());
         logFile << line;
 
-        if (bytesWritten >= maxSize)
+        if (total >= maxSize) {
             logFile << std::format("[{:04d}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}] [Warn] Log size limit (1MB) reached, stopping all logging.\n", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+            logFile.flush();
+            return;
+        }
 
-        logFile.flush();
+        // Info lines stay buffered; warnings, errors, and a coarse timer force
+        // them out so a crash loses at most about a second of context. The
+        // previous per-line flush cost a WriteFile on the game thread for
+        // every message.
+        const ULONGLONG now = GetTickCount64();
+        if (level != "Info" || now - lastFlush >= flushIntervalMs) {
+            logFile.flush();
+            lastFlush = now;
+        }
     }
 
     void Init()
@@ -64,6 +85,8 @@ namespace Logger
             FreeLibraryAndExitThread(ThisModule, 1);
         }
 
+        logOpen = true;
+
         LOG_INFO("----------");
         LOG_INFO("{} v{}", FixName, FixVersion);
         LOG_INFO("Build Date: {} {}", __DATE__, __TIME__);
@@ -79,6 +102,9 @@ namespace Logger
 
     void Shutdown()
     {
+        std::lock_guard<std::mutex> lock(logMutex);
+
+        logOpen = false;
         if (logFile.is_open()) {
             logFile.flush();
             logFile.close();

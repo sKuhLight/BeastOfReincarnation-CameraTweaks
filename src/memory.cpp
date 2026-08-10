@@ -236,35 +236,80 @@ namespace Memory
 
 namespace Hook
 {
-    BOOL HookIAT(HMODULE callerModule, char const* targetModule, const void* targetFunction, void* detourFunction)
+    // Locates an IAT slot by NAME and overwrites it.
+    //
+    // The predecessor of this function looked the slot up by comparing the value it already
+    // held against GetProcAddress(kernel32, name). That comparison is unreliable: the loader
+    // binds a slot to whatever the export chain finally resolves to (a kernel32 forwarder
+    // ends up pointing into kernelbase.dll), and any module that hooked the slot before us
+    // has replaced the value outright. Either way the address never matches and no slot is
+    // ever found - which is exactly what the last test run showed. Going through the name
+    // table instead is what the import survey in gfxinit.cpp always did, and it works.
+    //
+    // targetModule == nullptr searches every descriptor, which covers the case where the
+    // function is imported from an api-ms-win-core-libraryloader-*.dll API set rather than
+    // from KERNEL32.dll.
+    //
+    // *originalOut receives the value the slot held BEFORE the patch. That pointer - not
+    // GetProcAddress() - is what a detour has to forward to.
+    // *matchedModuleOut receives the descriptor name that was hit; it points into the PE
+    // image of callerModule and therefore stays valid for the lifetime of the process.
+    bool HookIATByName(HMODULE callerModule, const char* targetModule, const char* functionName,
+                       void* detourFunction, void** originalOut, const char** matchedModuleOut)
     {
+        if (!callerModule || !functionName || !detourFunction) return false;
+
         auto* base = reinterpret_cast<std::uint8_t*>(callerModule);
-        const auto* dosHeader = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
-        const auto* ntHeaders = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dosHeader->e_lfanew);
-        const auto* imports = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + ntHeaders->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
+        const auto* dosHeader = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dosHeader->e_magic != IMAGE_DOS_SIGNATURE) return false;
 
-        for (int i = 0; imports[i].Characteristics; i++) {
-            const char* name = reinterpret_cast<const char*>(base + imports[i].Name);
-            if (lstrcmpiA(name, targetModule) != 0) continue;
+        const auto* ntHeaders = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dosHeader->e_lfanew);
+        if (ntHeaders->Signature != IMAGE_NT_SIGNATURE) return false;
 
-            void** thunk = reinterpret_cast<void**>(base + imports[i].FirstThunk);
+        const IMAGE_DATA_DIRECTORY& dir = ntHeaders->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        if (dir.VirtualAddress == 0 || dir.Size == 0) return false;
 
-            for (; *thunk; thunk++) {
-                const void* import = *thunk;
+        const auto* imports = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
 
-                if (import != targetFunction)
-                    continue;
+        // Terminator: a descriptor is the end marker only when it is entirely zeroed. The old
+        // loop used `imports[i].Characteristics` (= OriginalFirstThunk), which is legitimately
+        // 0 for a bound descriptor and made the walk stop early.
+        for (size_t i = 0; imports[i].Name != 0 || imports[i].FirstThunk != 0; ++i) {
+            if (imports[i].Name == 0 || imports[i].FirstThunk == 0) continue;
 
-                DWORD oldState;
-                if (!VirtualProtect(thunk, sizeof(void*), PAGE_READWRITE, &oldState))
+            const char* moduleName = reinterpret_cast<const char*>(base + imports[i].Name);
+            if (targetModule && lstrcmpiA(moduleName, targetModule) != 0) continue;
+
+            // The name table. Bound images have no OriginalFirstThunk; FirstThunk then still
+            // holds the names until the loader snaps them, so it is the only source left.
+            const DWORD nameTableRva = imports[i].OriginalFirstThunk ? imports[i].OriginalFirstThunk
+                                                                     : imports[i].FirstThunk;
+
+            const auto* nameThunk = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + nameTableRva);
+            auto* addressThunk = reinterpret_cast<void**>(base + imports[i].FirstThunk);
+
+            for (size_t t = 0; nameThunk[t].u1.AddressOfData != 0; ++t) {
+                if (IMAGE_SNAP_BY_ORDINAL64(nameThunk[t].u1.Ordinal)) continue;   // no name to compare
+
+                const auto* byName = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + nameThunk[t].u1.AddressOfData);
+                if (strcmp(reinterpret_cast<const char*>(byName->Name), functionName) != 0) continue;
+
+                void** slot = &addressThunk[t];
+
+                DWORD oldState = 0;
+                if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldState))
                     return false;
 
-                *thunk = detourFunction;
+                if (originalOut)      *originalOut = *slot;
+                if (matchedModuleOut) *matchedModuleOut = moduleName;
 
-                VirtualProtect(thunk, sizeof(void*), oldState, &oldState);
+                *slot = detourFunction;
+
+                VirtualProtect(slot, sizeof(void*), oldState, &oldState);
                 return true;
             }
         }
+
         return false;
     }
 }

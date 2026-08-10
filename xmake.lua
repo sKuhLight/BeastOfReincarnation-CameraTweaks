@@ -41,12 +41,15 @@ target(name)
     set_prefixname("")
     set_extension(".asi")
 
-    add_includedirs("src", "src/resources", "external/safetyhook/include", "external/mINI/src/mini")
+    add_includedirs("src", "src/resources", "external/safetyhook/include", "external/mINI/src/mini",
+                    "external/streamline/include", "external/ngx/include",
+                    "external/imgui", "external/imgui/backends")
     add_headerfiles("src/**.h")
     add_files("src/*.cpp", "src/resources/version.rc", "external/safetyhook/src/**.cpp", "src/SDK/Basic.cpp", "src/SDK/CoreUObject_functions.cpp", "src/SDK/Engine_functions.cpp", "src/SDK/UMG_functions.cpp")
+    add_files("external/imgui/*.cpp", "external/imgui/backends/imgui_impl_dx12.cpp", "external/imgui/backends/imgui_impl_win32.cpp")
 
     add_deps("zydis")
-    add_syslinks("user32")
+    add_syslinks("user32", "d3d12", "dxgi")
 
     if is_plat("windows") then
         set_toolchains("msvc")

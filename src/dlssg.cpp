@@ -1,0 +1,2854 @@
+#include "stdafx.h"
+#include "globals.h"
+#include "dlssg.h"
+#include "streamline.h"
+#include "viewstate.h"
+
+// d3d12.h FIRST: the NGX headers forward declare ID3D12Resource / D3D12_RESOURCE_DESC as
+// plain structs, which is only compatible with the real declarations if those are already
+// visible. Nothing here links against d3d12.lib - only interface methods are called.
+#include <d3d12.h>
+
+// Official NVIDIA Streamline 2.12.0 headers (external/streamline/include).
+#include "sl.h"
+#include "sl_dlss_g.h"
+#include "sl_matrix_helpers.h"
+// Reflex is a hard requirement of DLSS-G, and sl_reflex.h pulls in sl_pcl.h for the marker
+// enum. Only the PFun_* typedefs are used; every entry point is reached through
+// slGetFeatureFunction, so the inline SL_FEATURE_FUN_IMPORT_STATIC helpers stay unused and
+// the ASI gains no static import.
+#include "sl_reflex.h"
+#include "sl_pcl.h"
+
+// Official NVIDIA NGX headers (external/ngx/include). Only the parameter interface and the
+// parameter NAME constants are used; the entry points themselves are reached through the
+// GetProcAddress detour in gfxinit.cpp, so nothing here needs nvsdk_ngx.h and nothing gains
+// a static import.
+#include "nvsdk_ngx_params.h"
+
+#include <chrono>
+#include <cmath>
+
+namespace DlssG
+{
+    namespace
+    {
+        //
+        // ---------------------------------------------------------------- configuration
+        //
+
+        // D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE. Named by value rather than by the
+        // d3d12.h enum so the number in the log is the number Streamline receives - this is
+        // the state the NativeDLSSG proxy tags depth and motion vectors with.
+        constexpr uint32_t TagResourceState = 0x40;
+
+        // D3D12_RESOURCE_STATE_UNORDERED_ACCESS, the state of the NGX "Output" resource we
+        // tag as kBufferTypeHUDLessColor.
+        //
+        // Why this one and not the 0x40 the other two use: depth and motion vectors are
+        // INPUTS to the upscaler and the renderer hands them over as shader resources.
+        // "Output" is the upscaler's WRITE target - NGX/DLSS requires it to be a resource
+        // with the ALLOW_UNORDERED_ACCESS flag and expects it in UNORDERED_ACCESS when
+        // EvaluateFeature is called, and NGX leaves it in that state when it returns. Since
+        // we tag it right after that return (see HudLessAfterEvaluate), UNORDERED_ACCESS is
+        // the state the resource genuinely is in. Streamline uses this value to emit the
+        // barrier that moves the resource into whatever state its own copy/compute pass
+        // needs and to move it back afterwards - a wrong value here means a wrong "before"
+        // state in that barrier, which the D3D12 debug layer flags and the driver may hang
+        // on. 0x40 (NON_PIXEL_SHADER_RESOURCE) would be that wrong value.
+        constexpr uint32_t HudLessResourceState = 0x8;
+
+        // The viewport DLSS-G is configured for. One swapchain, one viewport, id 0.
+        constexpr uint32_t ViewportId = 0;
+
+        // Periodic logging budget. The hot path must stay cheap, so a line is written at
+        // most every two seconds. The NGX line stops after 30 lines; the DLSS-G state line
+        // runs for [DLSSG] StatePollSeconds and afterwards only reports changes.
+        constexpr uint64_t ReportIntervalMs = 2000;
+        constexpr int      MaxNgxLines      = 30;
+
+        // How often slDLSSGGetState is actually CALLED. Deliberately shorter than the report
+        // interval, and deliberately separated from it.
+        //
+        // sl_dlss_g.h documents numFramesActuallyPresented as "Number of frames presented
+        // since the last 'slDLSSGGetState' call", i.e. the call itself is what resets the
+        // counter, and the same header says of inputsProcessingCompletionFence: "It must call
+        // slDLSSGGetState on the present thread". The query is therefore a measurement that
+        // has to happen on the thread that presents and at a known cadence - not whenever a
+        // log line happens to be due. Every sample is accumulated and the two-second report
+        // then states the SUM, so the reported number is "frames presented in the last two
+        // seconds" no matter how the samples fall.
+        constexpr uint64_t StateSampleIntervalMs = 500;
+
+        // How long DLSS-G is given to settle before the one-off verdict is written.
+        constexpr uint64_t VerdictDelayMs = 30000;
+
+        // How long after the last "cloneFakeBuffers: ENTRY" the frame-generation buffers have
+        // to survive before they count as RETAINED. Ten seconds is far longer than the burst
+        // of create/free/create Streamline does while the game settles on its swapchain.
+        constexpr uint64_t SwapchainVerdictDelayMs = 10000;
+
+        // If no swapchain-buffer line has been seen at all this long after Configure(), that
+        // is itself the finding and it is written once.
+        constexpr uint64_t SwapchainSilenceMs = 120000;
+
+        // Anything outside this is not a render resolution and the frame is skipped.
+        constexpr uint32_t MinDimension = 16;
+        constexpr uint32_t MaxDimension = 16384;
+
+        constexpr double Pi = 3.14159265358979323846;
+
+        //
+        // ---------------------------------------------------------------------- plumbing
+        //
+
+        LogSink ngxSink;
+        LogSink dlssgSink;
+
+        void LogNgx(std::string_view message)   { if (ngxSink)   ngxSink(message); }
+        void LogDlssg(std::string_view message) { if (dlssgSink) dlssgSink(message); }
+
+        std::atomic<bool> armed{ false };
+        std::atomic<bool> frameGenerationRequested{ false };
+
+        // [DLSSG] EarlyEnable, and the one-shot guard for the early call.
+        std::atomic<bool> earlyEnableRequested{ true };
+        std::atomic<bool> earlyEnableAttempted{ false };
+        std::atomic<bool> earlyEnableSucceeded{ false };
+
+        // [DLSSG] FrameTokenMode. false (default) = SL owns the frame index.
+        std::atomic<bool> useOwnFrameToken{ false };
+        // [DLSSG] EnableReflex / ReflexBoost / ReflexFpsLimit. All three are runtime
+        // tunable from the overlay; the per-frame path re-sends slReflexSetOptions when
+        // the resulting (mode, frameLimitUs) pair changes.
+        std::atomic<bool> reflexRequested{ true };
+        std::atomic<bool> reflexBoostRequested{ false };
+        std::atomic<uint32_t> reflexFrameLimitUs{ 0 };
+        // [DLSSG] FramesToGenerate (1 = 2x). Clamped per frame against the
+        // numFramesToGenerateMax the driver reports - see DesiredGenerateCount().
+        std::atomic<uint32_t> framesToGenerateRequested{ 1 };
+        // The last numFramesToGenerateMax slDLSSGGetState reported; 0 until the first
+        // successful query. Mirrored out of the mutex-guarded snapshot so the options
+        // path can clamp without taking the state lock.
+        std::atomic<uint32_t> generateMaxSeen{ 0 };
+        // [DLSSG] FullscreenMenuDetection / ShowOnlyInterpolatedFrame /
+        // RetainResourcesWhenOff - the DLSSGFlags the options carry.
+        std::atomic<bool> menuDetectionRequested{ false };
+        std::atomic<bool> showOnlyInterpolatedRequested{ false };
+        std::atomic<bool> retainResourcesRequested{ false };
+        // [DLSSG] SkipReset / UIRecomposition. SkipReset is read where the constants are
+        // built; UIRecomposition rides on every eOn options call (struct version 4 field,
+        // not a DLSSGFlags bit, so it is tracked next to the flags in ApplyOptions).
+        std::atomic<bool> skipResetRequested{ false };
+        std::atomic<bool> uiRecompositionRequested{ false };
+        // [DLSSG] MotionVectorsDilated / MotionVectorsJittered - the two MV declarations
+        // in the common constants, as A/B switches against disocclusion ghosting.
+        // Dilated: -1 = auto (per frame from the MV resolution), 0 = off, 1 = on.
+        std::atomic<int>  mvDilatedMode{ -1 };
+        std::atomic<bool> mvJitteredRequested{ false };
+        // [DLSSG] StatePollSeconds, already in milliseconds.
+        std::atomic<uint64_t> statePollWindowMs{ 600ull * 1000ull };
+        // [DLSSG] TagHudLess / HudLessAfterEvaluate.
+        std::atomic<bool> tagHudLessRequested{ true };
+        std::atomic<bool> hudLessAfterEvaluate{ true };
+
+        // The two "we do not have this buffer" tags (kBufferTypeBackbuffer and
+        // kBufferTypeUIColorAndAlpha, both with resource = nullptr). If Streamline ever
+        // rejects a tag list because of them, they are dropped permanently and the list is
+        // retried without them - see TagCore below. Never turned back on.
+        std::atomic<bool> nullTagsEnabled{ true };
+
+        // The emergency brake demanded by the task: on ANY Streamline error in the chain the
+        // feature switches itself off, states the reason once, and the data collection (the
+        // cheap part) keeps running so the log still shows what the renderer delivers.
+        std::atomic<bool> slDisabled{ false };
+
+        void DisableSl(std::string_view reason)
+        {
+            if (slDisabled.exchange(true)) return;
+            LogDlssg(std::format("!! Streamline feeding DISABLED: {}. The NGX data collection keeps running; "
+                                 "no further slSetTagForFrame / slSetConstants / slDLSSGSetOptions call is made.", reason));
+        }
+
+        // The gate in front of every DisableSl that reacts to a Streamline result.
+        // sl_result.h routes eWarnOutOfVRAM - a WARNING - through the same channel as
+        // the real errors, and the brake used to treat it as fatal: one VRAM-pressure
+        // warning from slDLSSGSetOptions took the whole feeding pipeline down for the
+        // session, which froze the Reflex frame counter and made DLSS-G report
+        // eDLSSGStatusFailReflexNotDetectedAtRuntime once per present from then on.
+        // A warning means the call did its work; it is logged once and feeding goes on.
+        bool IsFatalResult(sl::Result result, const char* origin)
+        {
+            if (result == sl::Result::eOk)
+                return false;
+            if (result == sl::Result::eWarnOutOfVRAM) {
+                static std::atomic<bool> warned{ false };
+                if (!warned.exchange(true)) {
+                    LogDlssg(std::format("{} returned eWarnOutOfVRAM - Streamline predicts VRAM pressure. Not an "
+                                         "error: the call succeeded and feeding continues. Logged once; expect "
+                                         "possible stutter or paused interpolation until VRAM frees up.", origin));
+                }
+                return false;
+            }
+            return true;
+        }
+
+        //
+        // ------------------------------------------------------------ Streamline entry points
+        //
+
+        using PFun_slGetFeatureFunction_t = sl::Result(sl::Feature feature, const char* functionName, void*& function);
+
+        struct SlApi
+        {
+            PFun_slGetNewFrameToken*    GetNewFrameToken   = nullptr;
+            PFun_slSetTagForFrame*      SetTagForFrame     = nullptr;
+            PFun_slSetConstants*        SetConstants       = nullptr;
+            PFun_slGetFeatureFunction*  GetFeatureFunction = nullptr;
+            PFun_slDLSSGSetOptions*     DlssgSetOptions    = nullptr;
+            PFun_slDLSSGGetState*       DlssgGetState      = nullptr;
+            PFun_slReflexSetOptions*    ReflexSetOptions   = nullptr;
+            PFun_slReflexSleep*         ReflexSleep        = nullptr;
+            PFun_slPCLSetMarker*        PclSetMarker       = nullptr;
+        };
+
+        SlApi Sl{};
+        std::atomic<bool> slResolved{ false };
+        std::atomic<bool> featureFunctionsResolved{ false };
+
+        // Same tables as streamline.cpp - sl_helpers.h cannot be included here either
+        // (it pulls in sl_nis.h / sl_dlss_d.h, which are not part of the header set).
+        const char* ResultName(sl::Result value)
+        {
+            static const char* const names[] = {
+                "eOk", "eErrorIO", "eErrorDriverOutOfDate", "eErrorOSOutOfDate",
+                "eErrorOSDisabledHWS", "eErrorDeviceNotCreated", "eErrorNoSupportedAdapterFound",
+                "eErrorAdapterNotSupported", "eErrorNoPlugins", "eErrorVulkanAPI",
+                "eErrorDXGIAPI", "eErrorD3DAPI", "eErrorNRDAPI", "eErrorNVAPI",
+                "eErrorReflexAPI", "eErrorNGXFailed", "eErrorJSONParsing", "eErrorMissingProxy",
+                "eErrorMissingResourceState", "eErrorInvalidIntegration",
+                "eErrorMissingInputParameter", "eErrorNotInitialized", "eErrorComputeFailed",
+                "eErrorInitNotCalled", "eErrorExceptionHandler", "eErrorInvalidParameter",
+                "eErrorMissingConstants", "eErrorDuplicatedConstants", "eErrorMissingOrInvalidAPI",
+                "eErrorCommonConstantsMissing", "eErrorUnsupportedInterface", "eErrorFeatureMissing",
+                "eErrorFeatureNotSupported", "eErrorFeatureMissingHooks", "eErrorFeatureFailedToLoad",
+                "eErrorFeatureWrongPriority", "eErrorFeatureMissingDependency",
+                "eErrorFeatureManagerInvalidState", "eErrorInvalidState", "eWarnOutOfVRAM",
+            };
+            const auto index = static_cast<size_t>(value);
+            return index < std::size(names) ? names[index] : "<unknown result code>";
+        }
+
+        // DLSSGState::status is a BIT FIELD, not an enum value. "eOk" is simply the absence of
+        // every failure bit, so a status that prints as "eOk" says nothing more than "none of
+        // the six documented complaints applies" - it is NOT a statement that frames are being
+        // generated. The raw value is therefore always printed as hex next to the names, and
+        // every set bit is spelled out, including the ones NVIDIA reserved and any bit that is
+        // not in the header at all.
+        std::string DescribeDlssgStatus(sl::DLSSGStatus status)
+        {
+            const auto bits = static_cast<uint32_t>(status);
+            if (bits == 0)
+                return "raw 0x00000000 - no failure bits set (eOk: DLSS-G reports no failure. "
+                       "This is NOT proof that it generates frames - see FRAMES PRESENTED)";
+
+            std::string names;
+            uint32_t    known = 0;
+
+            const auto add = [&](sl::DLSSGStatus bit, const char* text) {
+                const auto value = static_cast<uint32_t>(bit);
+                if ((bits & value) == 0) return;
+                known |= value;
+                if (!names.empty()) names += " | ";
+                names += text;
+            };
+
+            add(sl::DLSSGStatus::eFailResolutionTooLow,
+                "eFailResolutionTooLow (bit 0: the swapchain back buffers are below "
+                "DLSSGState::minWidthOrHeight - raise the resolution)");
+            add(sl::DLSSGStatus::eFailReflexNotDetectedAtRuntime,
+                "eFailReflexNotDetectedAtRuntime (bit 1: Reflex is not active. NVIDIA makes Reflex a hard "
+                "precondition of DLSS-G - check [DLSSG] EnableReflex and whether slReflexSleep really runs)");
+            add(sl::DLSSGStatus::eFailHDRFormatNotSupported,
+                "eFailHDRFormatNotSupported (bit 2: the swapchain back buffer format is not one DLSS-G accepts)");
+            add(sl::DLSSGStatus::eFailCommonConstantsInvalid,
+                "eFailCommonConstantsInvalid (bit 3: the sl::Constants WE send are wrong or never arrived for the "
+                "frame the present path looked at - this one is ours to fix)");
+            add(sl::DLSSGStatus::eFailGetCurrentBackBufferIndexNotCalled,
+                "eFailGetCurrentBackBufferIndexNotCalled (bit 4: nobody calls "
+                "IDXGISwapChain3::GetCurrentBackBufferIndex on the proxy swapchain)");
+            add(sl::DLSSGStatus::eReserved5,
+                "eReserved5 (bit 5: reserved by NVIDIA, no documented meaning)");
+
+            if (const uint32_t unknown = bits & ~known; unknown != 0) {
+                if (!names.empty()) names += " | ";
+                names += std::format("<bits 0x{:08x} are not documented in sl_dlss_g.h>", unknown);
+            }
+
+            return std::format("raw 0x{:08x} -> {}", bits, names);
+        }
+
+        // eFailGetCurrentBackBufferIndexNotCalled deserves its own block: unlike the other
+        // bits it names something we could actually do ourselves.
+        bool backBufferIndexWarned = false;
+
+        void WarnAboutBackBufferIndex(uint32_t bits)
+        {
+            if (backBufferIndexWarned) return;
+            if ((bits & static_cast<uint32_t>(sl::DLSSGStatus::eFailGetCurrentBackBufferIndexNotCalled)) == 0) return;
+            backBufferIndexWarned = true;
+
+            LogDlssg("################################################################################");
+            LogDlssg("DLSS-G STATUS BIT 4 IS SET: eFailGetCurrentBackBufferIndexNotCalled.");
+            LogDlssg("  sl_dlss_g.h: \"D3D integrations must use SwapChain::GetCurrentBackBufferIndex API\".");
+            LogDlssg("  Streamline's proxy swapchain uses that call to learn which back buffer the frame belongs to.");
+            LogDlssg("  Unreal presents without ever asking for the index, so DLSS-G refuses to interpolate.");
+            LogDlssg("  THIS IS A CONCRETE, FIXABLE CAUSE - not a vague \"something is off\".");
+            LogDlssg("  The fix would be to call IDXGISwapChain3::GetCurrentBackBufferIndex() on the PROXY swapchain");
+            LogDlssg("  once per frame ourselves, on the present thread, and throw the result away.");
+            LogDlssg("################################################################################");
+        }
+
+        void* ResolveExport(const char* name)
+        {
+            const auto interposer = static_cast<HMODULE>(Streamline::InterposerModule());
+            if (!interposer) return nullptr;
+            return reinterpret_cast<void*>(GetProcAddress(interposer, name));
+        }
+
+        // Resolved once, lazily, on the first EvaluateFeature. Not at Configure() time: the
+        // interposer is loaded by the graphics wrapper, which may not have run yet.
+        bool EnsureSlResolved()
+        {
+            if (slResolved.load(std::memory_order_acquire)) return Sl.SetConstants != nullptr;
+            if (!Streamline::IsInitialised()) return false;
+
+            Sl.GetNewFrameToken   = reinterpret_cast<PFun_slGetNewFrameToken*>(ResolveExport("slGetNewFrameToken"));
+            Sl.SetTagForFrame     = reinterpret_cast<PFun_slSetTagForFrame*>(ResolveExport("slSetTagForFrame"));
+            Sl.SetConstants       = reinterpret_cast<PFun_slSetConstants*>(ResolveExport("slSetConstants"));
+            Sl.GetFeatureFunction = reinterpret_cast<PFun_slGetFeatureFunction*>(ResolveExport("slGetFeatureFunction"));
+
+            LogDlssg(std::format("Streamline exports: slGetNewFrameToken {}, slSetTagForFrame {}, slSetConstants {}, slGetFeatureFunction {}.",
+                Sl.GetNewFrameToken   ? "OK" : "MISSING",
+                Sl.SetTagForFrame     ? "OK" : "MISSING",
+                Sl.SetConstants       ? "OK" : "MISSING",
+                Sl.GetFeatureFunction ? "OK" : "MISSING"));
+
+            slResolved.store(true, std::memory_order_release);
+
+            if (!Sl.GetNewFrameToken || !Sl.SetTagForFrame || !Sl.SetConstants) {
+                DisableSl("the interposer does not export the three functions the per-frame path needs");
+                return false;
+            }
+            return true;
+        }
+
+        // slDLSSGSetOptions / slDLSSGGetState are FEATURE functions: they only exist once a
+        // device has been set, and they are reached through slGetFeatureFunction rather than
+        // through an export (sl_dlss_g.h says so at the SL_FEATURE_FUN_IMPORT macro).
+        bool EnsureFeatureFunctions()
+        {
+            if (featureFunctionsResolved.load(std::memory_order_acquire))
+                return Sl.DlssgSetOptions != nullptr;
+
+            if (!Sl.GetFeatureFunction) return false;
+            if (!Streamline::Device()) return false;      // no device yet - ask again next frame
+
+            void* setOptions   = nullptr;
+            void* getState     = nullptr;
+            void* reflexSet    = nullptr;
+            void* reflexSleep  = nullptr;
+            void* pclSetMarker = nullptr;
+
+            const sl::Result r1 = Sl.GetFeatureFunction(sl::kFeatureDLSS_G, "slDLSSGSetOptions", setOptions);
+            const sl::Result r2 = Sl.GetFeatureFunction(sl::kFeatureDLSS_G, "slDLSSGGetState",   getState);
+            const sl::Result r3 = Sl.GetFeatureFunction(sl::kFeatureReflex, "slReflexSetOptions", reflexSet);
+            const sl::Result r4 = Sl.GetFeatureFunction(sl::kFeatureReflex, "slReflexSleep",      reflexSleep);
+            const sl::Result r5 = Sl.GetFeatureFunction(sl::kFeaturePCL,    "slPCLSetMarker",     pclSetMarker);
+
+            Sl.DlssgSetOptions  = reinterpret_cast<PFun_slDLSSGSetOptions*>(setOptions);
+            Sl.DlssgGetState    = reinterpret_cast<PFun_slDLSSGGetState*>(getState);
+            Sl.ReflexSetOptions = reinterpret_cast<PFun_slReflexSetOptions*>(reflexSet);
+            Sl.ReflexSleep      = reinterpret_cast<PFun_slReflexSleep*>(reflexSleep);
+            Sl.PclSetMarker     = reinterpret_cast<PFun_slPCLSetMarker*>(pclSetMarker);
+
+            featureFunctionsResolved.store(true, std::memory_order_release);
+
+            LogDlssg(std::format("slGetFeatureFunction(kFeatureDLSS_G, slDLSSGSetOptions) = {} ({}), address 0x{:016x}",
+                static_cast<int>(r1), ResultName(r1), reinterpret_cast<uintptr_t>(setOptions)));
+            LogDlssg(std::format("slGetFeatureFunction(kFeatureDLSS_G, slDLSSGGetState)   = {} ({}), address 0x{:016x}",
+                static_cast<int>(r2), ResultName(r2), reinterpret_cast<uintptr_t>(getState)));
+            LogDlssg(std::format("slGetFeatureFunction(kFeatureReflex, slReflexSetOptions) = {} ({}), address 0x{:016x}",
+                static_cast<int>(r3), ResultName(r3), reinterpret_cast<uintptr_t>(reflexSet)));
+            LogDlssg(std::format("slGetFeatureFunction(kFeatureReflex, slReflexSleep)      = {} ({}), address 0x{:016x}",
+                static_cast<int>(r4), ResultName(r4), reinterpret_cast<uintptr_t>(reflexSleep)));
+            LogDlssg(std::format("slGetFeatureFunction(kFeaturePCL,    slPCLSetMarker)     = {} ({}), address 0x{:016x}",
+                static_cast<int>(r5), ResultName(r5), reinterpret_cast<uintptr_t>(pclSetMarker)));
+
+            return Sl.DlssgSetOptions != nullptr;
+        }
+
+        //
+        // ------------------------------------------------------------- NGX parameter access
+        //
+        // Everything below runs on the game's render thread with a parameter object that
+        // belongs to the NGX runtime. It is read through the official C++ interface (the same
+        // way Unreal itself fills it), never written, and wrapped in SEH at the boundary.
+        //
+
+        // Plain old data - the SEH frames must not require object unwinding.
+        struct NgxRaw
+        {
+            ID3D12Resource* depth;
+            ID3D12Resource* mvec;
+            ID3D12Resource* output;
+            ID3D12Resource* color;
+
+            float    jitterX;
+            float    jitterY;
+            float    mvScaleX;
+            float    mvScaleY;
+            uint32_t subrectW;
+            uint32_t subrectH;
+            uint32_t reset;
+
+            bool hasDepth;
+            bool hasMvec;
+            bool hasOutput;
+            bool hasColor;
+            bool hasJitter;
+            bool hasMvScale;
+            bool hasSubrect;
+            bool hasReset;
+        };
+
+        struct ResourceInfo
+        {
+            uint32_t width;
+            uint32_t height;
+            uint32_t format;
+            uint32_t dimension;
+            bool     ok;
+        };
+
+        bool ReadNgxRaw(const NVSDK_NGX_Parameter* parameters, NgxRaw* out) noexcept
+        {
+            __try {
+                auto* p = const_cast<NVSDK_NGX_Parameter*>(parameters);
+
+                out->hasDepth  = (p->Get(NVSDK_NGX_Parameter_Depth,         &out->depth)  == NVSDK_NGX_Result_Success) && out->depth  != nullptr;
+                out->hasMvec   = (p->Get(NVSDK_NGX_Parameter_MotionVectors, &out->mvec)   == NVSDK_NGX_Result_Success) && out->mvec   != nullptr;
+                out->hasOutput = (p->Get(NVSDK_NGX_Parameter_Output,        &out->output) == NVSDK_NGX_Result_Success) && out->output != nullptr;
+                out->hasColor  = (p->Get(NVSDK_NGX_Parameter_Color,         &out->color)  == NVSDK_NGX_Result_Success) && out->color  != nullptr;
+
+                const bool jx = (p->Get(NVSDK_NGX_Parameter_Jitter_Offset_X, &out->jitterX) == NVSDK_NGX_Result_Success);
+                const bool jy = (p->Get(NVSDK_NGX_Parameter_Jitter_Offset_Y, &out->jitterY) == NVSDK_NGX_Result_Success);
+                out->hasJitter = jx && jy;
+
+                const bool sx = (p->Get(NVSDK_NGX_Parameter_MV_Scale_X, &out->mvScaleX) == NVSDK_NGX_Result_Success);
+                const bool sy = (p->Get(NVSDK_NGX_Parameter_MV_Scale_Y, &out->mvScaleY) == NVSDK_NGX_Result_Success);
+                out->hasMvScale = sx && sy;
+
+                const bool rw = (p->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,  &out->subrectW) == NVSDK_NGX_Result_Success);
+                const bool rh = (p->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &out->subrectH) == NVSDK_NGX_Result_Success);
+                out->hasSubrect = rw && rh;
+
+                out->hasReset = (p->Get(NVSDK_NGX_Parameter_Reset, &out->reset) == NVSDK_NGX_Result_Success);
+                return true;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {
+                return false;
+            }
+        }
+
+        void ReadResourceInfo(ID3D12Resource* resource, ResourceInfo* out) noexcept
+        {
+            __try {
+                const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+                out->width     = static_cast<uint32_t>(desc.Width);
+                out->height    = desc.Height;
+                out->format    = static_cast<uint32_t>(desc.Format);
+                out->dimension = static_cast<uint32_t>(desc.Dimension);
+                out->ok        = true;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {
+                out->ok = false;
+            }
+        }
+
+        ResourceInfo DescribeResource(ID3D12Resource* resource)
+        {
+            ResourceInfo info{};
+            if (resource) ReadResourceInfo(resource, &info);
+            return info;
+        }
+
+        //
+        // ------------------------------------------------------------- matrices / constants
+        //
+
+        void ToFloat4x4(const double* source, sl::float4x4& target)
+        {
+            for (uint32_t row = 0; row < 4; ++row) {
+                target[row].x = static_cast<float>(source[row * 4 + 0]);
+                target[row].y = static_cast<float>(source[row * 4 + 1]);
+                target[row].z = static_cast<float>(source[row * 4 + 2]);
+                target[row].w = static_cast<float>(source[row * 4 + 3]);
+            }
+        }
+
+        void SetIdentity(sl::float4x4& target)
+        {
+            for (uint32_t row = 0; row < 4; ++row) {
+                target[row].x = (row == 0) ? 1.0f : 0.0f;
+                target[row].y = (row == 1) ? 1.0f : 0.0f;
+                target[row].z = (row == 2) ? 1.0f : 0.0f;
+                target[row].w = (row == 3) ? 1.0f : 0.0f;
+            }
+        }
+
+        bool AllFinite(const sl::float4x4& m)
+        {
+            const float* values = &m.row[0].x;
+            for (int i = 0; i < 16; ++i)
+                if (!std::isfinite(values[i])) return false;
+            return true;
+        }
+
+        //
+        // ----------------------------------------------------------------- per-frame state
+        //
+
+        // Only used in FrameTokenMode = "own". Deliberately NOT ViewState::FrameIndex():
+        // that one counts view groups (Addendum 5, known limitation).
+        uint32_t frameCounter = 0;
+
+        uint64_t callsSinceLine   = 0;
+        uint64_t tokensSinceLine  = 0;
+        uint64_t skippedNoView    = 0;
+        uint64_t skippedNoPrev    = 0;
+        uint64_t skippedBadData   = 0;
+        uint64_t taggedFrames     = 0;
+        uint64_t constantsFrames  = 0;
+        uint64_t hudLessTags      = 0;
+        uint64_t tagsPerCall      = 0;   // how many tags the last slSetTagForFrame carried
+
+        uint64_t lastNgxLineTick   = 0;
+        uint64_t lastStateLineTick = 0;
+        uint64_t firstCallTick     = 0;
+        int      ngxLines          = 0;
+        bool     firstCallLogged   = false;
+
+        // The options currently applied, so slDLSSGSetOptions is called on change only.
+        bool     optionsApplied      = false;
+        uint32_t appliedRenderW      = 0;
+        uint32_t appliedRenderH      = 0;
+        uint32_t appliedColorW       = 0;
+        uint32_t appliedColorH       = 0;
+        uint32_t appliedMode         = 0;
+        uint32_t appliedGenerate     = 0;
+        uint32_t appliedFlags        = 0;
+        bool     appliedRecomposition = false;
+        // Tick of the first successful slDLSSGSetOptions(eOn); 0 while DLSS-G has never
+        // been switched on. The verdict below is timed from this, not from process start.
+        uint64_t dlssgOnTick         = 0;
+        // Atomic mirror of "slDLSSGSetOptions(eOn) was accepted". The three variables above
+        // belong to the render thread and are deliberately not atomic; the overlay reads this
+        // one instead, from the present thread, once per frame.
+        std::atomic<bool> dlssgOnAccepted{ false };
+
+        // Reflex / PCL. The applied (mode, frameLimitUs) pair replaces the old one-shot
+        // "options applied" flag: the overlay can now flip EnableReflex / ReflexBoost /
+        // ReflexFpsLimit at runtime, and the per-frame path re-sends slReflexSetOptions
+        // whenever the pair it wants differs from the pair that was accepted. -1 = never
+        // applied, which is what keeps a session with EnableReflex = false from ever
+        // touching the plugin (the A/B isolation the switch is documented to provide).
+        int      appliedReflexMode    = -1;
+        uint32_t appliedReflexLimitUs = 0;
+        bool     reflexGapsLogged     = false;
+
+        // slDLSSGGetState bookkeeping for the change detection and the verdict.
+        bool     stateSeen              = false;
+        uint32_t lastStatusBits         = 0;
+        uint64_t lastPresentedCount     = 0;
+        uint64_t maxPresentedCount      = 0;
+        uint64_t lastVramBytes          = 0;
+        uint64_t maxVramBytes           = 0;
+        uint32_t statePolls             = 0;
+        bool     verdictWritten         = false;
+        uint64_t lastStateSampleTick    = 0;
+
+        //
+        // ------------------------------------------------------- thread identity / frame rate
+        //
+        // Which thread everything runs on is not cosmetic here. sl_dlss_g.h requires
+        // slDLSSGGetState to be called "on the present thread", and Streamline's own log names
+        // the thread its presentCommon runs on. Both numbers are written out so they can be
+        // compared without a debugger.
+        std::atomic<uint32_t> evaluateThreadId{ 0 };
+        bool                  extraEvaluateThreadLogged = false;
+        bool                  stateThreadNoteWritten    = false;
+
+        // The independent counter-check: how many times NVSDK_NGX_D3D12_EvaluateFeature is
+        // entered per second. That is the number of REALLY RENDERED frames, measured by us,
+        // completely outside anything Streamline reports.
+        using SteadyClock = std::chrono::steady_clock;
+
+        SteadyClock::time_point lastEvaluateTime{};
+        SteadyClock::time_point rateWindowStart{};
+        bool     haveLastEvaluate     = false;
+        uint64_t evaluatesInWindow    = 0;
+        double   minEvaluateGapMs     = -1.0;
+        double   maxEvaluateGapMs     = -1.0;
+
+        // Called first thing in every EvaluateFeature, before any gate can skip the frame -
+        // the whole point is to count what the renderer really does.
+        void CountEvaluate()
+        {
+            const auto now = SteadyClock::now();
+
+            if (haveLastEvaluate) {
+                const double gapMs = std::chrono::duration<double, std::milli>(now - lastEvaluateTime).count();
+                if (minEvaluateGapMs < 0.0 || gapMs < minEvaluateGapMs) minEvaluateGapMs = gapMs;
+                if (gapMs > maxEvaluateGapMs) maxEvaluateGapMs = gapMs;
+            }
+            else {
+                rateWindowStart = now;
+            }
+
+            lastEvaluateTime  = now;
+            haveLastEvaluate  = true;
+            ++evaluatesInWindow;
+
+            const uint32_t tid = GetCurrentThreadId();
+            uint32_t expected = 0;
+            if (evaluateThreadId.compare_exchange_strong(expected, tid, std::memory_order_relaxed)) return;
+            if (expected == tid || extraEvaluateThreadLogged) return;
+
+            extraEvaluateThreadLogged = true;
+            LogDlssg(std::format("NOTE: NVSDK_NGX_D3D12_EvaluateFeature was entered on thread {} as well as on thread {}. "
+                                 "More than one render thread means our per-frame state is shared across threads and the "
+                                 "\"present thread\" requirement of slDLSSGGetState can only be met on one of them.",
+                tid, expected));
+        }
+
+        // Consumes the rate window and returns the line for it. Called once per report.
+        std::string TakeRateLine()
+        {
+            const auto   now       = SteadyClock::now();
+            const double elapsedMs = std::chrono::duration<double, std::milli>(now - rateWindowStart).count();
+            const double fps       = (elapsedMs > 1.0)
+                                   ? static_cast<double>(evaluatesInWindow) * 1000.0 / elapsedMs
+                                   : 0.0;
+
+            auto line = std::format(
+                "real rendered frames/s: {:.1f} ({} EvaluateFeature calls in {:.0f} ms, gap between calls "
+                "{:.2f} - {:.2f} ms) - compare this with your FPS overlay: if the overlay shows about {:.0f} "
+                "fps, frame generation is working; if it shows about {:.0f} fps, it is not.",
+                fps, evaluatesInWindow, elapsedMs,
+                minEvaluateGapMs < 0.0 ? 0.0 : minEvaluateGapMs,
+                maxEvaluateGapMs < 0.0 ? 0.0 : maxEvaluateGapMs,
+                fps * 2.0, fps);
+
+            rateWindowStart   = now;
+            evaluatesInWindow = 0;
+            minEvaluateGapMs  = -1.0;
+            maxEvaluateGapMs  = -1.0;
+            return line;
+        }
+
+        // The one-off, fully spelled out tag dumps. Written on the first frame that actually
+        // reaches slSetTagForFrame, never again. The deferred HUDLessColor call has its own
+        // flag because it is a separate slSetTagForFrame with its own result code.
+        bool     tagDumpWritten         = false;
+        bool     hudLessDumpWritten     = false;
+
+        //
+        // ------------------------------------------------------------ the HUDLessColor tag
+        //
+        // Streamline registers four REQUIRED tags for kFeatureDLSS_G (visible in the SL log
+        // as "Registering required tag ..."): Depth, MotionVectors, HUDLessColor and
+        // UIColorAndAlpha. Depth and motion vectors are inputs of the upscaler and have to be
+        // tagged BEFORE the original EvaluateFeature. HUDLessColor is the upscaler's RESULT,
+        // so it is tagged after it - see the comment on Settings::hudLessAfterEvaluate.
+        //
+        // thread_local because this state belongs to exactly one EvaluateFeature call. The
+        // detour is only ever entered from the render thread, but a second one would silently
+        // corrupt a shared copy, and a TLS slot costs nothing.
+        //
+        struct PendingHudLess
+        {
+            sl::FrameToken* token       = nullptr;
+            void*           resource    = nullptr;   // ID3D12Resource*
+            void*           commandList = nullptr;
+            uint32_t        width       = 0;
+            uint32_t        height      = 0;
+            uint32_t        format      = 0;
+            bool            valid       = false;
+        };
+        thread_local PendingHudLess pendingHudLess{};
+
+        //
+        // ------------------------------------------------------ the present-path hand-over
+        //
+        // Everything one frame needs, built in the NGX detour and submitted from the Present
+        // detour. See docs/windgk_dlssg_investigation.md, Addendum 10: OptiScaler's working
+        // DLSS-G backend ends its Present() with "return Dispatch();", and Dispatch is what
+        // submits options, constants and tags. All three go out immediately before the frame
+        // is presented. We used to submit them from the NGX evaluate, a whole render pass
+        // earlier, and DLSS-G reads them back at present time for the frame it is presenting.
+        //
+        // The resources themselves are only reachable from the NGX call, so that half stays
+        // where it is; only the submission moves. Passing a null command buffer is explicitly
+        // allowed by sl_core_api.h "if ALL tags are null or have eValidUntilPresent
+        // life-cycle" - which is true for every tag we set. The same header requires the GPU
+        // payload behind a tag to be submitted before the command buffer that carries it, and
+        // at present time the upscaling pass is long submitted, so this order is stricter
+        // than the old one rather than looser.
+        //
+        struct PendingFrame
+        {
+            bool valid = false;
+
+            void* depth  = nullptr;   // ID3D12Resource*
+            void* mvec   = nullptr;
+            void* output = nullptr;
+
+            ResourceInfo depthInfo{};
+            ResourceInfo mvecInfo{};
+            ResourceInfo outputInfo{};
+
+            uint32_t renderW = 0, renderH = 0;
+            uint32_t mvecW   = 0, mvecH   = 0;
+            uint32_t colorW  = 0, colorH  = 0;
+
+            bool hudLessUsable = false;
+
+            sl::Constants constants{};
+        };
+
+        // The NGX detour and the Present detour are the same thread on this build (the log
+        // prints both ids on the first frame), but nothing guarantees that, so the hand-over
+        // is guarded. It is one copy of a small POD per frame.
+        std::mutex    pendingFrameMutex;
+        PendingFrame  pendingFrame;
+
+        std::atomic<bool>     submitFromPresent{ true };
+        std::atomic<uint64_t> presentSubmissions{ 0 };
+        std::atomic<uint64_t> presentsWithoutFrame{ 0 };
+
+        // [DLSSG] OptionsEveryFrame / PresentMarkers / RequestVramEstimate (Addendum 20).
+        std::atomic<bool> optionsEveryFrame{ true };
+        std::atomic<bool> presentMarkersRequested{ true };
+        std::atomic<bool> requestVramEstimate{ false };
+
+        // The token of the frame currently between "submitted" and "presented". Written by
+        // SubmitFromPresent (present thread, before the forward), consumed by
+        // OnPresentCompleted (same thread, after the forward). A FrameToken is an SL-owned
+        // object that stays valid for its frame, so holding the pointer across the original
+        // Present is exactly its intended use.
+        std::atomic<sl::FrameToken*> pendingPresentToken{ nullptr };
+
+        // How many slDLSSGSetOptions went out since the last periodic NGX line - with
+        // OptionsEveryFrame this must track the tagged-frame counter, and the log line is
+        // where that is checked.
+        uint64_t optionsSinceLine = 0;
+
+        const char* BufferTypeName(sl::BufferType type)
+        {
+            switch (type) {
+                case sl::kBufferTypeDepth:            return "kBufferTypeDepth";
+                case sl::kBufferTypeMotionVectors:    return "kBufferTypeMotionVectors";
+                case sl::kBufferTypeHUDLessColor:     return "kBufferTypeHUDLessColor";
+                case sl::kBufferTypeUIColorAndAlpha:  return "kBufferTypeUIColorAndAlpha";
+                case sl::kBufferTypeBackbuffer:       return "kBufferTypeBackbuffer";
+                default:                              return "<other>";
+            }
+        }
+
+        // The per-tag line of the one-off dump. Everything Streamline was told, in the exact
+        // units it was told it in, so a mismatch can be spotted without a debugger.
+        void LogTag(const sl::ResourceTag& tag)
+        {
+            const sl::Resource* r = tag.resource;
+            if (!r || !r->native) {
+                LogDlssg(std::format("    type {:>2} {:<24} resource = nullptr (explicit \"this buffer is not "
+                                     "provided\"), lifecycle {}",
+                    tag.type, BufferTypeName(tag.type), static_cast<int>(tag.lifecycle)));
+                return;
+            }
+            LogDlssg(std::format("    type {:>2} {:<24} resource 0x{:016x}, state 0x{:x}, {}x{} fmt {}, "
+                                 "extent top {} left {} {}x{}, lifecycle {}",
+                tag.type, BufferTypeName(tag.type), reinterpret_cast<uintptr_t>(r->native),
+                r->state, r->width, r->height, r->nativeFormat,
+                tag.extent.top, tag.extent.left, tag.extent.width, tag.extent.height,
+                static_cast<int>(tag.lifecycle)));
+        }
+
+        // The single choke point for slSetTagForFrame. Returns the raw result so the caller
+        // can log the number; logs the full tag list once and then only counts.
+        //
+        // `label` names the call site ("pre-evaluate" / "post-evaluate HUDLessColor") so the
+        // two calls of a frame can be told apart in the log.
+        sl::Result SubmitTags(const char* label, sl::FrameToken& token, const sl::ViewportHandle& viewport,
+                              const sl::ResourceTag* tags, uint32_t count, void* commandList, bool dump)
+        {
+            const sl::Result result = Sl.SetTagForFrame(token, viewport, tags, count, commandList);
+
+            if (dump) {
+                LogDlssg(std::format("  slSetTagForFrame [{}]: {} tag(s), frame token {}, viewport {}, "
+                                     "command list 0x{:016x}",
+                    label, count, static_cast<uint32_t>(token), ViewportId,
+                    reinterpret_cast<uintptr_t>(commandList)));
+                for (uint32_t i = 0; i < count; ++i) LogTag(tags[i]);
+                LogDlssg(std::format("  slSetTagForFrame [{}] = {} ({})", label,
+                    static_cast<int>(result), ResultName(result)));
+            }
+            return result;
+        }
+
+        void LogFirstCall(const NgxRaw& raw, const ResourceInfo& depth, const ResourceInfo& mvec,
+                          const ResourceInfo& output, void* commandList)
+        {
+            LogNgx("FIRST NVSDK_NGX_D3D12_EvaluateFeature seen. Full dump of everything the game hands to DLSS");
+            LogNgx("Super Resolution that DLSS-G needs. This block appears exactly once; after it only a compact");
+            LogNgx("line every 2 s. The original EvaluateFeature is called unchanged right after this.");
+
+            LogNgx(std::format("  command list        0x{:016x}", reinterpret_cast<uintptr_t>(commandList)));
+            LogNgx(std::format("  Depth               {} 0x{:016x}{}", raw.hasDepth ? "present" : "MISSING",
+                reinterpret_cast<uintptr_t>(raw.depth),
+                depth.ok ? std::format("  {}x{}, DXGI_FORMAT {}, dimension {}", depth.width, depth.height, depth.format, depth.dimension)
+                         : std::string("  (descriptor unreadable)")));
+            LogNgx(std::format("  MotionVectors       {} 0x{:016x}{}", raw.hasMvec ? "present" : "MISSING",
+                reinterpret_cast<uintptr_t>(raw.mvec),
+                mvec.ok ? std::format("  {}x{}, DXGI_FORMAT {}, dimension {}", mvec.width, mvec.height, mvec.format, mvec.dimension)
+                        : std::string("  (descriptor unreadable)")));
+            LogNgx(std::format("  Output              {} 0x{:016x}{}", raw.hasOutput ? "present" : "absent ",
+                reinterpret_cast<uintptr_t>(raw.output),
+                output.ok ? std::format("  {}x{}, DXGI_FORMAT {}", output.width, output.height, output.format)
+                          : std::string("  (descriptor unreadable)")));
+            LogNgx(std::format("  Color               {} 0x{:016x}", raw.hasColor ? "present" : "absent ",
+                reinterpret_cast<uintptr_t>(raw.color)));
+            LogNgx(std::format("  Jitter.Offset.X/Y   {}  {: .6f} / {: .6f}", raw.hasJitter ? "present" : "MISSING", raw.jitterX, raw.jitterY));
+            LogNgx(std::format("  MV.Scale.X/Y        {}  {: .6f} / {: .6f}", raw.hasMvScale ? "present" : "MISSING", raw.mvScaleX, raw.mvScaleY));
+            LogNgx(std::format("  Render.Subrect.WxH  {}  {} x {}", raw.hasSubrect ? "present" : "MISSING", raw.subrectW, raw.subrectH));
+            LogNgx(std::format("  Reset               {}  {}", raw.hasReset ? "present" : "MISSING", raw.reset));
+            LogNgx("HOW TO READ THIS: Depth and MotionVectors must both be present and their descriptors readable -");
+            LogNgx("  they are the two buffers DLSS-G is tagged with. Jitter and MV.Scale feed sl::Constants directly.");
+            LogNgx("  A missing subrect is not fatal: the depth resource dimensions are used instead.");
+        }
+
+        //
+        // --------------------------------------------------------------- the per-frame work
+        //
+
+        // How many frames to generate, after the clamp sl_dlss_g.h demands: the value
+        // "cannot exceed DLSSGState::numFramesToGenerateMax", and an options call that
+        // does would fail - which the emergency brake would turn into a dead pipeline.
+        // Until the first state query has answered, the max is unknown and 1 (plain 2x)
+        // is the only value every DLSS-G capable driver accepts.
+        uint32_t DesiredGenerateCount()
+        {
+            const uint32_t wanted = framesToGenerateRequested.load(std::memory_order_relaxed);
+            const uint32_t max    = generateMaxSeen.load(std::memory_order_relaxed);
+            const uint32_t limit  = max == 0 ? 1u : max;
+            return std::clamp(wanted, 1u, limit);
+        }
+
+        // The DLSSGFlags the next options call carries, assembled from the switches.
+        uint32_t DesiredFlagBits()
+        {
+            uint32_t flags = 0;
+            if (requestVramEstimate.load(std::memory_order_relaxed))
+                flags |= static_cast<uint32_t>(sl::DLSSGFlags::eRequestVRAMEstimate);
+            if (menuDetectionRequested.load(std::memory_order_relaxed))
+                flags |= static_cast<uint32_t>(sl::DLSSGFlags::eEnableFullscreenMenuDetection);
+            if (showOnlyInterpolatedRequested.load(std::memory_order_relaxed))
+                flags |= static_cast<uint32_t>(sl::DLSSGFlags::eShowOnlyInterpolatedFrame);
+            if (retainResourcesRequested.load(std::memory_order_relaxed))
+                flags |= static_cast<uint32_t>(sl::DLSSGFlags::eRetainResourcesWhenOff);
+            return flags;
+        }
+
+        void ApplyOptions(uint32_t renderW, uint32_t renderH, uint32_t colorW, uint32_t colorH,
+                          uint32_t colorFormat, uint32_t mvecFormat, uint32_t depthFormat)
+        {
+            const bool wantOn = frameGenerationRequested.load(std::memory_order_relaxed);
+            const uint32_t mode = wantOn ? static_cast<uint32_t>(sl::DLSSGMode::eOn)
+                                         : static_cast<uint32_t>(sl::DLSSGMode::eOff);
+            const uint32_t wantGenerate = DesiredGenerateCount();
+            const uint32_t wantFlags    = DesiredFlagBits();
+            const bool wantRecomposition = uiRecompositionRequested.load(std::memory_order_relaxed);
+
+            const bool unchanged = optionsApplied
+                && appliedMode == mode && appliedRenderW == renderW && appliedRenderH == renderH
+                && appliedColorW == colorW && appliedColorH == colorH
+                && appliedGenerate == wantGenerate && appliedFlags == wantFlags
+                && appliedRecomposition == wantRecomposition;
+
+            // Addendum 20, the central fix: sl.dlss_g's presentCommon zero-initialises its
+            // per-present options (mode = eOff) and fills them through a frame-keyed lookup.
+            // Options that were sent once cover ONE frame; every later present misses the
+            // lookup and runs as eOff - silently, with DLSSGStatus 0. So while frame
+            // generation is requested, the SAME options are re-sent for every frame. The
+            // repeat is deliberately quiet: it is counted ("options" in the periodic NGX
+            // line), not logged.
+            if (unchanged) {
+                const bool repeat = optionsEveryFrame.load(std::memory_order_relaxed)
+                                 && wantOn
+                                 && dlssgOnAccepted.load(std::memory_order_relaxed)
+                                 && Sl.DlssgSetOptions != nullptr;
+                if (!repeat) return;
+
+                sl::DLSSGOptions options{};
+                options.mode                 = sl::DLSSGMode::eOn;
+                options.numFramesToGenerate  = wantGenerate;
+                options.flags                = static_cast<sl::DLSSGFlags>(wantFlags);
+                options.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
+                options.enableUserInterfaceRecomposition
+                    = wantRecomposition ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+
+                const sl::ViewportHandle viewport(ViewportId);
+                const sl::Result result = Sl.DlssgSetOptions(viewport, options);
+                if (IsFatalResult(result, "the per-frame slDLSSGSetOptions repeat")) {
+                    DisableSl(std::format("the per-frame slDLSSGSetOptions repeat returned {} ({})",
+                        static_cast<int>(result), ResultName(result)));
+                    return;
+                }
+                ++optionsSinceLine;
+                return;
+            }
+
+            if (!wantOn) {
+                // Two different situations reach this point, and only one of them may call
+                // into DLSS-G.
+                //
+                // Never switched on: nothing is sent, not even eOff. An untouched DLSS-G has
+                // never been configured and "off" is its default state, so calling into it
+                // would be the first behaviour change - exactly what the switch prevents.
+                //
+                // Switched on and now switched off again: eOff HAS to go out, or Streamline
+                // keeps generating. This case did not exist while the switch was read once at
+                // startup; it appeared the moment the overlay could flip it during play.
+                const bool wasOn = optionsApplied && appliedMode == static_cast<uint32_t>(sl::DLSSGMode::eOn);
+
+                if (wasOn && EnsureFeatureFunctions()) {
+                    sl::DLSSGOptions options{};
+                    options.mode = sl::DLSSGMode::eOff;
+                    // eRetainResourcesWhenOff rides on exactly this call: it tells DLSS-G
+                    // to keep its working set although the mode goes to eOff, so the next
+                    // eOn does not pay the full reallocation.
+                    const bool retain = retainResourcesRequested.load(std::memory_order_relaxed);
+                    if (retain)
+                        options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+
+                    const sl::ViewportHandle viewport(ViewportId);
+                    const sl::Result result = Sl.DlssgSetOptions(viewport, options);
+
+                    LogDlssg(std::format("slDLSSGSetOptions (viewport 0, mode eOff{}) = {} ({}) - frame generation was "
+                                         "switched off during play.", retain ? ", flags eRetainResourcesWhenOff" : "",
+                        static_cast<int>(result), ResultName(result)));
+
+                    if (IsFatalResult(result, "slDLSSGSetOptions(eOff)")) {
+                        DisableSl(std::format("slDLSSGSetOptions(eOff) returned {} ({})",
+                            static_cast<int>(result), ResultName(result)));
+                        return;
+                    }
+
+                    dlssgOnTick = 0;
+                    dlssgOnAccepted.store(false, std::memory_order_relaxed);
+                }
+                else if (!optionsApplied) {
+                    LogDlssg("[DLSSG] Enable = false: slDLSSGSetOptions is NOT called. Tags and constants are still");
+                    LogDlssg("  pushed every frame, so the data pipeline can be verified before a single frame is generated.");
+                }
+
+                optionsApplied = true;
+                appliedMode = mode;
+                appliedRenderW = renderW; appliedRenderH = renderH;
+                appliedColorW = colorW;   appliedColorH = colorH;
+                appliedGenerate = wantGenerate;
+                appliedFlags    = wantFlags;
+                appliedRecomposition = wantRecomposition;
+                return;
+            }
+
+            if (!EnsureFeatureFunctions()) return;
+
+            // A zero here is what produced the "Invalid backbuffer resource extent (0 x 0)"
+            // class of warning in SL, so it is refused rather than sent. colorW/colorH come
+            // from the NGX "Output" resource, which IS the swapchain sized target.
+            if (colorW < MinDimension || colorW > MaxDimension
+                || colorH < MinDimension || colorH > MaxDimension) {
+                LogDlssg(std::format("slDLSSGSetOptions NOT called: the back buffer extent would be {} x {}. "
+                                     "DLSS-G is only configured once the NGX Output resource reports a real size.",
+                    colorW, colorH));
+                return;
+            }
+
+            //
+            // EVERY optional field is left at zero. That is not laziness, it is a
+            // correction - see docs/windgk_dlssg_investigation.md, Addendum 11.
+            //
+            // sl_dlss_g.h marks numBackBuffers, the two mvecDepth sizes, the two color sizes
+            // and the three format fields "Optional". We used to fill them all in, and two of
+            // them were provably WRONG:
+            //
+            //   numBackBuffers = 3, while Streamline's own log reports the native chain it
+            //     built behind its proxy as "buffers 2 (requested 3)".
+            //   colorBufferFormat = the NGX "Output" format (10, R16G16B16A16_FLOAT), while
+            //     the actual back buffer is format 24, R10G10B10A2_UNORM. The field is
+            //     documented as "native format used for the SWAP-CHAIN back buffers", not the
+            //     format of whatever we hand over as HUDLessColor.
+            //
+            // OptiScaler's working DLSS-G backend sets exactly three fields - mode,
+            // numFramesToGenerate and queueParallelismMode - and lets the runtime measure the
+            // rest off the swapchain it already owns. An optional field we get wrong is
+            // strictly worse than one we leave unset: it is a claim DLSS-G has no reason to
+            // doubt and every reason to plan around.
+            //
+            sl::DLSSGOptions options{};
+            options.mode                 = sl::DLSSGMode::eOn;
+            // 1 = 2x. Everything above rides on the numFramesToGenerateMax clamp in
+            // DesiredGenerateCount(); the flags come from the [DLSSG] switches (VRAM
+            // estimate, fullscreen menu detection, interpolated-only debug view).
+            options.numFramesToGenerate  = wantGenerate;
+            options.flags                = static_cast<sl::DLSSGFlags>(wantFlags);
+            options.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
+            options.enableUserInterfaceRecomposition
+                = wantRecomposition ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+
+            const sl::ViewportHandle viewport(ViewportId);
+            const sl::Result result = Sl.DlssgSetOptions(viewport, options);
+
+            LogDlssg(std::format("slDLSSGSetOptions [FULL] (viewport 0, mode eOn, generate {} ({}x, requested {}, "
+                                 "driver max {}), flags 0x{:x}, uiRecomposition {}, queueParallelism "
+                                 "eBlockPresentingClientQueue; every optional size/format field left at 0 on "
+                                 "purpose) = {} ({})",
+                wantGenerate, wantGenerate + 1,
+                framesToGenerateRequested.load(std::memory_order_relaxed),
+                generateMaxSeen.load(std::memory_order_relaxed),
+                wantFlags, wantRecomposition ? "on" : "off",
+                static_cast<int>(result), ResultName(result)));
+            LogDlssg(std::format("  For the record, what we would have claimed: backBuffers 3, mvecDepth {}x{}, "
+                                 "color {}x{}, formats color {} / mvec {} / depth {}. The back buffer format is the "
+                                 "telling one - the swapchain is format 24, not {}.",
+                renderW, renderH, colorW, colorH, colorFormat, mvecFormat, depthFormat, colorFormat));
+            if (earlyEnableSucceeded.load(std::memory_order_relaxed))
+                LogDlssg("  This is the SECOND slDLSSGSetOptions of the process: the first one went out before the "
+                         "swapchain existed (\"EARLY\" above). sl_dlss_g.h allows the options to be changed at runtime.");
+
+            if (IsFatalResult(result, "slDLSSGSetOptions [FULL]")) {
+                DisableSl(std::format("slDLSSGSetOptions returned {} ({})", static_cast<int>(result), ResultName(result)));
+                return;
+            }
+
+            if (dlssgOnTick == 0) dlssgOnTick = GetTickCount64();
+            dlssgOnAccepted.store(true, std::memory_order_relaxed);
+            ++optionsSinceLine;
+
+            optionsApplied = true;
+            appliedMode = mode;
+            appliedRenderW = renderW; appliedRenderH = renderH;
+            appliedColorW = colorW;   appliedColorH = colorH;
+            appliedGenerate = wantGenerate;
+            appliedFlags    = wantFlags;
+            appliedRecomposition = wantRecomposition;
+        }
+
+        //
+        // ------------------------------------------------- the EARLY slDLSSGSetOptions(eOn)
+        //
+        // WHY this exists at all.
+        //
+        // Streamline does not decide "is frame generation on?" once per frame - it decides it
+        // when it BUILDS the proxy swapchain. Its own log shows the sequence: at swapchain
+        // creation dlfgSwapchain.cpp[linkSwapchainToCmdQueue] runs, cloneFakeBuffers allocates
+        // the frame-generation buffers, and if DLSS-G is off at that moment they are freed
+        // again right away ("vram free ... 'nv.sl.dlss_g.tex2d.fake-swapchain-buffer'").
+        //
+        // The game creates its swapchain a few seconds into the process. The first NGX
+        // EvaluateFeature - the only per-frame callback we own, and until now the only place
+        // slDLSSGSetOptions was ever called from - happens far later, when the user selects
+        // DLSS in the menu. By then the swapchain is long built.
+        //
+        // So the mode is announced HERE, in the one window that is both late enough (a device
+        // exists, so the DLSS-G feature functions resolve) and early enough (no swapchain yet).
+        //
+        // WHAT IS LEFT OUT, AND WHY THAT IS ALLOWED.
+        //
+        // At this point no resolution and no format is known - nothing has been rendered. Only
+        // two fields of sl::DLSSGOptions are not marked "Optional" in sl_dlss_g.h: `mode` and
+        // `numFramesToGenerate`. Every size and format field (mvecDepthWidth/Height,
+        // colorWidth/Height, numBackBuffers, the three *BufferFormat fields) carries an
+        // explicit "//! Optional - ..." comment, so leaving them at their zero default is the
+        // documented way of saying "not known yet" rather than a guess. numBackBuffers is set
+        // regardless because 3 is what the game requests and it costs nothing to be right.
+        //
+        // WHAT THIS COSTS, AND WHY IT IS NOT AN ERROR.
+        //
+        // From this call until the user actually switches DLSS on, DLSS-G is enabled but no
+        // tag and no constant has ever been submitted. Streamline will therefore complain
+        // once per frame about missing common constants. That is EXPECTED and harmless - it
+        // is the direct consequence of announcing the mode before the data exists, and the SL
+        // log sink folds those repetitions up instead of writing every one of them.
+        //
+        void EnableEarly()
+        {
+            if (!armed.load(std::memory_order_acquire)) return;
+            if (earlyEnableAttempted.exchange(true)) return;      // one shot, ever
+
+            if (!frameGenerationRequested.load(std::memory_order_relaxed)) {
+                LogDlssg("EARLY slDLSSGSetOptions skipped: [DLSSG] Enable = false, so DLSS-G is never switched on.");
+                return;
+            }
+            if (!earlyEnableRequested.load(std::memory_order_relaxed)) {
+                LogDlssg("EARLY slDLSSGSetOptions skipped: [DLSSG] EarlyEnable = false. The first eOn will be the fully "
+                         "specified one from the NGX path, i.e. AFTER the swapchain has been created. Whether the "
+                         "frame-generation buffers survive that creation is the thing this switch changes - see the "
+                         "\"FG swapchain buffers:\" line below.");
+                return;
+            }
+            if (slDisabled.load(std::memory_order_relaxed)) return;
+
+            if (!EnsureSlResolved()) {
+                LogDlssg("EARLY slDLSSGSetOptions NOT called: the Streamline exports could not be resolved yet.");
+                return;
+            }
+            if (!EnsureFeatureFunctions() || !Sl.DlssgSetOptions) {
+                LogDlssg("EARLY slDLSSGSetOptions NOT called: slGetFeatureFunction(kFeatureDLSS_G, slDLSSGSetOptions) "
+                         "did not yield an address even though the device is set. The later, fully specified call from "
+                         "the NGX path will try again.");
+                return;
+            }
+
+            sl::DLSSGOptions options{};
+            options.mode                 = sl::DLSSGMode::eOn;
+            options.numFramesToGenerate  = 1;
+            options.flags                = sl::DLSSGFlags::eRequestVRAMEstimate;
+            options.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
+            // numBackBuffers is deliberately left at 0 - see ApplyOptions.
+
+            const sl::ViewportHandle viewport(ViewportId);
+            const sl::Result result = Sl.DlssgSetOptions(viewport, options);
+
+            LogDlssg(std::format("slDLSSGSetOptions [EARLY, before swapchain creation] (viewport 0, mode eOn, "
+                                 "generate 1, flags eRequestVRAMEstimate, all size/format fields left at 0 - "
+                                 "sl_dlss_g.h marks every one of them \"Optional\") = {} ({})",
+                static_cast<int>(result), ResultName(result)));
+
+            if (result != sl::Result::eOk) {
+                // Deliberately NOT DisableSl(): this call is an experiment about ORDER, not a
+                // part of the per-frame chain. If it is refused, the pipeline is untouched and
+                // the fully specified call from the NGX path still gets its chance.
+                LogDlssg("  The EARLY call was refused. Nothing is disabled by this - the per-frame pipeline and the "
+                         "later, fully specified slDLSSGSetOptions are unaffected. Set [DLSSG] EarlyEnable = false to "
+                         "stop attempting it.");
+                return;
+            }
+
+            earlyEnableSucceeded.store(true, std::memory_order_release);
+
+            LogDlssg("  DLSS-G is now ON, before the game has created its swapchain. From here until DLSS is selected in "
+                     "the game menu, Streamline has a feature that is enabled but has never been given a tag or a "
+                     "constant, so it will warn about missing common constants once per frame. THAT IS EXPECTED AND NOT "
+                     "AN ERROR - it is the price of announcing the mode early, and the [BoR][SL-log] sink folds the "
+                     "repetitions up instead of writing one line per frame.");
+            LogDlssg("  What to watch next: the \"FG swapchain buffers:\" line. It reports whether the buffers Streamline "
+                     "allocates in cloneFakeBuffers survive the swapchain creation this time instead of being freed "
+                     "again immediately. That is the direct test of the ordering hypothesis.");
+            LogDlssg("  KNOWN GAP, stated rather than papered over: sl_dlss_g.h lists "
+                     "eFailGetCurrentBackBufferIndexNotCalled as a possible failure, and the fix would be to call "
+                     "IDXGISwapChain3::GetCurrentBackBufferIndex() on the PROXY swapchain once per frame. We do not "
+                     "hold that swapchain: the factory we hand out is Streamline's own proxy, so its CreateSwapChain* "
+                     "calls never pass through our wrapper, and neither slSetD3DDevice nor any other SL entry point "
+                     "hands a swapchain back. Nothing is implemented on suspicion here; if status bit 4 ever shows up "
+                     "in a state line, the block above it says so explicitly.");
+        }
+
+        //
+        // ------------------------------------------- did the FG swapchain buffers survive?
+        //
+        // Streamline's own log is the only place that says what happened to the
+        // frame-generation buffers, and it says it in three line shapes:
+        //
+        //   dlfgSwapchain.cpp[cloneFakeBuffers] cloneFakeBuffers: ENTRY - width=... bufferCount=...
+        //   generic.cpp[manageVRAM] vram free [sl.dlss_g ...] - 'nv.sl.dlss_g.tex2d.fake-swapchain-buffer'
+        //   generic.cpp[collectGarbage] Destroyed 0x...(nv.sl.dlss_g.tex2d.fake-swapchain-buffer)
+        //
+        // Note what is NOT usable: the matching "vram alloc" lines name the resource 'Unknown'
+        // (Streamline names the texture only after the allocation), so allocations cannot be
+        // attributed to the fake buffers by name. Only the releases can. The question is
+        // therefore asked the other way round and answered honestly:
+        //
+        //   after the LAST cloneFakeBuffers, was any fake-swapchain-buffer released again?
+        //
+        // No release within SwapchainVerdictDelayMs = the buffers are still there = the early
+        // eOn did what it was meant to do. A release = they were handed back and frame
+        // generation has no buffers to present into.
+        //
+        // Streamline creates, frees and re-creates these buffers in a burst while the game
+        // settles on its swapchain (the free of generation N is followed immediately by the
+        // clone of generation N+1). Counting frees globally would call that a release; timing
+        // them against the LAST clone does not. That distinction is the whole point.
+        //
+        std::mutex slWatchMutex;
+        uint64_t   cloneEntries          = 0;
+        uint64_t   fakeBufferReleases    = 0;   // over the whole process
+        uint64_t   releasesSinceClone    = 0;   // since the last cloneFakeBuffers: ENTRY
+        uint64_t   allocsSinceClone      = 0;   // sl.dlss_g VRAM allocations since that clone
+        uint64_t   swapchainsCreated     = 0;
+        uint64_t   firstCloneTick        = 0;
+        uint64_t   lastCloneTick         = 0;
+        uint64_t   lastReleaseTick       = 0;
+        std::string lastCloneLine;
+        bool       swapchainVerdictWritten = false;
+        uint64_t   configureTick           = 0;
+
+        bool Contains(std::string_view haystack, std::string_view needle)
+        {
+            return haystack.find(needle) != std::string_view::npos;
+        }
+
+        // Writes the one-off verdict when it is due. Called both from the SL log observation
+        // (which is where the ticks come from) and from the two-second report, so a silent SL
+        // log cannot swallow the line.
+        void MaybeWriteSwapchainVerdict(uint64_t now)
+        {
+            std::string verdict;
+            std::string detail;
+            std::string cloneLine;
+            bool        silence = false;
+
+            {
+                std::lock_guard<std::mutex> lock(slWatchMutex);
+                if (swapchainVerdictWritten) return;
+
+                if (cloneEntries == 0) {
+                    if (configureTick == 0 || now - configureTick < SwapchainSilenceMs) return;
+                    swapchainVerdictWritten = true;
+                    silence = true;
+                }
+                else {
+                    if (now - lastCloneTick < SwapchainVerdictDelayMs) return;
+                    swapchainVerdictWritten = true;
+
+                    const bool retained = (releasesSinceClone == 0);
+                    verdict = retained ? "RETAINED" : "RELEASED AGAIN";
+                    detail  = std::format("{} cloneFakeBuffers: ENTRY line(s) and {} swap-chain creation(s) seen; "
+                                          "{} fake-swapchain-buffer release(s) in total, {} of them after the LAST "
+                                          "clone ({} ms ago); {} sl.dlss_g VRAM allocation(s) followed that clone",
+                        cloneEntries, swapchainsCreated, fakeBufferReleases, releasesSinceClone,
+                        now - lastCloneTick, allocsSinceClone);
+                    cloneLine = lastCloneLine;
+                }
+            }
+
+            if (silence) {
+                LogDlssg(std::format("FG swapchain buffers: NO VERDICT - not one \"cloneFakeBuffers\" or "
+                                     "\"fake-swapchain-buffer\" line arrived through Streamline's log callback in the "
+                                     "first {} s. Either the game never created a swapchain through the SL proxy, or "
+                                     "SL's log level is not verbose enough to say. This is a measurement gap, not a "
+                                     "result.", SwapchainSilenceMs / 1000));
+                return;
+            }
+
+            LogDlssg(std::format("FG swapchain buffers: {} ({})", verdict, detail));
+            if (!cloneLine.empty())
+                LogDlssg(std::format("  last clone was: {}", cloneLine));
+
+            if (verdict == "RETAINED") {
+                LogDlssg("  => Streamline allocated the frame-generation buffers and did NOT hand them back. DLSS-G was "
+                         "on when the swapchain was built, which is exactly what the early slDLSSGSetOptions is for. If "
+                         "FRAMES PRESENTED still stays at 1 from here on, the ordering hypothesis is REFUTED and the "
+                         "cause lies elsewhere.");
+            }
+            else {
+                LogDlssg("  => the buffers were released again after the last clone. Streamline decided frame generation "
+                         "is off at swapchain build time. If [DLSSG] EarlyEnable was true and the EARLY "
+                         "slDLSSGSetOptions returned eOk above, then eOn alone is not what that decision is made on.");
+            }
+        }
+
+        // The observation itself. Runs on Streamline's threads, once per SL log line, so it
+        // does nothing but a handful of substring searches on the common path.
+        void ObserveSlLine(std::string_view message)
+        {
+            const bool clone   = Contains(message, "cloneFakeBuffers: ENTRY");
+            const bool fake    = Contains(message, "fake-swapchain-buffer");
+            const bool created = Contains(message, "Created swap-chain");
+            const bool alloc   = Contains(message, "vram alloc [sl.dlss_g");
+
+            const uint64_t now = GetTickCount64();
+
+            if (clone || fake || created || alloc) {
+                std::lock_guard<std::mutex> lock(slWatchMutex);
+
+                if (created) ++swapchainsCreated;
+
+                if (clone) {
+                    ++cloneEntries;
+                    lastCloneTick      = now;
+                    if (firstCloneTick == 0) firstCloneTick = now;
+                    releasesSinceClone = 0;
+                    allocsSinceClone   = 0;
+                    lastCloneLine.assign(message);
+                }
+                else if (alloc) {
+                    ++allocsSinceClone;
+                }
+                else if (fake && (Contains(message, "vram free") || Contains(message, "Destroyed"))) {
+                    ++fakeBufferReleases;
+                    ++releasesSinceClone;
+                    lastReleaseTick = now;
+                }
+            }
+
+            MaybeWriteSwapchainVerdict(now);
+        }
+
+        //
+        // ------------------------------------------------------------------------ Reflex
+        //
+        // NVIDIA makes Reflex a precondition of DLSS-G: without it the DLSS-G state reports
+        // eFailReflexNotDetectedAtRuntime and the frame pacer has no latency budget to work
+        // with. The Reflex plugin has been loaded since P2c but was never called.
+        //
+        // What we can drive honestly from an NGX EvaluateFeature hook is limited, and the
+        // limits are logged once instead of being papered over with invented timestamps.
+        //
+
+        const char* ReflexModeName(sl::ReflexMode mode)
+        {
+            switch (mode) {
+                case sl::ReflexMode::eOff:                return "eOff";
+                case sl::ReflexMode::eLowLatency:         return "eLowLatency";
+                case sl::ReflexMode::eLowLatencyWithBoost: return "eLowLatencyWithBoost";
+                default:                                  return "<unknown>";
+            }
+        }
+
+        // eLowLatency is the mode NVIDIA's own DLSS-G samples use; "boost" additionally
+        // holds the GPU clocks up whenever the GPU is not the bottleneck - a little less
+        // latency for more power and heat, so it is opt-in ([DLSSG] ReflexBoost).
+        sl::ReflexMode DesiredReflexMode()
+        {
+            if (!reflexRequested.load(std::memory_order_relaxed)) return sl::ReflexMode::eOff;
+            return reflexBoostRequested.load(std::memory_order_relaxed)
+                 ? sl::ReflexMode::eLowLatencyWithBoost
+                 : sl::ReflexMode::eLowLatency;
+        }
+
+        void ApplyReflexOptions()
+        {
+            if (!Sl.ReflexSetOptions) return;
+
+            const sl::ReflexMode mode  = DesiredReflexMode();
+            // The limiter is documented as independent of the mode (sl_reflex.h: "can even
+            // be used with mode == ReflexMode::eOff"), so it survives a Reflex-off toggle.
+            const uint32_t limitUs = reflexFrameLimitUs.load(std::memory_order_relaxed);
+
+            // Nothing wanted and nothing ever sent: stay away from the plugin entirely.
+            if (appliedReflexMode < 0 && mode == sl::ReflexMode::eOff && limitUs == 0) return;
+            if (appliedReflexMode == static_cast<int>(mode) && appliedReflexLimitUs == limitUs) return;
+
+            sl::ReflexOptions options{};
+            options.mode                 = mode;
+            // We do not own the game's marker placement (see the gap list below), so telling
+            // Reflex to optimise based on our markers would be optimising on bad data.
+            options.useMarkersToOptimize = false;
+            options.virtualKey           = 0;   // no latency-ping hot key
+            options.frameLimitUs         = limitUs;
+            options.idThread             = 0;
+
+            const sl::Result result = Sl.ReflexSetOptions(options);
+            LogDlssg(std::format("slReflexSetOptions(mode {}, useMarkersToOptimize false, virtualKey 0, "
+                                 "frameLimitUs {}{}) = {} ({})", ReflexModeName(mode), limitUs,
+                limitUs == 0 ? "" : std::format(" (~{} fps cap on the RENDERED rate)", 1000000u / limitUs),
+                static_cast<int>(result), ResultName(result)));
+
+            if (result == sl::Result::eOk) {
+                appliedReflexMode    = static_cast<int>(mode);
+                appliedReflexLimitUs = limitUs;
+            }
+        }
+
+        // Addendum 20: OptiScaler initialises the Reflex plugin with mode = eOff right after
+        // slSetD3DDevice, BEFORE the swapchain exists, and treats the result as an init
+        // gate. Mirrored here so sl.reflex has a defined state when Streamline links the
+        // swapchain to the command queue; ApplyReflexOptions still switches to eLowLatency
+        // on the first real frame.
+        std::atomic<bool> earlyReflexOffAttempted{ false };
+
+        void EarlyReflexOff()
+        {
+            if (!reflexRequested.load(std::memory_order_relaxed)) return;
+            if (earlyReflexOffAttempted.exchange(true)) return;
+            if (!EnsureSlResolved()) return;
+            EnsureFeatureFunctions();   // resolves Sl.ReflexSetOptions; its own result is
+                                        // about slDLSSGSetOptions and does not matter here
+            if (!Sl.ReflexSetOptions) return;
+
+            sl::ReflexOptions options{};
+            options.mode                 = sl::ReflexMode::eOff;
+            options.useMarkersToOptimize = false;
+
+            const sl::Result result = Sl.ReflexSetOptions(options);
+            LogDlssg(std::format("slReflexSetOptions [EARLY, before swapchain creation] (mode eOff) = {} ({}) - the "
+                                 "Reflex plugin now has a defined state when Streamline links the swapchain to the "
+                                 "command queue; the working reference does exactly this. eLowLatency follows with "
+                                 "the first frame.", static_cast<int>(result), ResultName(result)));
+        }
+
+        void LogReflexGaps()
+        {
+            if (reflexGapsLogged) return;
+            reflexGapsLogged = true;
+
+            const bool markers = presentMarkersRequested.load(std::memory_order_relaxed);
+
+            LogDlssg("Reflex/PCL placement, and how honest it is:");
+            if (markers) {
+                LogDlssg("    ePresentStart / ePresentEnd - around the ORIGINAL Present of the proxy swapchain, with the");
+                LogDlssg("      same frame token the tags and constants of that frame used ([DLSSG] PresentMarkers = true).");
+                LogDlssg("      The DLSS-G guide requires this pair with frame indices matching the common constants, and");
+                LogDlssg("      sl.dlss_g reads sl.param.latency.markerPresentFrame (Addendum 20).");
+                LogDlssg("    slReflexSleep(frameToken)  - immediately AFTER the original Present, where OptiScaler's");
+                LogDlssg("      working backend calls it.");
+            }
+            else {
+                LogDlssg("    slReflexSleep(frameToken)  - called once per submission, BEFORE our own work. The correct");
+                LogDlssg("      place is the very start of the CPU frame, before input sampling; we sit on the render thread");
+                LogDlssg("      instead. This is an APPROXIMATION and it is the one thing here that can cost frame time.");
+                LogDlssg("    ePresentStart / ePresentEnd - NOT set ([DLSSG] PresentMarkers = false, the pre-Addendum-20");
+                LogDlssg("      behaviour, kept for the A/B comparison).");
+            }
+            LogDlssg("    eRenderSubmitStart / eRenderSubmitEnd - set around our per-frame work. That is genuinely inside");
+            LogDlssg("      the frame's render submission, but it is a NARROWER window than the real one.");
+            LogDlssg("  What is deliberately NOT set, because we have no honest timestamp for it (KNOWN GAPS):");
+            LogDlssg("    eSimulationStart / eSimulationEnd - the game thread's simulation boundary is invisible from an");
+            LogDlssg("      NGX render-thread callback. No fake marker is emitted for it. (The NativeDLSSG Steam proxy");
+            LogDlssg("      fakes both at the render boundary and generates; kept in reserve, OptiScaler generates");
+            LogDlssg("      without them.)");
+            LogDlssg("    eInputSample / eTriggerFlash / eDeltaTCalculation - no source for any of them.");
+            LogDlssg("  Set [DLSSG] EnableReflex = false to take this whole block out and compare.");
+        }
+
+        // Called with the ONE frame token of this EvaluateFeature. Returns silently when
+        // Reflex is off or its entry points are missing.
+        void ReflexBeginFrame(sl::FrameToken& token)
+        {
+            // Deliberately NOT gated on frameGenerationRequested (changed after the first
+            // successful FG run): Reflex is a feature of its own, and the smoother feel of
+            // the mod without frame generation comes exactly from this per-frame path. The
+            // old gate meant the overlay's FG-off toggle silently took Reflex down with it.
+            //
+            // ApplyReflexOptions runs BEFORE the enabled check: it is the call that sends
+            // eOff when the overlay switches Reflex off during play (the old early-out
+            // left the driver latched in eLowLatency with the sleeps gone - exactly the
+            // shape of the ~46 fps pacer suspect from Addendum 21.3), and the FPS limiter
+            // it carries is documented to work with mode eOff.
+            ApplyReflexOptions();
+            if (!reflexRequested.load(std::memory_order_relaxed)) return;
+
+            LogReflexGaps();
+
+            // With [DLSSG] PresentMarkers the sleep moves to AFTER the original Present
+            // (OnPresentCompleted), which is where OptiScaler calls it. Without them this
+            // stays the old placement so the A/B comparison is clean.
+            if (!presentMarkersRequested.load(std::memory_order_relaxed))
+                if (Sl.ReflexSleep) Sl.ReflexSleep(token);
+            if (Sl.PclSetMarker) Sl.PclSetMarker(sl::PCLMarker::eRenderSubmitStart, token);
+        }
+
+        void ReflexEndFrame(sl::FrameToken& token)
+        {
+            if (!reflexRequested.load(std::memory_order_relaxed)) return;
+            if (Sl.PclSetMarker) Sl.PclSetMarker(sl::PCLMarker::eRenderSubmitEnd, token);
+        }
+
+        //
+        // ------------------------------------------------------------------ state polling
+        //
+        // WHERE this runs matters more than what it reads.
+        //
+        // sl_dlss_g.h is explicit on two points:
+        //   * numFramesActuallyPresented is "Number of frames presented since the last
+        //     'slDLSSGGetState' call" - the call CONSUMES the counter, so a second reader
+        //     anywhere in the process steals frames from the first and both see nonsense.
+        //   * "It must call slDLSSGGetState on the present thread to retrieve the fence value"
+        //     - the fence fields (and, by the same mechanism, the frame counter) are only
+        //     filled in for the thread Streamline presents on.
+        //
+        // Both are satisfied here because this is the ONLY slDLSSGGetState call site in the
+        // whole ASI and it sits inside the NVSDK_NGX_D3D12_EvaluateFeature detour, i.e. on the
+        // game's render thread - the same thread Streamline's presentCommon runs on. The
+        // thread ids are logged once so that can be checked rather than assumed.
+        //
+        // The QUERY (every 500 ms) and the REPORT (every 2 s) are deliberately separate. The
+        // query is the measurement and has to keep its own cadence; the report only reads the
+        // accumulated result. The handover goes through a mutex-guarded snapshot: today both
+        // ends sit on the same thread, but the snapshot is the thing any other thread is
+        // allowed to read, and nothing else may ever call slDLSSGGetState itself.
+        //
+
+        struct StateSnapshot
+        {
+            bool       everQueried      = false;
+            uint32_t   samples          = 0;   // eOk queries since the last report
+            uint32_t   failures         = 0;   // non-eOk queries since the last report
+            sl::Result lastResult       = sl::Result::eOk;
+            uint32_t   threadId         = 0;   // thread the last query was made from
+
+            uint32_t   statusBits       = 0;
+            uint32_t   presentedLast    = 0;   // numFramesActuallyPresented of the last sample
+            uint64_t   presentedSum     = 0;   // sum over all samples since the last report
+            uint32_t   presentedPeak    = 0;   // largest single sample since the last report
+            uint32_t   minWidthOrHeight = 0;
+            uint32_t   generateMax      = 0;
+            uint64_t   vramBytes        = 0;
+            bool       vsyncSupport     = false;
+            bool       dynamicMfg       = false;
+            uintptr_t  fence            = 0;
+            uint64_t   fenceValue       = 0;
+        };
+
+        std::mutex    stateMutex;
+        StateSnapshot sharedState;
+
+        std::string DescribePresented(const StateSnapshot& snap, uint64_t previousSum, bool havePrevious, uint64_t maxPeak)
+        {
+            std::string delta = "first read";
+            if (havePrevious) {
+                if (snap.presentedSum > previousSum)      delta = std::format("+{}", snap.presentedSum - previousSum);
+                else if (snap.presentedSum < previousSum) delta = std::format("-{}", previousSum - snap.presentedSum);
+                else                                      delta = "unchanged";
+            }
+
+            // One sample covers 500 ms. Without generation DLSS-G's present path reports 0 or
+            // 1; with generation running it has to report roughly half the on-screen frame
+            // rate per sample, i.e. a two-digit number at 60 fps.
+            const char* verdict = (snap.presentedPeak >= 2)
+                ? "  <<<<< DLSS-G's present path IS pushing more than one frame per sample >>>>>"
+                : "  <<<<< still <=1 per sample - NOTHING generated >>>>>";
+
+            return std::format("FRAMES PRESENTED {} over {} sample(s) (peak {} per {} ms sample, last sample {}, "
+                               "{} vs previous report, all-time peak {}){}",
+                snap.presentedSum, snap.samples, snap.presentedPeak, StateSampleIntervalMs, snap.presentedLast,
+                havePrevious ? delta : std::string("first read"), maxPeak, verdict);
+        }
+
+        std::string DescribeState(const StateSnapshot& snap)
+        {
+            return std::format("status {} | maxGenerate {} | minWidthOrHeight {} | "
+                               "estimated VRAM {} bytes ({} MB) | vsyncSupportAvailable {} | dynamicMFGSupported {} | "
+                               "inputsFence 0x{:016x} value {} | queried from thread {}",
+                DescribeDlssgStatus(static_cast<sl::DLSSGStatus>(snap.statusBits)),
+                snap.generateMax, snap.minWidthOrHeight,
+                snap.vramBytes, snap.vramBytes / (1024 * 1024),
+                snap.vsyncSupport ? "yes" : "no",
+                snap.dynamicMfg   ? "yes" : "no",
+                snap.fence, snap.fenceValue, snap.threadId);
+        }
+
+        // One line, once, 30 s after DLSS-G was switched on. Everything the user needs to
+        // decide "is it generating" without reading Streamline's own log.
+        void WriteVerdict(uint64_t now)
+        {
+            if (verdictWritten) return;
+            if (dlssgOnTick == 0) return;
+            if (now - dlssgOnTick < VerdictDelayMs) return;
+            if (statePolls == 0) return;
+
+            verdictWritten = true;
+
+            // Corrected after the first successful FG run (Addendum 21): in 2x mode
+            // numFramesActuallyPresented reads as 2 per query - one real plus one generated
+            // frame per present cycle - NOT as a per-interval sum. 2 IS generation. The old
+            // verdict additionally demanded VRAM > 0 and called a working run "NOT
+            // generating"; the estimate is only filled with [DLSSG] RequestVramEstimate and
+            // its absence is by design.
+            const bool presenting  = maxPresentedCount >= 2;
+            const bool vramClaimed = maxVramBytes > 0;
+
+            if (presenting) {
+                LogDlssg(std::format("FG VERDICT: generating - numFramesActuallyPresented reached {} per query "
+                                     "(2 = one real + one generated frame per present, i.e. 2x mode).{} Cross-check: "
+                                     "the FPS overlay should show roughly double the \"real rendered frames/s\" line.",
+                    maxPresentedCount,
+                    vramClaimed
+                        ? std::format(" DLSS-G claims {} MB of VRAM.", maxVramBytes / (1024 * 1024))
+                        : " The VRAM estimate is 0 because [DLSSG] RequestVramEstimate is off - by design, not a "
+                          "failure."));
+                return;
+            }
+
+            std::string reason = std::format(
+                "numFramesActuallyPresented stayed at {} (a generating 2x run reads 2 = one real + one generated "
+                "frame per present)", maxPresentedCount);
+
+            if (lastStatusBits != 0)
+                reason += std::format("; last status was {}", DescribeDlssgStatus(static_cast<sl::DLSSGStatus>(lastStatusBits)));
+
+            LogDlssg(std::format("FG VERDICT: NOT generating ({}). The number to watch is FRAMES PRESENTED at the front "
+                                 "of every state line - it has to climb well above 1. Check the [BoR][SL-log] lines: "
+                                 "\"missing common constants\" means our tags/constants sit on a different frame index "
+                                 "than the present path reads (try [DLSSG] FrameTokenMode), and any complaint about a "
+                                 "missing required tag means one of Depth / MotionVectors / HUDLessColor / "
+                                 "UIColorAndAlpha did not arrive (see [DLSSG] TagHudLess and HudLessAfterEvaluate).",
+                reason));
+        }
+
+        // The one-off note that names the threads. Written on the very first query, because
+        // that is the moment the "is this the present thread?" question becomes answerable.
+        void LogQueryThreadOnce(uint32_t queryThreadId)
+        {
+            if (stateThreadNoteWritten) return;
+            stateThreadNoteWritten = true;
+
+            const uint32_t evalThreadId = evaluateThreadId.load(std::memory_order_relaxed);
+
+            LogDlssg(std::format("slDLSSGGetState is queried from inside the NVSDK_NGX_D3D12_EvaluateFeature detour, "
+                                 "i.e. from the GAME's render thread (thread {}), every {} ms. EvaluateFeature itself "
+                                 "runs on thread {} - {}.",
+                queryThreadId, StateSampleIntervalMs, evalThreadId,
+                queryThreadId == evalThreadId
+                    ? "the same thread, as expected"
+                    : "DIFFERENT threads, which should not be possible from this call site"));
+            LogDlssg("  This is the ONLY slDLSSGGetState call site in the ASI. That matters twice over:");
+            LogDlssg("    sl_dlss_g.h documents numFramesActuallyPresented as \"Number of frames presented since the last");
+            LogDlssg("      'slDLSSGGetState' call\" - the call CONSUMES the counter, so a second reader would steal");
+            LogDlssg("      frames from the first and both would report nonsense.");
+            LogDlssg("    sl_dlss_g.h also says \"It must call slDLSSGGetState on the present thread\" - only there are the");
+            LogDlssg("      fence fields (and the counter behind them) filled in at all.");
+            LogDlssg(std::format("  HOW TO CHECK: Streamline prints the thread its own presentCommon runs on in the "
+                                 "[BoR][SL-log] lines. If that thread id is {}, this query IS on the present thread and "
+                                 "every number below can be taken at face value. If it is a different id, the numbers "
+                                 "below are meaningless and that - not the values themselves - is the finding.",
+                queryThreadId));
+        }
+
+        // The measurement. Runs on the game's render thread, at its own 500 ms cadence,
+        // independent of when a line is due. Writes nothing but the snapshot.
+        void SampleState(uint64_t now)
+        {
+            if (now - lastStateSampleTick < StateSampleIntervalMs) return;
+            if (slDisabled.load(std::memory_order_relaxed)) return;
+            if (!EnsureFeatureFunctions() || !Sl.DlssgGetState) return;
+
+            lastStateSampleTick = now;
+
+            const uint32_t queryThreadId = GetCurrentThreadId();
+            LogQueryThreadOnce(queryThreadId);
+
+            sl::DLSSGState state{};
+            const sl::ViewportHandle viewport(ViewportId);
+            const sl::Result result = Sl.DlssgGetState(viewport, state, nullptr);
+
+            std::lock_guard<std::mutex> lock(stateMutex);
+
+            sharedState.everQueried = true;
+            sharedState.lastResult  = result;
+            sharedState.threadId    = queryThreadId;
+
+            if (result != sl::Result::eOk) {
+                ++sharedState.failures;
+                return;
+            }
+
+            ++sharedState.samples;
+            // Mirrored for the options path: it clamps numFramesToGenerate against this
+            // without taking the state lock.
+            generateMaxSeen.store(state.numFramesToGenerateMax, std::memory_order_relaxed);
+            sharedState.statusBits       = static_cast<uint32_t>(state.status);
+            sharedState.presentedLast    = state.numFramesActuallyPresented;
+            sharedState.presentedSum    += state.numFramesActuallyPresented;
+            if (state.numFramesActuallyPresented > sharedState.presentedPeak)
+                sharedState.presentedPeak = state.numFramesActuallyPresented;
+            sharedState.minWidthOrHeight = state.minWidthOrHeight;
+            sharedState.generateMax      = state.numFramesToGenerateMax;
+            sharedState.vramBytes        = state.estimatedVRAMUsageInBytes;
+            sharedState.vsyncSupport     = state.bIsVsyncSupportAvailable == sl::Boolean::eTrue;
+            sharedState.dynamicMfg       = state.bIsDynamicMFGSupported   == sl::Boolean::eTrue;
+            sharedState.fence            = reinterpret_cast<uintptr_t>(state.inputsProcessingCompletionFence);
+            sharedState.fenceValue       = state.lastPresentInputsProcessingCompletionFenceValue;
+        }
+
+        // The report. Reads the snapshot and writes the lines; never calls into Streamline.
+        void ReportState(uint64_t now)
+        {
+            if (now - lastStateLineTick < ReportIntervalMs) return;
+            lastStateLineTick = now;
+
+            // Consumed exactly once per report, whether or not the line ends up being written -
+            // otherwise the rate window would grow without bound and the number would drift.
+            const std::string rateLine = TakeRateLine();
+
+            StateSnapshot snap{};
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                snap = sharedState;
+                sharedState.samples       = 0;
+                sharedState.failures      = 0;
+                sharedState.presentedSum  = 0;
+                sharedState.presentedPeak = 0;
+            }
+
+            // The unconditional window: every report is written for [DLSSG] StatePollSeconds.
+            // Afterwards sampling continues at the same 500 ms cadence (the counter has to be
+            // read to stay meaningful) but only a real change produces a line, so a multi-hour
+            // session does not drown the log.
+            const uint64_t window   = statePollWindowMs.load(std::memory_order_relaxed);
+            const bool     inWindow = (firstCallTick != 0) && (now - firstCallTick < window);
+
+            if (!snap.everQueried) {
+                if (inWindow) LogDlssg(std::format("no slDLSSGGetState sample yet | {}", rateLine));
+                return;
+            }
+
+            if (snap.samples == 0) {
+                if (inWindow || snap.failures != 0)
+                    LogDlssg(std::format("slDLSSGGetState = {} ({}) on {} attempt(s) - no state available. | {}",
+                        static_cast<int>(snap.lastResult), ResultName(snap.lastResult), snap.failures, rateLine));
+                return;
+            }
+
+            ++statePolls;
+
+            // The status bit field is the most important thing in this line, so it is also the
+            // one thing that gets its own escalation when the actionable bit shows up.
+            WarnAboutBackBufferIndex(snap.statusBits);
+
+            const bool changed = !stateSeen
+                              || snap.statusBits   != lastStatusBits
+                              || snap.presentedSum != lastPresentedCount;
+
+            const uint64_t peakAfter = (std::max<uint64_t>)(maxPresentedCount, snap.presentedPeak);
+
+            if (inWindow || changed) {
+                LogDlssg(std::format("{}state: {} | {}", (changed && !inWindow) ? "CHANGE " : "",
+                    DescribePresented(snap, lastPresentedCount, stateSeen, peakAfter),
+                    DescribeState(snap)));
+                LogDlssg(std::format("  {}", rateLine));
+            }
+
+            stateSeen          = true;
+            lastStatusBits     = snap.statusBits;
+            lastPresentedCount = snap.presentedSum;
+            lastVramBytes      = snap.vramBytes;
+            if (snap.presentedPeak > maxPresentedCount) maxPresentedCount = snap.presentedPeak;
+            if (snap.vramBytes     > maxVramBytes)      maxVramBytes      = snap.vramBytes;
+
+            WriteVerdict(now);
+        }
+
+        // The whole per-frame job, already inside the caller's try/catch.
+        //
+        // 3. Common constants. Mapping is documented in docs/windgk_dlssg_investigation.md,
+        //    Addendum 2 ("sl::Constants-Herkunft") and follows the proxy field by field.
+        //
+        // Extracted from Process() so both submission orders build them from exactly the same
+        // code: the old one submits from the NGX evaluate, the new one stashes them for the
+        // Present detour. Returns false when the result would not be finite - garbage in the
+        // matrices is an eFailCommonConstantsInvalid at best and a crash at worst.
+        //
+        bool BuildConstants(const NgxRaw& raw, const ViewState::Snapshot& current,
+                            const ViewState::Snapshot& previous, uint32_t renderW, uint32_t renderH,
+                            uint32_t mvecW, uint32_t mvecH, const ResourceInfo& mvecInfo,
+                            sl::Constants& constants)
+        {
+            ToFloat4x4(current.projectionNoJitter, constants.cameraViewToClip);
+            sl::matrixFullInvert(constants.clipToCameraView, constants.cameraViewToClip);
+            SetIdentity(constants.clipToLensClip);
+
+            // clipToPrevClip = clipToView * viewToPrevView * prevViewToPrevClip.
+            // calcCameraToPrevCamera does the middle term in a translation-free way, which
+            // matters because UE world coordinates are far from the origin.
+            sl::float4x4 viewMatrix{};
+            sl::float4x4 prevViewMatrix{};
+            ToFloat4x4(current.viewMatrix,  viewMatrix);
+            ToFloat4x4(previous.viewMatrix, prevViewMatrix);
+
+            sl::float4x4 cameraToWorld{};
+            sl::float4x4 prevCameraToWorld{};
+            sl::matrixOrthoNormalInvert(cameraToWorld,     viewMatrix);
+            sl::matrixOrthoNormalInvert(prevCameraToWorld, prevViewMatrix);
+
+            sl::float4x4 prevViewToClip{};
+            ToFloat4x4(previous.projectionNoJitter, prevViewToClip);
+
+            sl::float4x4 viewToPrevView{};
+            sl::calcCameraToPrevCamera(viewToPrevView, cameraToWorld, prevCameraToWorld);
+
+            sl::float4x4 clipToPrevView{};
+            sl::matrixMul(clipToPrevView, constants.clipToCameraView, viewToPrevView);
+            sl::matrixMul(constants.clipToPrevClip, clipToPrevView, prevViewToClip);
+            sl::matrixFullInvert(constants.prevClipToClip, constants.clipToPrevClip);
+
+            constants.jitterOffset = sl::float2(raw.hasJitter ? raw.jitterX : 0.0f,
+                                                raw.hasJitter ? raw.jitterY : 0.0f);
+
+            const float mvScaleX = (raw.hasMvScale && raw.mvScaleX != 0.0f) ? raw.mvScaleX : 1.0f;
+            const float mvScaleY = (raw.hasMvScale && raw.mvScaleY != 0.0f) ? raw.mvScaleY : 1.0f;
+            constants.mvecScale = sl::float2(mvScaleX / static_cast<float>(mvecW),
+                                             mvScaleY / static_cast<float>(mvecH));
+
+            constants.cameraPinholeOffset = sl::float2(0.0f, 0.0f);
+
+            constants.cameraPos = sl::float3(static_cast<float>(current.cameraPos[0]),
+                                             static_cast<float>(current.cameraPos[1]),
+                                             static_cast<float>(current.cameraPos[2]));
+
+            // The view matrix is world -> view and its 3x3 is orthonormal, so its COLUMNS are
+            // the camera basis vectors in world space (Addendum 4: the proxy transposes the
+            // 3x3 for exactly this reason).
+            const double* v = current.viewMatrix;
+            constants.cameraRight = sl::float3(static_cast<float>(v[0]), static_cast<float>(v[4]), static_cast<float>(v[8]));
+            constants.cameraUp    = sl::float3(static_cast<float>(v[1]), static_cast<float>(v[5]), static_cast<float>(v[9]));
+            constants.cameraFwd   = sl::float3(static_cast<float>(v[2]), static_cast<float>(v[6]), static_cast<float>(v[10]));
+
+            constants.cameraNear = static_cast<float>(current.nearPlane);
+            constants.cameraFar  = 1.0e8f;
+            // sl_consts.h: "camera field of view in RADIANS". ViewState reports degrees.
+            constants.cameraFOV  = static_cast<float>(current.fovY * Pi / 180.0);
+            constants.cameraAspectRatio = static_cast<float>(current.aspect);
+            constants.motionVectorsInvalidValue = 0.0f;
+
+            constants.depthInverted          = sl::Boolean::eTrue;    // reversed Z, P[3][2] = near
+            constants.cameraMotionIncluded   = sl::Boolean::eTrue;
+            constants.motionVectors3D        = sl::Boolean::eFalse;
+            constants.orthographicProjection = sl::Boolean::eFalse;
+            // [DLSSG] SkipReset overrides the game's NGX reset flag: DLSS-G restarts
+            // interpolation on every reset, and a flag raised too eagerly (every camera
+            // cut) turns that into stutter. The suppressed resets are still visible in
+            // the periodic NGX line, which logs raw.reset.
+            constants.reset                  = (raw.hasReset && raw.reset != 0
+                                                    && !skipResetRequested.load(std::memory_order_relaxed))
+                                                   ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+            // The auto path is the original heuristic (MVs larger than the render rect
+            // = dilated); the forced modes exist as A/B switches against disocclusion
+            // ghosting at distant geometry during camera pans.
+            const int  dilatedMode = mvDilatedMode.load(std::memory_order_relaxed);
+            const bool dilatedAuto = mvecInfo.ok && (mvecInfo.width > renderW || mvecInfo.height > renderH);
+            const bool dilated     = dilatedMode < 0 ? dilatedAuto : dilatedMode != 0;
+            constants.motionVectorsDilated   = dilated ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+            constants.motionVectorsJittered  = mvJitteredRequested.load(std::memory_order_relaxed)
+                                                   ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+
+            return AllFinite(constants.cameraViewToClip) && AllFinite(constants.clipToCameraView)
+                && AllFinite(constants.clipToPrevClip)   && AllFinite(constants.prevClipToClip)
+                && std::isfinite(constants.cameraNear)   && std::isfinite(constants.cameraFOV)
+                && std::isfinite(constants.cameraAspectRatio);
+        }
+
+        void Process(void* commandList, const NVSDK_NGX_Parameter* parameters)
+        {
+            ++callsSinceLine;
+
+            // Before ANY gate below can skip the frame: one EvaluateFeature is one really
+            // rendered frame, and that count is the reference the user compares their FPS
+            // overlay against. It must not depend on whether our Streamline work succeeded.
+            CountEvaluate();
+
+            // Cleared first thing: every path out of this function below is a path that must
+            // NOT leave a previous frame's HUDLessColor tag armed for OnEvaluateFeatureDone.
+            pendingHudLess = PendingHudLess{};
+
+            NgxRaw raw{};
+            if (!ReadNgxRaw(parameters, &raw)) {
+                ++skippedBadData;
+                return;
+            }
+
+            const ResourceInfo depthInfo  = DescribeResource(raw.depth);
+            const ResourceInfo mvecInfo   = DescribeResource(raw.mvec);
+            const ResourceInfo outputInfo = DescribeResource(raw.output);
+
+            const uint64_t now = GetTickCount64();
+
+            if (!firstCallLogged) {
+                firstCallLogged = true;
+                lastNgxLineTick = now;
+                lastStateLineTick = now;
+                firstCallTick = now;
+                LogFirstCall(raw, depthInfo, mvecInfo, outputInfo, commandList);
+            }
+
+            //
+            // Render resolution. The subrect is authoritative; 0 or an implausible value
+            // (NGX returns 0xBAD00000-style sentinels for parameters that were never set)
+            // falls back to the depth resource, which is always render sized.
+            //
+            uint32_t renderW = raw.hasSubrect ? raw.subrectW : 0;
+            uint32_t renderH = raw.hasSubrect ? raw.subrectH : 0;
+            if (renderW < MinDimension || renderW > MaxDimension || renderH < MinDimension || renderH > MaxDimension) {
+                renderW = depthInfo.ok ? depthInfo.width  : 0;
+                renderH = depthInfo.ok ? depthInfo.height : 0;
+            }
+
+            const bool haveBuffers = raw.hasDepth && raw.hasMvec && depthInfo.ok && mvecInfo.ok;
+            const bool haveExtent  = renderW >= MinDimension && renderW <= MaxDimension
+                                  && renderH >= MinDimension && renderH <= MaxDimension;
+
+            // Motion vector extent: the render subrect if it fits inside the buffer,
+            // otherwise the whole buffer (a full resolution, already dilated MVec target).
+            uint32_t mvecW = renderW;
+            uint32_t mvecH = renderH;
+            if (mvecInfo.ok && (mvecInfo.width < renderW || mvecInfo.height < renderH)) {
+                mvecW = mvecInfo.width;
+                mvecH = mvecInfo.height;
+            }
+
+            //
+            // The periodic compact line. Written before the Streamline work so it is present
+            // even when the frame is skipped further down.
+            //
+            if (ngxLines < MaxNgxLines && now - lastNgxLineTick >= ReportIntervalMs) {
+                lastNgxLineTick = now;
+                ++ngxLines;
+                // "evaluates" vs "frame tokens" is the ratio that says whether one
+                // EvaluateFeature really is one frame. They must stay equal; a token count
+                // that runs ahead means the game evaluates several views per frame and every
+                // one of them would be announced to SL as a new frame.
+                // "options" counts every accepted slDLSSGSetOptions since the last line.
+                // With [DLSSG] OptionsEveryFrame it has to track "tagged"; a value of 0 or 1
+                // here while frames are tagged is exactly the pre-Addendum-20 failure mode.
+                LogNgx(std::format("jitter {: .4f}/{: .4f} | mvscale {: .3f}/{: .3f} | subrect {}x{} | depth {}x{} fmt {} | "
+                                   "mvec {}x{} fmt {} | reset {} | evaluates since last line {} | frame tokens {} | "
+                                   "tagged {} ({} tags/call, hudless {}) constants {} options {} | skipped: view {} prev {} data {}",
+                    raw.jitterX, raw.jitterY, raw.mvScaleX, raw.mvScaleY, renderW, renderH,
+                    depthInfo.width, depthInfo.height, depthInfo.format,
+                    mvecInfo.width, mvecInfo.height, mvecInfo.format, raw.reset,
+                    callsSinceLine, tokensSinceLine, taggedFrames, tagsPerCall, hudLessTags, constantsFrames,
+                    optionsSinceLine, skippedNoView, skippedNoPrev, skippedBadData));
+                callsSinceLine = 0;
+                tokensSinceLine = 0;
+                taggedFrames = 0;
+                hudLessTags = 0;
+                constantsFrames = 0;
+                optionsSinceLine = 0;
+                skippedNoView = 0;
+                skippedNoPrev = 0;
+                skippedBadData = 0;
+            }
+
+            //
+            // The DLSS-G state. Queried and reported HERE, above every early return below,
+            // for two reasons:
+            //
+            //   1. sl_dlss_g.h requires slDLSSGGetState on the present thread. This is that
+            //      thread; a frame we skip for a missing camera snapshot is still a frame the
+            //      present path ran on, so skipping the query with it would drop samples and
+            //      make numFramesActuallyPresented (which counts "since the last call") lie.
+            //   2. The rendered-frames-per-second report has to keep running even when the
+            //      Streamline chain is disabled - that is exactly when it is needed.
+            //
+            SampleState(now);
+            ReportState(now);
+
+            // The swapchain-buffer verdict is normally written from the SL log observation.
+            // It is nudged from here as well so a Streamline that has gone quiet cannot
+            // swallow the line - the check is a mutex and two comparisons once it has fired.
+            MaybeWriteSwapchainVerdict(now);
+
+            if (slDisabled.load(std::memory_order_relaxed)) return;
+            if (!haveBuffers || !haveExtent) { ++skippedBadData; return; }
+            if (!EnsureSlResolved()) return;
+            if (!Streamline::Device()) return;      // slSetD3DDevice has not happened yet
+
+            //
+            // The camera side. Both snapshots have to exist, otherwise there is no
+            // clipToPrevClip and DLSS-G would warp against garbage.
+            //
+            ViewState::Snapshot current{};
+            ViewState::Snapshot previous{};
+            if (!ViewState::GetCurrent(current))  { ++skippedNoView; return; }
+            if (!ViewState::GetPrevious(previous)) { ++skippedNoPrev; return; }
+
+            //
+            // The present-path hand-over. Everything below this branch - frame token, Reflex,
+            // tags, constants, options - then happens in OnPresent() instead, immediately
+            // before the frame is presented. Addendum 10.
+            //
+            if (submitFromPresent.load(std::memory_order_relaxed)) {
+                PendingFrame frame{};
+                if (!BuildConstants(raw, current, previous, renderW, renderH, mvecW, mvecH,
+                                    mvecInfo, frame.constants)) {
+                    ++skippedBadData;
+                    return;
+                }
+
+                frame.depth      = raw.depth;
+                frame.mvec       = raw.mvec;
+                frame.output     = raw.output;
+                frame.depthInfo  = depthInfo;
+                frame.mvecInfo   = mvecInfo;
+                frame.outputInfo = outputInfo;
+                frame.renderW    = renderW;
+                frame.renderH    = renderH;
+                frame.mvecW      = mvecW;
+                frame.mvecH      = mvecH;
+                frame.colorW     = outputInfo.ok ? outputInfo.width  : mvecW;
+                frame.colorH     = outputInfo.ok ? outputInfo.height : mvecH;
+
+                frame.hudLessUsable = tagHudLessRequested.load(std::memory_order_relaxed)
+                                   && raw.hasOutput && outputInfo.ok
+                                   && outputInfo.width  >= MinDimension && outputInfo.width  <= MaxDimension
+                                   && outputInfo.height >= MinDimension && outputInfo.height <= MaxDimension;
+
+                frame.valid = true;
+
+                {
+                    std::scoped_lock lock(pendingFrameMutex);
+                    pendingFrame = frame;
+                }
+                return;
+            }
+
+            //
+            // 1. Frame token. EXACTLY ONE per EvaluateFeature, and the same one is used for
+            //    slReflexSleep, slPCLSetMarker, slSetTagForFrame and slSetConstants below -
+            //    a second token would put the tags and the constants on two different frames.
+            //
+            //    In the default mode frameIndex is nullptr, i.e. Streamline counts frames
+            //    itself. That is the whole point: DLSS-G's present path looks the constants
+            //    and tags up by ITS OWN frame index, so a counter of ours that starts at 1
+            //    the moment the feature is switched on can never line up with an SL counter
+            //    that has been running since slInit. "own" restores the old behaviour for
+            //    an A/B comparison and is expected to reproduce SL's
+            //    "missing common constants - Frame Generation will be disabled for the frame".
+            //
+            sl::FrameToken* token = nullptr;
+            sl::Result result;
+            if (useOwnFrameToken.load(std::memory_order_relaxed)) {
+                const uint32_t frameIndex = ++frameCounter;
+                result = Sl.GetNewFrameToken(token, &frameIndex);
+            }
+            else {
+                result = Sl.GetNewFrameToken(token, nullptr);
+            }
+            if (IsFatalResult(result, "slGetNewFrameToken") || !token) {
+                DisableSl(std::format("slGetNewFrameToken returned {} ({})", static_cast<int>(result), ResultName(result)));
+                return;
+            }
+            ++tokensSinceLine;
+
+            const sl::ViewportHandle viewport(ViewportId);
+
+            // 1b. Reflex. Needs the token, so it cannot happen any earlier than here.
+            //     The scope guard makes sure eRenderSubmitEnd is paired with its Start even
+            //     when one of the calls below bails out early.
+            ReflexBeginFrame(*token);
+            struct ReflexScope
+            {
+                sl::FrameToken* token;
+                ~ReflexScope() { if (token) ReflexEndFrame(*token); }
+            } reflexScope{ token };
+
+            //
+            // 2. Buffer tags. Streamline registers FOUR required tags for kFeatureDLSS_G;
+            //    the SL log names them on startup:
+            //
+            //      kBufferTypeDepth           - the render sized depth buffer   (we have it)
+            //      kBufferTypeMotionVectors   - the render sized MVec target    (we have it)
+            //      kBufferTypeHUDLessColor    - the NGX "Output", i.e. the upscaled image
+            //                                   before the UI is composed on top of it
+            //      kBufferTypeUIColorAndAlpha - a separate UI layer              (we do NOT
+            //                                   have one; UE composes the UI straight into
+            //                                   the back buffer)
+            //
+            //    For the two we cannot deliver - UIColorAndAlpha and Backbuffer - a tag with
+            //    resource = nullptr is submitted. That is an explicit "this buffer is not
+            //    provided" and is what the NativeDLSSG proxy did as well (it tagged type 53,
+            //    kBufferTypeBackbuffer, with a null resource). It matters because Streamline
+            //    otherwise keeps waiting for a tag that is never going to arrive.
+            //
+            //    Everything lives on the stack for the duration of the call.
+            //
+            sl::Resource depthResource(sl::ResourceType::eTex2d, raw.depth, TagResourceState);
+            depthResource.width        = depthInfo.width;
+            depthResource.height       = depthInfo.height;
+            depthResource.nativeFormat = depthInfo.format;
+
+            sl::Resource mvecResource(sl::ResourceType::eTex2d, raw.mvec, TagResourceState);
+            mvecResource.width        = mvecInfo.width;
+            mvecResource.height       = mvecInfo.height;
+            mvecResource.nativeFormat = mvecInfo.format;
+
+            // The HUDLessColor candidate. Only usable when the game actually handed us an
+            // Output resource with a readable, plausible descriptor.
+            const uint32_t hudLessW = outputInfo.ok ? outputInfo.width  : 0;
+            const uint32_t hudLessH = outputInfo.ok ? outputInfo.height : 0;
+            const bool hudLessUsable = tagHudLessRequested.load(std::memory_order_relaxed)
+                                    && raw.hasOutput && outputInfo.ok
+                                    && hudLessW >= MinDimension && hudLessW <= MaxDimension
+                                    && hudLessH >= MinDimension && hudLessH <= MaxDimension;
+            const bool hudLessAfter = hudLessAfterEvaluate.load(std::memory_order_relaxed);
+
+            sl::Resource hudLessResource(sl::ResourceType::eTex2d, raw.output, HudLessResourceState);
+            hudLessResource.width        = hudLessW;
+            hudLessResource.height       = hudLessH;
+            hudLessResource.nativeFormat = outputInfo.ok ? outputInfo.format : 0;
+
+            const sl::Extent depthExtent  { 0, 0, renderW,  renderH  };
+            const sl::Extent mvecExtent   { 0, 0, mvecW,    mvecH    };
+            const sl::Extent hudLessExtent{ 0, 0, hudLessW, hudLessH };
+
+            // Built in one array so the whole frame goes out in a single call whenever it
+            // can. Only the HUDLessColor tag is ever split off, and only when it is
+            // deliberately deferred past the original EvaluateFeature.
+            sl::ResourceTag tags[5] = {
+                sl::ResourceTag(&depthResource, sl::kBufferTypeDepth,         sl::ResourceLifecycle::eValidUntilPresent, &depthExtent),
+                sl::ResourceTag(&mvecResource,  sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &mvecExtent),
+            };
+            uint32_t tagCount = 2;
+
+            if (hudLessUsable && !hudLessAfter) {
+                tags[tagCount++] = sl::ResourceTag(&hudLessResource, sl::kBufferTypeHUDLessColor,
+                                                   sl::ResourceLifecycle::eValidUntilPresent, &hudLessExtent);
+            }
+
+            const uint32_t coreTagCount = tagCount;
+            const bool     withNullTags = nullTagsEnabled.load(std::memory_order_relaxed);
+            if (withNullTags) {
+                tags[tagCount++] = sl::ResourceTag(nullptr, sl::kBufferTypeBackbuffer,
+                                                   sl::ResourceLifecycle::eValidUntilPresent, nullptr);
+                tags[tagCount++] = sl::ResourceTag(nullptr, sl::kBufferTypeUIColorAndAlpha,
+                                                   sl::ResourceLifecycle::eValidUntilPresent, nullptr);
+            }
+
+            const bool dump = !tagDumpWritten;
+            if (dump) {
+                tagDumpWritten = true;
+                LogDlssg("FIRST TAG SUBMISSION - every tag Streamline is given, spelled out once. After this only the");
+                LogDlssg("  tag count appears in the two-second [BoR][NGX] line.");
+                LogDlssg(std::format("  [DLSSG] TagHudLess = {} -> kBufferTypeHUDLessColor {}.",
+                    tagHudLessRequested.load(std::memory_order_relaxed) ? "true" : "false",
+                    hudLessUsable ? "IS tagged (NGX \"Output\" = the upscaled image before UI composition)"
+                                  : "is NOT tagged (switch off, or no usable NGX Output resource)"));
+                LogDlssg(std::format("  [DLSSG] HudLessAfterEvaluate = {} -> the HUDLessColor tag is set {} the original "
+                                     "NVSDK_NGX_D3D12_EvaluateFeature.", hudLessAfter ? "true" : "false",
+                    hudLessAfter ? "AFTER" : "BEFORE"));
+                LogDlssg(hudLessAfter
+                    ? "    AFTER is the honest order: only once the upscaler has recorded its pass does \"Output\" hold "
+                      "THIS frame's image, and only then is the eValidUntilPresent promise (\"does not change until "
+                      "Present\") actually true. Depth and MotionVectors stay BEFORE - they are inputs of that very pass."
+                    : "    BEFORE bundles all tags into one call, the way the NativeDLSSG proxy did it. The Output "
+                      "resource then still holds the PREVIOUS frame's image at tag time, and the upscaler writes into it "
+                      "afterwards, which contradicts eValidUntilPresent. Kept only for the A/B comparison.");
+                LogDlssg(std::format("  kBufferTypeBackbuffer (53) and kBufferTypeUIColorAndAlpha (23) are submitted with "
+                                     "resource = nullptr{}: an explicit \"not provided\", so Streamline stops waiting for "
+                                     "buffers this game never produces (there is no separate UI layer - UE composes the "
+                                     "HUD straight into the back buffer).",
+                    withNullTags ? "" : " - DISABLED, an earlier call was rejected with them"));
+            }
+
+            result = SubmitTags(hudLessUsable && !hudLessAfter ? "pre-evaluate, incl. HUDLessColor" : "pre-evaluate",
+                                *token, viewport, tags, tagCount, commandList, dump);
+
+            // The null tags are the only speculative part of the list. If Streamline refuses
+            // the call, they are dropped once and for all and the core tags are retried, so
+            // one bad guess cannot cost us the whole pipeline.
+            if (IsFatalResult(result, "slSetTagForFrame (pre-evaluate)") && withNullTags) {
+                LogDlssg(std::format("slSetTagForFrame with the two nullptr tags returned {} ({}) - dropping "
+                                     "kBufferTypeBackbuffer and kBufferTypeUIColorAndAlpha permanently and retrying "
+                                     "with the {} real tag(s).",
+                    static_cast<int>(result), ResultName(result), coreTagCount));
+                nullTagsEnabled.store(false, std::memory_order_relaxed);
+                result = SubmitTags("pre-evaluate, retry without nullptr tags", *token, viewport,
+                                    tags, coreTagCount, commandList, true);
+                tagCount = coreTagCount;
+            }
+
+            if (IsFatalResult(result, "slSetTagForFrame (pre-evaluate)")) {
+                DisableSl(std::format("slSetTagForFrame returned {} ({})", static_cast<int>(result), ResultName(result)));
+                return;
+            }
+            ++taggedFrames;
+            tagsPerCall = tagCount;
+            if (hudLessUsable && !hudLessAfter) ++hudLessTags;
+
+            // Hand the deferred HUDLessColor tag over to OnEvaluateFeatureDone. Same frame
+            // token, same viewport, same command list - only the moment differs.
+            if (hudLessUsable && hudLessAfter) {
+                pendingHudLess.token       = token;
+                pendingHudLess.resource    = raw.output;
+                pendingHudLess.commandList = commandList;
+                pendingHudLess.width       = hudLessW;
+                pendingHudLess.height      = hudLessH;
+                pendingHudLess.format      = outputInfo.ok ? outputInfo.format : 0;
+                pendingHudLess.valid       = true;
+            }
+
+            sl::Constants constants{};
+            if (!BuildConstants(raw, current, previous, renderW, renderH, mvecW, mvecH, mvecInfo, constants)) {
+                ++skippedBadData;
+                return;
+            }
+
+            result = Sl.SetConstants(constants, *token, viewport);
+            if (IsFatalResult(result, "slSetConstants (pre-evaluate)")) {
+                DisableSl(std::format("slSetConstants returned {} ({})", static_cast<int>(result), ResultName(result)));
+                return;
+            }
+            ++constantsFrames;
+
+            //
+            // 4. DLSS-G itself. Only reaches slDLSSGSetOptions when [DLSSG] Enable = true.
+            //
+            const uint32_t colorW = outputInfo.ok ? outputInfo.width  : mvecW;
+            const uint32_t colorH = outputInfo.ok ? outputInfo.height : mvecH;
+            ApplyOptions(renderW, renderH, colorW, colorH,
+                         outputInfo.ok ? outputInfo.format : 0, mvecInfo.format, depthInfo.format);
+        }
+
+        //
+        // The whole Streamline submission for one frame, out of the Present detour.
+        //
+        // This is the order OptiScaler's working DLSS-G backend uses: its Present() ends with
+        // "return Dispatch();", and Dispatch is what sets options, constants and tags. The
+        // deliberate simplification against the old path is that the HUDLessColor tag no
+        // longer needs its own second call - at present time EVERY tag is already past the
+        // upscaling pass, so the whole frame goes out in one slSetTagForFrame.
+        //
+        // The command buffer is null. sl_core_api.h allows that "if ALL tags are null or have
+        // eValidUntilPresent life-cycle", and every tag here does.
+        //
+        void SubmitFromPresent()
+        {
+            PendingFrame frame{};
+            {
+                std::scoped_lock lock(pendingFrameMutex);
+                if (!pendingFrame.valid) {
+                    presentsWithoutFrame.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                frame = pendingFrame;
+                pendingFrame.valid = false;     // one shot: a present without a new NGX
+            }                                   // evaluate must not replay the last frame
+
+            if (slDisabled.load(std::memory_order_relaxed)) return;
+            if (!EnsureSlResolved()) return;
+            if (!Streamline::Device()) return;
+
+            sl::FrameToken* token = nullptr;
+            sl::Result result;
+            if (useOwnFrameToken.load(std::memory_order_relaxed)) {
+                const uint32_t frameIndex = ++frameCounter;
+                result = Sl.GetNewFrameToken(token, &frameIndex);
+            }
+            else {
+                result = Sl.GetNewFrameToken(token, nullptr);
+            }
+            if (IsFatalResult(result, "slGetNewFrameToken (present)") || !token) {
+                DisableSl(std::format("slGetNewFrameToken returned {} ({})",
+                    static_cast<int>(result), ResultName(result)));
+                return;
+            }
+            ++tokensSinceLine;
+
+            const sl::ViewportHandle viewport(ViewportId);
+
+            // Addendum 20: ePresentStart goes out BEFORE the submission and ePresentEnd +
+            // slReflexSleep AFTER the original Present (OnPresentCompleted) - the order
+            // OptiScaler's working backend uses, and the marker pair the DLSS-G guide calls
+            // required ("provide correct frame indices matching those in common constants").
+            // Same token as the tags and constants below, which is exactly that matching.
+            // NOT gated on frameGenerationRequested (Addendum 21): the markers and the sleep
+            // are Reflex infrastructure and keep running when FG is toggled off.
+            if (presentMarkersRequested.load(std::memory_order_relaxed)
+                && reflexRequested.load(std::memory_order_relaxed)
+                && EnsureFeatureFunctions() && Sl.PclSetMarker) {
+                Sl.PclSetMarker(sl::PCLMarker::ePresentStart, *token);
+                pendingPresentToken.store(token, std::memory_order_release);
+            }
+
+            ReflexBeginFrame(*token);
+            struct ReflexScope
+            {
+                sl::FrameToken* token;
+                ~ReflexScope() { if (token) ReflexEndFrame(*token); }
+            } reflexScope{ token };
+
+            sl::Resource depthResource(sl::ResourceType::eTex2d, frame.depth, TagResourceState);
+            depthResource.width        = frame.depthInfo.width;
+            depthResource.height       = frame.depthInfo.height;
+            depthResource.nativeFormat = frame.depthInfo.format;
+
+            sl::Resource mvecResource(sl::ResourceType::eTex2d, frame.mvec, TagResourceState);
+            mvecResource.width        = frame.mvecInfo.width;
+            mvecResource.height       = frame.mvecInfo.height;
+            mvecResource.nativeFormat = frame.mvecInfo.format;
+
+            sl::Resource hudLessResource(sl::ResourceType::eTex2d, frame.output, HudLessResourceState);
+            hudLessResource.width        = frame.outputInfo.ok ? frame.outputInfo.width  : 0;
+            hudLessResource.height       = frame.outputInfo.ok ? frame.outputInfo.height : 0;
+            hudLessResource.nativeFormat = frame.outputInfo.ok ? frame.outputInfo.format : 0;
+
+            const sl::Extent depthExtent  { 0, 0, frame.renderW, frame.renderH };
+            const sl::Extent mvecExtent   { 0, 0, frame.mvecW,   frame.mvecH   };
+            const sl::Extent hudLessExtent{ 0, 0, hudLessResource.width, hudLessResource.height };
+
+            sl::ResourceTag tags[5] = {
+                sl::ResourceTag(&depthResource, sl::kBufferTypeDepth,         sl::ResourceLifecycle::eValidUntilPresent, &depthExtent),
+                sl::ResourceTag(&mvecResource,  sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &mvecExtent),
+            };
+            uint32_t tagCount = 2;
+
+            if (frame.hudLessUsable) {
+                tags[tagCount++] = sl::ResourceTag(&hudLessResource, sl::kBufferTypeHUDLessColor,
+                                                   sl::ResourceLifecycle::eValidUntilPresent, &hudLessExtent);
+            }
+
+            const uint32_t coreTagCount = tagCount;
+            const bool     withNullTags = nullTagsEnabled.load(std::memory_order_relaxed);
+            if (withNullTags) {
+                tags[tagCount++] = sl::ResourceTag(nullptr, sl::kBufferTypeBackbuffer,
+                                                   sl::ResourceLifecycle::eValidUntilPresent, nullptr);
+                tags[tagCount++] = sl::ResourceTag(nullptr, sl::kBufferTypeUIColorAndAlpha,
+                                                   sl::ResourceLifecycle::eValidUntilPresent, nullptr);
+            }
+
+            const bool dump = !tagDumpWritten;
+            if (dump) {
+                tagDumpWritten = true;
+                LogDlssg("FIRST TAG SUBMISSION - from the PRESENT path ([DLSSG] SubmitFromPresent = true).");
+                LogDlssg("  All tags go out in ONE call, with a null command buffer: at this point the upscaling pass");
+                LogDlssg("  is submitted, so every tag is past its only writer and eValidUntilPresent actually holds.");
+                LogDlssg(std::format("  kBufferTypeHUDLessColor {}.", frame.hudLessUsable
+                    ? "IS tagged (NGX \"Output\" = the upscaled image before UI composition)"
+                    : "is NOT tagged (switch off, or no usable NGX Output resource)"));
+            }
+
+            result = SubmitTags("present", *token, viewport, tags, tagCount, nullptr, dump);
+
+            if (IsFatalResult(result, "slSetTagForFrame (present)") && withNullTags) {
+                LogDlssg(std::format("slSetTagForFrame with the two nullptr tags returned {} ({}) - dropping them "
+                                     "permanently and retrying with the {} real tag(s).",
+                    static_cast<int>(result), ResultName(result), coreTagCount));
+                nullTagsEnabled.store(false, std::memory_order_relaxed);
+                result = SubmitTags("present, retry without nullptr tags", *token, viewport,
+                                    tags, coreTagCount, nullptr, true);
+                tagCount = coreTagCount;
+            }
+
+            if (IsFatalResult(result, "slSetTagForFrame (present)")) {
+                DisableSl(std::format("slSetTagForFrame returned {} ({})",
+                    static_cast<int>(result), ResultName(result)));
+                return;
+            }
+            ++taggedFrames;
+            tagsPerCall = tagCount;
+            if (frame.hudLessUsable) ++hudLessTags;
+
+            result = Sl.SetConstants(frame.constants, *token, viewport);
+            if (IsFatalResult(result, "slSetConstants (present)")) {
+                DisableSl(std::format("slSetConstants returned {} ({})",
+                    static_cast<int>(result), ResultName(result)));
+                return;
+            }
+            ++constantsFrames;
+
+            ApplyOptions(frame.renderW, frame.renderH, frame.colorW, frame.colorH,
+                         frame.outputInfo.ok ? frame.outputInfo.format : 0,
+                         frame.mvecInfo.format, frame.depthInfo.format);
+
+            presentSubmissions.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        // The deferred half of the tag work. Runs after the original EvaluateFeature has
+        // recorded the upscaling pass, i.e. once "Output" is this frame's image.
+        void ProcessAfterEvaluate()
+        {
+            const PendingHudLess pending = pendingHudLess;
+            pendingHudLess = PendingHudLess{};      // one shot, never replayed
+
+            if (!pending.valid || !pending.token || !pending.resource) return;
+            if (slDisabled.load(std::memory_order_relaxed)) return;
+            if (!Sl.SetTagForFrame) return;
+
+            sl::Resource hudLess(sl::ResourceType::eTex2d, pending.resource, HudLessResourceState);
+            hudLess.width        = pending.width;
+            hudLess.height       = pending.height;
+            hudLess.nativeFormat = pending.format;
+
+            const sl::Extent extent{ 0, 0, pending.width, pending.height };
+            const sl::ResourceTag tags[] = {
+                sl::ResourceTag(&hudLess, sl::kBufferTypeHUDLessColor,
+                                sl::ResourceLifecycle::eValidUntilPresent, &extent),
+            };
+
+            const bool dump = !hudLessDumpWritten;
+            if (dump) hudLessDumpWritten = true;
+
+            const sl::ViewportHandle viewport(ViewportId);
+            const sl::Result result = SubmitTags("post-evaluate HUDLessColor", *pending.token, viewport,
+                                                 tags, 1, pending.commandList, dump);
+
+            if (IsFatalResult(result, "slSetTagForFrame(kBufferTypeHUDLessColor)")) {
+                DisableSl(std::format("slSetTagForFrame(kBufferTypeHUDLessColor) returned {} ({}). Set "
+                                      "[DLSSG] TagHudLess = false to take this tag out again.",
+                    static_cast<int>(result), ResultName(result)));
+                return;
+            }
+            ++hudLessTags;
+        }
+    }
+
+    void Configure(const LogSink& ngxLog, const LogSink& dlssgLog, const Settings& settings)
+    {
+        if (ngxLog)   ngxSink   = ngxLog;
+        if (dlssgLog) dlssgSink = dlssgLog;
+
+        const bool enableFrameGeneration = settings.enableFrameGeneration;
+
+        // Case-insensitive, and anything unrecognised falls back to the safe default
+        // instead of silently behaving like the other mode.
+        std::string mode = settings.frameTokenMode;
+        std::transform(mode.begin(), mode.end(), mode.begin(),
+                       [](unsigned char c) { return static_cast<char>(::tolower(c)); });
+
+        bool own = false;
+        if (mode == "own")      own = true;
+        else if (mode == "sl")  own = false;
+        else {
+            LogDlssg(std::format("[DLSSG] FrameTokenMode = \"{}\" is not one of \"sl\" / \"own\" - falling back to \"sl\".",
+                settings.frameTokenMode));
+        }
+
+        useOwnFrameToken.store(own, std::memory_order_release);
+        earlyEnableRequested.store(settings.earlyEnable, std::memory_order_release);
+        reflexRequested.store(settings.enableReflex, std::memory_order_release);
+        reflexBoostRequested.store(settings.reflexBoost, std::memory_order_release);
+        reflexFrameLimitUs.store(settings.reflexFpsLimit > 0
+                                     ? 1000000u / static_cast<uint32_t>(std::clamp(settings.reflexFpsLimit, 1, 500))
+                                     : 0u, std::memory_order_release);
+        framesToGenerateRequested.store(static_cast<uint32_t>(std::clamp(settings.framesToGenerate, 1, 5)),
+                                        std::memory_order_release);
+        menuDetectionRequested.store(settings.fullscreenMenuDetection, std::memory_order_release);
+        showOnlyInterpolatedRequested.store(settings.showOnlyInterpolatedFrame, std::memory_order_release);
+        retainResourcesRequested.store(settings.retainResourcesWhenOff, std::memory_order_release);
+        skipResetRequested.store(settings.skipReset, std::memory_order_release);
+        uiRecompositionRequested.store(settings.uiRecomposition, std::memory_order_release);
+
+        // "auto" / "on" / "off" (true/false and 1/0 are accepted aliases); anything
+        // unrecognised falls back to auto with a log line instead of a silent guess.
+        {
+            std::string dilated = settings.motionVectorsDilated;
+            std::transform(dilated.begin(), dilated.end(), dilated.begin(),
+                           [](unsigned char c) { return static_cast<char>(::tolower(c)); });
+            int dilatedMode = -1;
+            if (dilated == "on" || dilated == "true" || dilated == "1")        dilatedMode = 1;
+            else if (dilated == "off" || dilated == "false" || dilated == "0") dilatedMode = 0;
+            else if (dilated != "auto")
+                LogDlssg(std::format("[DLSSG] MotionVectorsDilated = \"{}\" is not one of \"auto\" / \"on\" / "
+                                     "\"off\" - falling back to \"auto\".", settings.motionVectorsDilated));
+            mvDilatedMode.store(dilatedMode, std::memory_order_release);
+        }
+        mvJitteredRequested.store(settings.motionVectorsJittered, std::memory_order_release);
+        tagHudLessRequested.store(settings.tagHudLess, std::memory_order_release);
+        hudLessAfterEvaluate.store(settings.hudLessAfterEvaluate, std::memory_order_release);
+        submitFromPresent.store(settings.submitFromPresent, std::memory_order_release);
+        optionsEveryFrame.store(settings.optionsEveryFrame, std::memory_order_release);
+        presentMarkersRequested.store(settings.presentMarkers, std::memory_order_release);
+        requestVramEstimate.store(settings.requestVramEstimate, std::memory_order_release);
+        statePollWindowMs.store(static_cast<uint64_t>(settings.statePollSeconds < 0 ? 0 : settings.statePollSeconds) * 1000ull,
+                                std::memory_order_release);
+
+        frameGenerationRequested.store(enableFrameGeneration, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(slWatchMutex);
+            configureTick = GetTickCount64();
+        }
+        armed.store(true, std::memory_order_release);
+
+        LogNgx("P4: NGX EvaluateFeature detour armed. It reads Depth, MotionVectors, Jitter, MV.Scale, the render");
+        LogNgx("subrect and the reset flag out of the parameters the game passes to DLSS Super Resolution.");
+        LogNgx("The original call is always made and its result always returned - the upscaler is not affected.");
+
+        LogDlssg(std::format("[DLSSG] SubmitFromPresent = {}. {}", settings.submitFromPresent ? "true" : "false",
+            settings.submitFromPresent
+                ? "Frame token, tags, constants and slDLSSGSetOptions go out from the Present detour, immediately "
+                  "before the frame is presented - the order OptiScaler's working DLSS-G backend uses (its Present() "
+                  "ends with the call that submits all three). The NGX detour only reads the resources and stashes "
+                  "them. All tags go out in ONE call with a null command buffer, which sl_core_api.h allows because "
+                  "every tag has the eValidUntilPresent life-cycle."
+                : "The old order: everything is submitted from the NGX EvaluateFeature detour, a whole render pass "
+                  "before the frame is presented. Kept for the A/B comparison; DLSS-G reads tags and constants back "
+                  "at present time, so this is the order under which it never generated a frame."));
+
+        LogDlssg(std::format("[DLSSG] Enable = {}. {}", enableFrameGeneration ? "true" : "false",
+            enableFrameGeneration
+                ? "slDLSSGSetOptions will be called with mode = eOn once the first valid frame arrives."
+                : "The data pipeline runs (slSetTagForFrame + slSetConstants every frame) but frame generation "
+                  "stays OFF - this is the verification mode."));
+        LogDlssg("Requires: DLSS active in the game menu (otherwise there is no NGX call at all). The graphics");
+        LogDlssg("  redirection and the Streamline proxy swapchain are brought up automatically with [DLSSG] Enable.");
+
+        LogDlssg(own
+            ? "[DLSSG] FrameTokenMode = own: slGetNewFrameToken is called with OUR monotonic counter. The DLSS-G "
+              "present path uses Streamline's internal frame index, so the tags and constants of a frame are looked "
+              "up under a different number than they were stored under. This is the pre-fix behaviour and is expected "
+              "to produce \"missing common constants\" in the SL log."
+            : "[DLSSG] FrameTokenMode = sl: slGetNewFrameToken is called with frameIndex = nullptr, so Streamline owns "
+              "the frame index. Tags and constants are then stored under exactly the index the DLSS-G present path "
+              "reads them back with - this is the fix for \"missing common constants\".");
+        LogDlssg("  Exactly one token is taken per NVSDK_NGX_D3D12_EvaluateFeature and reused for slReflexSleep, the PCL");
+        LogDlssg("  markers, slSetTagForFrame and slSetConstants. The \"evaluates since last line\" and \"frame tokens\"");
+        LogDlssg("  counters in the [BoR][NGX] line must stay equal; if the token count runs ahead, the game evaluates");
+        LogDlssg("  more than one view per frame and each of them is being announced to SL as its own frame.");
+
+        LogDlssg(std::format("[DLSSG] EarlyEnable = {}. {}", settings.earlyEnable ? "true" : "false",
+            settings.earlyEnable
+                ? "slDLSSGSetOptions(eOn) goes out as soon as slSetD3DDevice has succeeded - BEFORE the game creates "
+                  "its swapchain, with only mode and numFramesToGenerate set (sl_dlss_g.h marks every size and format "
+                  "field \"Optional\"). Reason: Streamline allocates its frame-generation buffers while it builds the "
+                  "proxy swapchain and frees them again immediately if DLSS-G is off at that moment, and the first NGX "
+                  "EvaluateFeature - the old and only call site - happens seconds after that."
+                : "The first slDLSSGSetOptions is the fully specified one from the NGX path, i.e. it arrives AFTER the "
+                  "swapchain has been built. This is the old order, kept for the A/B test."));
+        LogDlssg("  Both calls are logged and tell each other apart: \"[EARLY, before swapchain creation]\" and "
+                 "\"[FULL, with real resolutions]\". Between the two, DLSS-G is on without ever having been given a tag "
+                 "or a constant, so Streamline warns about missing common constants once per frame - expected, not an "
+                 "error, and folded up by the [BoR][SL-log] sink.");
+        LogDlssg(std::format("  A one-off \"FG swapchain buffers: RETAINED / RELEASED AGAIN\" line is written {} s after "
+                             "the last \"cloneFakeBuffers: ENTRY\" in Streamline's own log. RETAINED means the frame "
+                             "generation buffers survived the swapchain creation - that is the direct test of whether "
+                             "the ordering was the problem.", SwapchainVerdictDelayMs / 1000));
+
+        LogDlssg(std::format("[DLSSG] OptionsEveryFrame = {}. {}", settings.optionsEveryFrame ? "true" : "false",
+            settings.optionsEveryFrame
+                ? "slDLSSGSetOptions is re-sent for EVERY submitted frame once eOn was accepted. Reason (Addendum 20, "
+                  "disassembly of dlfgPresent.cpp): presentCommon zero-initialises its per-present options to mode = "
+                  "eOff and fills them via a frame-keyed lookup; a miss means no interpolation for that present - "
+                  "silently, with DLSSGStatus 0. Both working references send the options every frame. The repeats "
+                  "are counted as \"options\" in the periodic [BoR][NGX] line, not logged individually."
+                : "slDLSSGSetOptions goes out on change only - the pre-Addendum-20 behaviour, kept for the A/B test. "
+                  "Expected result: no frame is ever generated, without any error."));
+        LogDlssg(std::format("[DLSSG] PresentMarkers = {}. {}", settings.presentMarkers ? "true" : "false",
+            settings.presentMarkers
+                ? "ePresentStart goes out immediately before the original Present, ePresentEnd immediately after, "
+                  "then slReflexSleep - all with the frame's own token. The DLSS-G guide requires the pair with frame "
+                  "indices matching the common constants; sl.dlss_g reads sl.param.latency.markerPresentFrame."
+                : "No present markers - the pre-Addendum-20 behaviour, kept for the A/B test."));
+        LogDlssg(std::format("[DLSSG] RequestVramEstimate = {}. {}", settings.requestVramEstimate ? "true" : "false",
+            settings.requestVramEstimate
+                ? "slDLSSGSetOptions carries eRequestVRAMEstimate so the overlay can show the estimate."
+                : "No flags on slDLSSGSetOptions (neither working reference sets any). estimatedVRAMUsageInBytes "
+                  "stays 0 BY DESIGN and is not a failure signal - Addendum 20: the estimate is a display value."));
+
+        LogDlssg(std::format("[DLSSG] EnableReflex = {}. {}", settings.enableReflex ? "true" : "false",
+            settings.enableReflex
+                ? "Reflex options are applied once and slReflexSleep + the PCL markers run per frame, INDEPENDENT of "
+                  "the frame-generation switch (changed in Addendum 21: the old coupling meant the overlay's FG-off "
+                  "toggle silently took Reflex down with it). The exact placement and the deliberate gaps are logged "
+                  "on the first frame."
+                : "No slReflexSetOptions / slReflexSleep / slPCLSetMarker call is made at all. DLSS-G may then report "
+                  "eFailReflexNotDetectedAtRuntime."));
+        LogDlssg(std::format("[DLSSG] ReflexBoost = {}, ReflexFpsLimit = {}. Boost = eLowLatencyWithBoost instead of "
+                             "eLowLatency; the FPS limit caps the RENDERED rate via ReflexOptions::frameLimitUs "
+                             "(0 = off) and works independent of the Reflex mode. Both are runtime-tunable from the "
+                             "overlay.", settings.reflexBoost ? "true" : "false", settings.reflexFpsLimit));
+        LogDlssg(std::format("[DLSSG] FramesToGenerate = {} ({}x requested). The applied value is clamped to the "
+                             "numFramesToGenerateMax the driver reports (unknown until the first slDLSSGGetState; "
+                             "1, i.e. 2x, until then). FullscreenMenuDetection = {}, ShowOnlyInterpolatedFrame = {}, "
+                             "RetainResourcesWhenOff = {}.",
+            settings.framesToGenerate, settings.framesToGenerate + 1,
+            settings.fullscreenMenuDetection ? "true" : "false",
+            settings.showOnlyInterpolatedFrame ? "true" : "false",
+            settings.retainResourcesWhenOff ? "true" : "false"));
+
+        LogDlssg(std::format("[DLSSG] TagHudLess = {}. Streamline registers FOUR required tags for kFeatureDLSS_G "
+                             "(Depth, MotionVectors, HUDLessColor, UIColorAndAlpha); only the first two were ever "
+                             "supplied, which is the reason DLSS-G accepted eOn but never presented a generated frame. {}",
+            settings.tagHudLess ? "true" : "false",
+            settings.tagHudLess
+                ? "The NGX \"Output\" resource - the finished upscaled image before the UI is composed onto it - is "
+                  "now tagged as kBufferTypeHUDLessColor. UIColorAndAlpha and Backbuffer go out with resource = "
+                  "nullptr, the explicit \"not provided\"."
+                : "The HUDLessColor tag is OFF - this is the pre-fix behaviour, kept for the A/B test."));
+        LogDlssg(std::format("[DLSSG] HudLessAfterEvaluate = {}. {}", settings.hudLessAfterEvaluate ? "true" : "false",
+            settings.hudLessAfterEvaluate
+                ? "The HUDLessColor tag is set AFTER the original NVSDK_NGX_D3D12_EvaluateFeature, in a second "
+                  "slSetTagForFrame with the SAME frame token. Reason: before that call the Output resource still "
+                  "holds the previous frame's image and the upscaler is about to overwrite it, which is exactly what "
+                  "the eValidUntilPresent life-cycle promises will NOT happen. Depth and MotionVectors stay in the "
+                  "first call - they are inputs and have to be tagged before the pass that reads them."
+                : "The HUDLessColor tag is bundled into the pre-evaluate call, the way the NativeDLSSG proxy did it. "
+                  "One call, but the tagged content is one frame stale at tag time."));
+
+        LogDlssg(std::format("[DLSSG] StatePollSeconds = {}. slDLSSGGetState is CALLED every {} ms, from the game's own "
+                             "render thread inside the NGX EvaluateFeature detour, and the samples are summed up into a "
+                             "line every {} ms. Every line is written for the first {} s, after that only when the "
+                             "status bits or the presented-frame count change.",
+            settings.statePollSeconds, StateSampleIntervalMs, ReportIntervalMs, settings.statePollSeconds));
+        LogDlssg("  The query deliberately does NOT run on a timer thread of its own: sl_dlss_g.h requires it on the "
+                 "present thread, and numFramesActuallyPresented counts \"since the last slDLSSGGetState call\", so a "
+                 "second reader anywhere would consume the very frames the first one is trying to count. The thread ids "
+                 "involved are logged once on the first query.");
+        LogDlssg("  Alongside every state line a \"real rendered frames/s\" line is written. That number is counted by us "
+                 "in the NGX detour and owes nothing to Streamline: it is how many frames the game REALLY renders per "
+                 "second. Hold your FPS overlay next to it - roughly double means frame generation is working, equal "
+                 "means it is not.");
+        LogDlssg(std::format("A one-off \"FG VERDICT:\" line is written {} s after DLSS-G was switched on.",
+            VerdictDelayMs / 1000));
+    }
+
+    bool Armed()
+    {
+        return armed.load(std::memory_order_acquire);
+    }
+
+    void OnStreamlineDeviceSet() noexcept
+    {
+        try {
+            EarlyReflexOff();
+        }
+        catch (...) {
+            LogDlssg("the EARLY slReflexSetOptions(eOff) raised a C++ exception - skipped. The per-frame Reflex "
+                     "path is unaffected.");
+        }
+
+        try {
+            EnableEarly();
+        }
+        catch (...) {
+            // Deliberately not DisableSl(): the early call is an ordering experiment, not a
+            // part of the per-frame chain, and it must not be able to take that chain down.
+            LogDlssg("the EARLY slDLSSGSetOptions raised a C++ exception - skipped. The per-frame pipeline and the "
+                     "later, fully specified call are unaffected.");
+        }
+    }
+
+    void OnStreamlineLogLine(std::string_view message) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        if (message.empty()) return;
+
+        try {
+            ObserveSlLine(message);
+        }
+        catch (...) {
+        }
+    }
+
+    void OnEvaluateFeature(void* commandList, const void* ngxParameters) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        if (!ngxParameters) return;
+
+        try {
+            Process(commandList, static_cast<const NVSDK_NGX_Parameter*>(ngxParameters));
+        }
+        catch (...) {
+            DisableSl("the per-frame work raised a C++ exception");
+        }
+    }
+
+    void OnEvaluateFeatureDone() noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+
+        try {
+            ProcessAfterEvaluate();
+        }
+        catch (...) {
+            DisableSl("the post-evaluate HUDLessColor tag raised a C++ exception");
+        }
+    }
+
+    void OnPresent() noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        if (!submitFromPresent.load(std::memory_order_relaxed)) return;
+
+        try {
+            SubmitFromPresent();
+        }
+        catch (...) {
+            DisableSl("the present-path submission raised a C++ exception");
+        }
+    }
+
+    void OnPresentCompleted() noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+
+        // Only ever non-null when SubmitFromPresent sent ePresentStart for this present.
+        sl::FrameToken* token = pendingPresentToken.exchange(nullptr, std::memory_order_acq_rel);
+        if (!token) return;
+        if (slDisabled.load(std::memory_order_relaxed)) return;
+
+        try {
+            if (Sl.PclSetMarker) Sl.PclSetMarker(sl::PCLMarker::ePresentEnd, *token);
+            // The sleep sits AFTER the present, where OptiScaler's working backend calls
+            // it. ReflexBeginFrame skips its old pre-submission sleep while the present
+            // markers are on, so there is exactly one slReflexSleep per frame either way.
+            if (Sl.ReflexSleep)  Sl.ReflexSleep(*token);
+        }
+        catch (...) {
+            DisableSl("the post-present marker/sleep raised a C++ exception");
+        }
+    }
+
+    Status GetStatus()
+    {
+        Status status{};
+        status.armed             = armed.load(std::memory_order_relaxed);
+        status.frameGenerationOn = frameGenerationRequested.load(std::memory_order_relaxed);
+        status.slDisabled        = slDisabled.load(std::memory_order_relaxed);
+        status.optionsAccepted   = dlssgOnAccepted.load(std::memory_order_relaxed);
+
+        // A copy, not a move: the two-second reporter owns the counters in there and resets
+        // them when it takes its own snapshot. Reading them here must leave that untouched.
+        StateSnapshot snap{};
+        {
+            std::scoped_lock lock(stateMutex);
+            snap = sharedState;
+        }
+
+        status.everQueried         = snap.everQueried;
+        status.framesPresented     = snap.presentedLast;
+        status.framesPresentedPeak = snap.presentedPeak;
+        status.vramBytes           = snap.vramBytes;
+        status.statusText          = snap.everQueried
+            ? DescribeDlssgStatus(static_cast<sl::DLSSGStatus>(snap.statusBits))
+            : std::string("slDLSSGGetState has not answered yet");
+
+        status.reflexOn             = reflexRequested.load(std::memory_order_relaxed);
+        status.reflexBoost          = reflexBoostRequested.load(std::memory_order_relaxed);
+        const uint32_t limitUs      = reflexFrameLimitUs.load(std::memory_order_relaxed);
+        status.reflexFpsLimit       = limitUs == 0 ? 0 : static_cast<int>(1000000u / limitUs);
+        status.framesToGenerate     = framesToGenerateRequested.load(std::memory_order_relaxed);
+        status.generateMax          = snap.everQueried ? snap.generateMax : 0;
+        status.dynamicMfgSupported  = snap.dynamicMfg;
+        status.menuDetection        = menuDetectionRequested.load(std::memory_order_relaxed);
+        status.showOnlyInterpolated = showOnlyInterpolatedRequested.load(std::memory_order_relaxed);
+        status.skipReset            = skipResetRequested.load(std::memory_order_relaxed);
+        status.uiRecomposition      = uiRecompositionRequested.load(std::memory_order_relaxed);
+        status.mvDilated            = mvDilatedMode.load(std::memory_order_relaxed);
+        status.mvJittered           = mvJitteredRequested.load(std::memory_order_relaxed);
+
+        return status;
+    }
+
+    void SetFrameGeneration(bool enabled) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed))
+            return;
+
+        const bool previous = frameGenerationRequested.exchange(enabled, std::memory_order_relaxed);
+        if (previous == enabled)
+            return;
+
+        // Nothing is called into Streamline from here. The per-frame options path runs on the
+        // render thread inside the NGX detour, notices that the mode no longer matches what it
+        // last applied, and sends eOn or eOff there - on the thread that owns that call.
+        LogDlssg(std::format("the overlay switched frame generation {}. The next NGX evaluate call applies it.",
+            enabled ? "ON" : "OFF"));
+    }
+
+    // The remaining overlay knobs. Same contract as SetFrameGeneration: only an atomic is
+    // written here, and the per-frame path notices the change and makes the Streamline call
+    // on the thread that owns it (ApplyReflexOptions / ApplyOptions).
+
+    void SetReflex(bool enabled) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        const bool previous = reflexRequested.exchange(enabled, std::memory_order_relaxed);
+        if (previous == enabled) return;
+        LogDlssg(std::format("the overlay switched Reflex {}. The next frame {}.",
+            enabled ? "ON" : "OFF",
+            enabled ? "applies eLowLatency (or boost) and resumes slReflexSleep + the PCL markers"
+                    : "sends slReflexSetOptions(eOff) and stops slReflexSleep + the PCL markers. NOTE: "
+                      "DLSS-G requires Reflex; with frame generation on it will report "
+                      "eFailReflexNotDetectedAtRuntime and stop interpolating"));
+    }
+
+    void SetReflexBoost(bool enabled) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        const bool previous = reflexBoostRequested.exchange(enabled, std::memory_order_relaxed);
+        if (previous == enabled) return;
+        LogDlssg(std::format("the overlay switched Reflex boost {}.", enabled ? "ON" : "OFF"));
+    }
+
+    void SetReflexFpsLimit(int fps) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        const uint32_t limitUs = fps > 0 ? 1000000u / static_cast<uint32_t>(std::clamp(fps, 1, 500)) : 0u;
+        const uint32_t previous = reflexFrameLimitUs.exchange(limitUs, std::memory_order_relaxed);
+        if (previous == limitUs) return;
+        LogDlssg(limitUs == 0
+            ? std::string("the overlay removed the Reflex FPS limit.")
+            : std::format("the overlay set the Reflex FPS limit to {} fps ({} us) - this caps the RENDERED rate; "
+                          "with 2x frame generation the presented rate is twice this.", fps, limitUs));
+    }
+
+    void SetFramesToGenerate(int frames) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        const uint32_t wanted = static_cast<uint32_t>(std::clamp(frames, 1, 5));
+        const uint32_t previous = framesToGenerateRequested.exchange(wanted, std::memory_order_relaxed);
+        if (previous == wanted) return;
+        LogDlssg(std::format("the overlay set FramesToGenerate to {} ({}x). Applied clamped to the driver's "
+                             "numFramesToGenerateMax ({}) on the next options call.",
+            wanted, wanted + 1, generateMaxSeen.load(std::memory_order_relaxed)));
+    }
+
+    void SetFullscreenMenuDetection(bool enabled) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        const bool previous = menuDetectionRequested.exchange(enabled, std::memory_order_relaxed);
+        if (previous == enabled) return;
+        LogDlssg(std::format("the overlay switched eEnableFullscreenMenuDetection {}.", enabled ? "ON" : "OFF"));
+    }
+
+    void SetShowOnlyInterpolatedFrame(bool enabled) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        const bool previous = showOnlyInterpolatedRequested.exchange(enabled, std::memory_order_relaxed);
+        if (previous == enabled) return;
+        LogDlssg(std::format("the overlay switched eShowOnlyInterpolatedFrame {} - every presented frame is {} a "
+                             "generated one.", enabled ? "ON" : "OFF", enabled ? "now" : "no longer"));
+    }
+
+    void SetSkipReset(bool enabled) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        const bool previous = skipResetRequested.exchange(enabled, std::memory_order_relaxed);
+        if (previous == enabled) return;
+        LogDlssg(std::format("the overlay switched SkipReset {} - the game's NGX reset flag is {} forwarded to "
+                             "the common constants.", enabled ? "ON" : "OFF", enabled ? "NO LONGER" : "again"));
+    }
+
+    void SetUiRecomposition(bool enabled) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        const bool previous = uiRecompositionRequested.exchange(enabled, std::memory_order_relaxed);
+        if (previous == enabled) return;
+        LogDlssg(std::format("the overlay switched enableUserInterfaceRecomposition {}. Applied with the next "
+                             "options call; DLSS-G {} to reconstruct the UI region itself (our UIColorAndAlpha "
+                             "tag is a null resource).", enabled ? "ON" : "OFF",
+            enabled ? "is asked" : "is no longer asked"));
+    }
+
+    void SetMotionVectorsDilated(int mode) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        const int wanted = std::clamp(mode, -1, 1);
+        const int previous = mvDilatedMode.exchange(wanted, std::memory_order_relaxed);
+        if (previous == wanted) return;
+        LogDlssg(std::format("the overlay set motionVectorsDilated to {} - applied with the next frame's constants.",
+            wanted < 0 ? "AUTO (from the MV resolution)" : wanted == 1 ? "forced ON" : "forced OFF"));
+    }
+
+    void SetMotionVectorsJittered(bool enabled) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        const bool previous = mvJitteredRequested.exchange(enabled, std::memory_order_relaxed);
+        if (previous == enabled) return;
+        LogDlssg(std::format("the overlay switched motionVectorsJittered {} - the MVs are {} declared to carry "
+                             "the TAA jitter.", enabled ? "ON" : "OFF", enabled ? "now" : "no longer"));
+    }
+}

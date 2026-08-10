@@ -1,0 +1,3490 @@
+#include "stdafx.h"
+#include "camera.h"
+#include "config.h"
+#include "focus.h"
+#include "overlay.h"
+#include "screen.h"
+
+#include <cmath>
+#include <cstring>
+#include <limits>
+
+#include "SDK/BeastOfReincarnation_classes.hpp"
+#include "SDK/CommonUI_classes.hpp"
+#include "SDK/FXC_ACT_Bloom_RingRadialBlur_01_classes.hpp"
+#include "SDK/FXC_ACT_PLY001_InConcentration_01_classes.hpp"
+#include "SDK/UMG_classes.hpp"
+#include "SDK/WBP_BossHealthGauge_classes.hpp"
+
+namespace Camera
+{
+    namespace
+    {
+        constexpr float MinFOV = 30.0f;
+        constexpr float MaxFOV = 170.0f;
+        constexpr float MinCameraDistance = 50.0f;
+        constexpr float MaxCameraDistance = 5000.0f;
+        constexpr float MinPositionOffset = -10.0f;
+        constexpr float MaxPositionOffset = 10.0f;
+        constexpr float FreezeTimeDilation = 0.0001f;
+        constexpr int FreezeSlomoPriority = (std::numeric_limits<int>::max)();
+        constexpr ULONGLONG CameraSearchIntervalMs = 1000;
+        constexpr ULONGLONG EffectSearchIntervalMs = 1000;
+        constexpr ULONGLONG CombatLingerMs = 1500;
+        constexpr ULONGLONG ObstructedLingerMs = 500;
+        // GetTickCount64 advances in ~15.6 ms steps; an 8 ms threshold accepts
+        // every step and still caps polling at the timer resolution.
+        constexpr ULONGLONG InputPollIntervalMs = 8;
+
+        struct Settings
+        {
+            float FOVOffset = 0.0f;
+            float DistanceOffset = 0.0f;
+            float HorizontalOffset = 0.0f;
+            float VerticalOffset = 0.0f;
+        };
+
+        Settings RuntimeSettings{};
+        Settings InitialSettings{};
+        Settings CombatSettings{};
+        Settings InitialCombatSettings{};
+        Settings VehicleSettings{};
+        Settings InitialVehicleSettings{};
+        Settings ObstructedSettings{};
+        Settings InitialObstructedSettings{};
+        Settings KuAttackSettings{};
+        Settings InitialKuAttackSettings{};
+        Settings FinisherSettings{};
+        Settings InitialFinisherSettings{};
+        bool CombatUseGameplayValues = true;
+        bool InitialCombatUseGameplayValues = true;
+        bool VehicleUseGameplayValues = true;
+        bool InitialVehicleUseGameplayValues = true;
+        bool ObstructedUseGameplayValues = true;
+        bool InitialObstructedUseGameplayValues = true;
+        bool KuAttackUseGameplayValues = true;
+        bool InitialKuAttackUseGameplayValues = true;
+        bool FinisherUseGameplayValues = true;
+        bool InitialFinisherUseGameplayValues = true;
+
+        // Effective settings eased between the player-camera profiles.
+        Settings BlendedSettings{};
+        bool BlendInitialized = false;
+        bool BlendPaceObstructed = false;
+
+        enum class CameraProfile
+        {
+            None,
+            Gameplay,
+            Combat,
+            Vehicle,
+            Obstructed,
+            KuAttack,
+            Finisher,
+            Unmodified,
+        };
+
+        CameraProfile LastCameraProfile = CameraProfile::None;
+
+        SDK::AAibouPlayer* ActivePlayer = nullptr;
+        SDK::UAibouPlayerCameraComponent* PlayerCamera = nullptr;
+        SDK::APlayerCameraManager* PlayerCameraManager = nullptr;
+        SDK::UCameraModifier* CameraModifier = nullptr;
+        SDK::UAibouBattleStateSubsystem* BattleStateSubsystem = nullptr;
+        SDK::UWorld* BattleStateWorld = nullptr;
+        ULONGLONG LastInCombatTick = 0;
+        bool PlayerInVehicleInterior = false;
+        ULONGLONG LastObstructedTick = 0;
+        // The player profile that would apply without the obstruction override;
+        // the obstruction probe measures against its distance offset so the
+        // profile cannot oscillate with its own (usually shorter) offset.
+        const Settings* UnderlyingPlayerSettings = nullptr;
+        int ActivePlayerIndex = -1;
+        int PlayerCameraIndex = -1;
+        int PlayerCameraManagerIndex = -1;
+        int CameraModifierIndex = -1;
+        int BattleStateSubsystemIndex = -1;
+        ULONGLONG LastCameraSearch = 0;
+        ULONGLONG LastInputPoll = 0;
+        bool Initialized = false;
+        bool ModifierEventSeen = false;
+        bool ModifierCreationFailed = false;
+        SDK::AActor* LatchedFinisherCamera = nullptr;
+        int LatchedFinisherCameraIndex = -1;
+        bool IsLatchedFinisherCamera = false;
+
+        SafetyHookInline ProcessEventHook{};
+        SDK::UFunction* BlueprintModifyCameraFunction = nullptr;
+
+        bool F5WasDown = false;
+        bool F11WasDown = false;
+        bool F12WasDown = false;
+        bool F6WasDown = false;
+        bool F7WasDown = false;
+        bool F8WasDown = false;
+        bool F9WasDown = false;
+        bool F10WasDown = false;
+        bool Numpad2WasDown = false;
+        bool Numpad4WasDown = false;
+        bool Numpad6WasDown = false;
+        bool Numpad8WasDown = false;
+        bool ArrowLeftWasDown = false;
+        bool ArrowRightWasDown = false;
+        bool ArrowUpWasDown = false;
+        bool ArrowDownWasDown = false;
+        bool TimeFreezeActive = false;
+        // Overlay requests, set on the render thread and drained in Tick.
+        std::atomic<bool> OverlaySaveRequested{false};
+        std::atomic<bool> OverlayReloadRequested{false};
+        bool LastOverlayWantFreeze = false;
+        SDK::UWorld* FrozenWorld = nullptr;
+        SDK::UAibouSlomoSubsystem* FreezeSlomoSubsystem = nullptr;
+        int FreezeSlomoSubsystemIndex = -1;
+        SDK::FAibouSlomoHandle FreezeSlomoHandle{};
+        // The blur effects and enemy gauge widgets are matched by FName in
+        // HookedProcessEvent. Unresolved names stay None and can never equal a
+        // real UFunction or UClass name.
+        SDK::FName KuRadialBlurClassName{};
+        SDK::FName KuRadialBlurStartName{};
+        SDK::FName FinisherBlurClassName{};
+        SDK::FName FinisherBlurStartName{};
+        SDK::FName WidgetConstructName{};
+        SDK::FName HealthWidgetClassName{};
+        SDK::FName HealthUpdateEventName{};
+        SDK::FName BuddyHealthGaugeClassName{};
+        SDK::FName EnemyHealthGaugeClassName{};
+        SDK::FName BossHealthGaugeClassName{};
+        SDK::FName StaggerWidgetClassName{};
+        SDK::FName StaggerUpdateEventName{};
+        SDK::FName ConversationItemClassName{};
+        SDK::FName ConversationContainerClassName{};
+        SDK::FName DialogueWidgetClassName{};
+        SDK::FName TelopStartEventName{};
+        SDK::FName DialoguePlayEventName{};
+        SDK::FName RichTextStyleRowStructName{};
+        SDK::FName FillrateParamName{};
+        SDK::FName DiffFillrateParamName{};
+        SDK::FName DiffGaugeBodyColorParamName{};
+        SDK::FName GaugeBodyColorParamName{};
+        SDK::FName NoiseBaseColorParamName{};
+        SDK::FName NoiseSecondaryColorParamName{};
+        SDK::FName PredictionRatioParamName{};
+
+        // Swapped gauge instances, tracked so the game's damage prediction
+        // (PredictionRatio, unknown to the donor graph) can be rendered as a
+        // full-height bright preview segment through the donor's diff layer.
+        struct SwappedGaugeEntry
+        {
+            SDK::UMaterialInstanceDynamic* Material = nullptr;
+            int Index = -1;
+            float LastPrediction = 0.0f;
+            float GameFillrate = -1.0f;
+            bool PreviewActive = false;
+            SDK::FLinearColor DiffColor{};
+        };
+        SwappedGaugeEntry SwappedGauges[16]{};
+        int SwappedGaugeCount = 0;
+
+        // The resolution-safe donor material captured from Ku's health gauge;
+        // enemy and boss gauges are re-based onto it above 2560x1440.
+        SDK::UMaterialInterface* GaugeDonorMaterial = nullptr;
+        int GaugeDonorMaterialIndex = -1;
+        bool EffectNamesResolved = false;
+        ULONGLONG LastEffectNameResolve = 0;
+
+        // StaticClass() caches only on success: a class that stops resolving
+        // (say, renamed by a game patch) would re-scan the whole object array -
+        // materializing a string per object compared - on every call. All
+        // per-frame lookups go through this cache instead, which retries a
+        // missing class at most once per second, so a lost class degrades the
+        // feature instead of freezing the game.
+        template <auto ResolveClass>
+        SDK::UClass* CachedClass()
+        {
+            static SDK::UClass* cached = nullptr;
+            static ULONGLONG lastAttempt = 0;
+            if (cached)
+                return cached;
+            const ULONGLONG now = GetTickCount64();
+            if (lastAttempt != 0 && now - lastAttempt < 1000)
+                return nullptr;
+            lastAttempt = now;
+            cached = ResolveClass();
+            return cached;
+        }
+
+        bool IsUsableObject(const SDK::UObject* object, int expectedIndex)
+        {
+            if (!object || expectedIndex < 0)
+                return false;
+
+            // The object array decides whether the pointer may be touched at
+            // all: a freed object's page can already be returned to the OS,
+            // so reading anything through a stale pointer access-violates
+            // (cutscene crash in the subtitle registry compaction).
+            if (SDK::UObject::GObjects->GetByIndex(expectedIndex) != object)
+                return false;
+
+            constexpr auto destroyedFlags = SDK::EObjectFlags::BeginDestroyed | SDK::EObjectFlags::FinishDestroyed;
+            return object->Class && !(object->Flags & destroyedFlags);
+        }
+
+        template <typename T>
+        bool IsUsableObjectOfClass(const T* object, int expectedIndex, const SDK::UClass* expectedClass)
+        {
+            return expectedClass
+                && IsUsableObject(object, expectedIndex)
+                && object->IsA(expectedClass);
+        }
+
+        bool IsUsableActivePlayer()
+        {
+            return IsUsableObjectOfClass(ActivePlayer, ActivePlayerIndex, CachedClass<&SDK::AAibouPlayer::StaticClass>());
+        }
+
+        bool IsUsablePlayerCamera()
+        {
+            return IsUsableObjectOfClass(
+                PlayerCamera,
+                PlayerCameraIndex,
+                CachedClass<&SDK::UAibouPlayerCameraComponent::StaticClass>()
+            );
+        }
+
+        bool IsUsableCameraManager()
+        {
+            return IsUsableObjectOfClass(
+                PlayerCameraManager,
+                PlayerCameraManagerIndex,
+                CachedClass<&SDK::APlayerCameraManager::StaticClass>()
+            );
+        }
+
+        bool IsUsableCameraModifier()
+        {
+            return IsUsableObjectOfClass(
+                CameraModifier,
+                CameraModifierIndex,
+                CachedClass<&SDK::UCameraModifier::StaticClass>()
+            );
+        }
+
+        void ResetActiveCamera()
+        {
+            ActivePlayer = nullptr;
+            PlayerCamera = nullptr;
+            PlayerCameraManager = nullptr;
+            CameraModifier = nullptr;
+            ActivePlayerIndex = -1;
+            PlayerCameraIndex = -1;
+            PlayerCameraManagerIndex = -1;
+            CameraModifierIndex = -1;
+            ModifierEventSeen = false;
+            ModifierCreationFailed = false;
+            LastCameraProfile = CameraProfile::None;
+        }
+
+        struct BlueprintModifyCameraParams
+        {
+            float DeltaTime = 0.0f;
+            std::uint8_t Pad_4[0x4]{};
+            SDK::FVector ViewLocation{};
+            SDK::FRotator ViewRotation{};
+            float FOV = 0.0f;
+            std::uint8_t Pad_3C[0x4]{};
+            SDK::FVector NewViewLocation{};
+            SDK::FRotator NewViewRotation{};
+            float NewFOV = 0.0f;
+            std::uint8_t Pad_74[0x4]{};
+        };
+        static_assert(sizeof(BlueprintModifyCameraParams) == 0x78);
+
+        void ResolveBattleStateSubsystem(SDK::UWorld* world)
+        {
+            // A subsystem from a previous world can stay "usable" until garbage
+            // collection runs, so the cached pointer is keyed to its world.
+            if (world == BattleStateWorld
+                && IsUsableObjectOfClass(
+                    BattleStateSubsystem,
+                    BattleStateSubsystemIndex,
+                    CachedClass<&SDK::UAibouBattleStateSubsystem::StaticClass>()
+                ))
+                return;
+
+            BattleStateSubsystem = nullptr;
+            BattleStateSubsystemIndex = -1;
+            BattleStateWorld = nullptr;
+            LastInCombatTick = 0;
+
+            auto* subsystemClass = CachedClass<&SDK::UAibouBattleStateSubsystem::StaticClass>();
+            auto* subsystem = subsystemClass
+                ? SDK::USubsystemBlueprintLibrary::GetWorldSubsystem(world, subsystemClass)
+                : nullptr;
+            if (!subsystem || !subsystem->IsA(subsystemClass))
+                return;
+
+            BattleStateSubsystem = static_cast<SDK::UAibouBattleStateSubsystem*>(subsystem);
+            BattleStateSubsystemIndex = BattleStateSubsystem->Index;
+            BattleStateWorld = world;
+            LOG_INFO("Combat Camera Adjustments: Found the battle state subsystem ({}).", BattleStateSubsystemIndex);
+        }
+
+        bool IsPlayerInCombat()
+        {
+            if (BattleStateWorld != SDK::UWorld::GetWorld()
+                || !IsUsableObjectOfClass(
+                    BattleStateSubsystem,
+                    BattleStateSubsystemIndex,
+                    CachedClass<&SDK::UAibouBattleStateSubsystem::StaticClass>()
+                )) {
+                LastInCombatTick = 0;
+                return false;
+            }
+
+            // Direct member read of the array that also drives the game's battle
+            // BGM and battle HUD. The buddy-only battle list is deliberately not
+            // considered; it tracks fights the player is not part of.
+            if (BattleStateSubsystem->EnemiesInBattleWithPlayer.Num() > 0) {
+                LastInCombatTick = GetTickCount64();
+                return true;
+            }
+
+            // Linger briefly after the last enemy disengages so aggro flicker
+            // does not bounce the camera profile back and forth.
+            return LastInCombatTick != 0
+                && GetTickCount64() - LastInCombatTick < CombatLingerMs;
+        }
+
+        bool IsCombatProfileConfigured()
+        {
+            return Config::AdjustCombatCamera && !CombatUseGameplayValues;
+        }
+
+        bool IsObstructedProfileConfigured()
+        {
+            return Config::AdjustObstructedCamera && !ObstructedUseGameplayValues;
+        }
+
+        bool IsCameraObstructedRecently()
+        {
+            return LastObstructedTick != 0
+                && GetTickCount64() - LastObstructedTick < ObstructedLingerMs;
+        }
+
+        const Settings* ActiveGameplaySettings()
+        {
+            return IsCombatProfileConfigured() && IsPlayerInCombat()
+                ? &CombatSettings
+                : &RuntimeSettings;
+        }
+
+        bool IsKuAttackTarget(const SDK::AActor* target)
+        {
+            const auto* buddyClass = CachedClass<&SDK::AAibouAIBuddy::StaticClass>();
+            return target
+                && target != ActivePlayer
+                && buddyClass
+                && target->IsA(buddyClass);
+        }
+
+        bool IsVehicleTarget(const SDK::AActor* target)
+        {
+            const auto* vehicleClass = CachedClass<&SDK::AAibouVehicle::StaticClass>();
+            return target
+                && vehicleClass
+                && target->IsA(vehicleClass);
+        }
+
+        bool IsFinisherAbilityActive()
+        {
+            if (!IsUsableActivePlayer() || !ActivePlayer->AbilitySystemComponent)
+                return false;
+
+            const auto* finishAttackClass = CachedClass<&SDK::UAibouPlayerAbilityFinishAttack::StaticClass>();
+            const auto* buddyFinishAttackClass = CachedClass<&SDK::UAibouPlayerAbilityBuddyFinishAttack::StaticClass>();
+            if (!finishAttackClass || !buddyFinishAttackClass)
+                return false;
+
+            for (const auto& spec : ActivePlayer->AbilitySystemComponent->ActivatableAbilities.Items) {
+                if (spec.ActiveCount == 0 || !spec.Ability || !spec.Ability->Class)
+                    continue;
+
+                if (spec.Ability->IsA(finishAttackClass)
+                    || spec.Ability->IsA(buddyFinishAttackClass))
+                    return true;
+            }
+
+            return false;
+        }
+
+        bool IsFinisherCameraTarget(const SDK::AActor* target)
+        {
+            const auto* cineCameraClass = CachedClass<&SDK::AAibouCineCameraActor::StaticClass>();
+            if (!target || !cineCameraClass || !target->IsA(cineCameraClass)) {
+                LatchedFinisherCamera = nullptr;
+                LatchedFinisherCameraIndex = -1;
+                IsLatchedFinisherCamera = false;
+                return false;
+            }
+
+            if (target != LatchedFinisherCamera || target->Index != LatchedFinisherCameraIndex) {
+                LatchedFinisherCamera = const_cast<SDK::AActor*>(target);
+                LatchedFinisherCameraIndex = target->Index;
+                IsLatchedFinisherCamera = false;
+            }
+
+            if (!IsLatchedFinisherCamera) {
+                const auto* cineCamera = static_cast<const SDK::AAibouCineCameraActor*>(target);
+                const auto* grappleClass = CachedClass<&SDK::AAibouGrappleLevelSequenceActor::StaticClass>();
+                const bool isGrappleSequence = cineCamera->OLSA
+                    && cineCamera->OLSA->Class
+                    && grappleClass
+                    && cineCamera->OLSA->IsA(grappleClass);
+
+                // Finisher killcams use an Aibou CineCamera owned by a Grapple
+                // Level Sequence while one of the player's finisher abilities is active.
+                // Latch the result for the remainder of the camera blend because the
+                // ability can end slightly before the CineCamera releases its view target.
+                IsLatchedFinisherCamera = isGrappleSequence && IsFinisherAbilityActive();
+            }
+
+            return IsLatchedFinisherCamera;
+        }
+
+        const Settings* SelectCameraSettings(const SDK::AActor* target)
+        {
+            CameraProfile profile = CameraProfile::Unmodified;
+            const Settings* settings = nullptr;
+            const bool isFinisherCamera = IsFinisherCameraTarget(target);
+
+            UnderlyingPlayerSettings = nullptr;
+            if (target == ActivePlayer) {
+                // The interior keeps the player as view target; its state flag
+                // is polled in Tick. Only a configured profile takes over so an
+                // inert one produces no transitions.
+                if (PlayerInVehicleInterior) {
+                    profile = CameraProfile::Vehicle;
+                    settings = &VehicleSettings;
+                }
+                else {
+                    if (IsCombatProfileConfigured() && IsPlayerInCombat()) {
+                        profile = CameraProfile::Combat;
+                        settings = &CombatSettings;
+                    }
+                    else {
+                        profile = CameraProfile::Gameplay;
+                        settings = &RuntimeSettings;
+                    }
+                    UnderlyingPlayerSettings = settings;
+
+                    // Camera collision (wall, pillar) overrides the profile; the
+                    // probe that feeds this state runs in ApplyModifierOutput.
+                    if (IsObstructedProfileConfigured() && IsCameraObstructedRecently()) {
+                        profile = CameraProfile::Obstructed;
+                        settings = &ObstructedSettings;
+                    }
+                }
+            }
+            else if (IsKuAttackTarget(target)) {
+                profile = CameraProfile::KuAttack;
+                if (Config::AdjustKuAttackCamera) {
+                    settings = KuAttackUseGameplayValues
+                        ? ActiveGameplaySettings()
+                        : &KuAttackSettings;
+                }
+            }
+            else if (IsVehicleTarget(target)) {
+                profile = CameraProfile::Vehicle;
+                const auto* vehicle = static_cast<const SDK::AAibouVehicle*>(target);
+                // The cockpit view is a tight interior framing; leave it alone.
+                if (Config::AdjustVehicleCamera && !vehicle->IsCockpitView) {
+                    settings = VehicleUseGameplayValues
+                        ? ActiveGameplaySettings()
+                        : &VehicleSettings;
+                }
+            }
+            else if (isFinisherCamera) {
+                profile = CameraProfile::Finisher;
+                if (Config::AdjustFinisherCamera) {
+                    settings = FinisherUseGameplayValues
+                        ? ActiveGameplaySettings()
+                        : &FinisherSettings;
+                }
+            }
+
+            if (profile != LastCameraProfile) {
+                LastCameraProfile = profile;
+                if (profile == CameraProfile::Gameplay) {
+                    LOG_INFO("Camera Adjustments: Activated gameplay camera profile.");
+                }
+                else if (profile == CameraProfile::Combat) {
+                    LOG_INFO("Camera Adjustments: Activated combat camera profile.");
+                }
+                else if (profile == CameraProfile::Vehicle) {
+                    LOG_INFO("Camera Adjustments: Activated vehicle camera profile.");
+                }
+                else if (profile == CameraProfile::Obstructed) {
+                    LOG_INFO("Camera Adjustments: Activated obstructed camera profile.");
+                }
+                else if (profile == CameraProfile::KuAttack) {
+                    LOG_INFO(
+                        "Camera Adjustments: Activated Ku attack profile for {} ({}).",
+                        target->GetName(),
+                        target->Class->GetName()
+                    );
+                }
+                else if (profile == CameraProfile::Finisher) {
+                    const auto* cineCamera = static_cast<const SDK::AAibouCineCameraActor*>(target);
+                    LOG_INFO(
+                        "Camera Adjustments: Activated finisher profile for {} ({}) with sequence {} ({}).",
+                        target->GetName(),
+                        target->Class->GetName(),
+                        cineCamera->OLSA ? cineCamera->OLSA->GetName() : "None",
+                        cineCamera->OLSA && cineCamera->OLSA->Class
+                            ? cineCamera->OLSA->Class->GetName()
+                            : "None"
+                    );
+                }
+                else if (target
+                    && CachedClass<&SDK::AAibouCineCameraActor::StaticClass>()
+                    && target->IsA(CachedClass<&SDK::AAibouCineCameraActor::StaticClass>())) {
+                    const auto* cineCamera = static_cast<const SDK::AAibouCineCameraActor*>(target);
+                    LOG_INFO(
+                        "Camera Adjustments: Leaving CineCamera target {} ({}) with sequence {} ({}) unmodified; finisher ability active: {}.",
+                        target->GetName(),
+                        target->Class->GetName(),
+                        cineCamera->OLSA ? cineCamera->OLSA->GetName() : "None",
+                        cineCamera->OLSA && cineCamera->OLSA->Class
+                            ? cineCamera->OLSA->Class->GetName()
+                            : "None",
+                        IsFinisherAbilityActive()
+                    );
+                }
+                else if (target) {
+                    LOG_INFO(
+                        "Camera Adjustments: Leaving non-combat cinematic target {} ({}) unmodified.",
+                        target->GetName(),
+                        target->Class->GetName()
+                    );
+                }
+            }
+
+            return settings;
+        }
+
+        bool SettingsDiffer(const Settings& left, const Settings& right)
+        {
+            return left.FOVOffset != right.FOVOffset
+                || left.DistanceOffset != right.DistanceOffset
+                || left.HorizontalOffset != right.HorizontalOffset
+                || left.VerticalOffset != right.VerticalOffset;
+        }
+
+        void BlendSettingsTowards(Settings& current, const Settings& target, float deltaTime, float transitionTime)
+        {
+            if (transitionTime <= 0.0f) {
+                current = target;
+                return;
+            }
+            // Negated comparison so a NaN delta cannot poison the blend state.
+            if (!(deltaTime > 0.0f))
+                return;
+
+            // Exponential ease reaching ~98% of the way within transitionTime,
+            // independent of frame rate. Snap each field once it is close so the
+            // values return to exact rest (the distance guard tests == 0).
+            const float alpha = 1.0f - std::exp(-deltaTime * (4.0f / transitionTime));
+            const auto blend = [alpha](float& value, float targetValue, float snapThreshold) {
+                value += (targetValue - value) * alpha;
+                if (std::abs(targetValue - value) < snapThreshold)
+                    value = targetValue;
+            };
+            blend(current.FOVOffset, target.FOVOffset, 0.01f);
+            blend(current.DistanceOffset, target.DistanceOffset, 0.1f);
+            blend(current.HorizontalOffset, target.HorizontalOffset, 0.0005f);
+            blend(current.VerticalOffset, target.VerticalOffset, 0.0005f);
+        }
+
+        bool TraceCameraOffset(
+            const SDK::FVector& viewLocation,
+            const SDK::FVector& forward,
+            float distanceOffset,
+            SDK::USpringArmComponent* springArm,
+            SDK::AActor* viewTarget,
+            SDK::FVector* blockedLocation)
+        {
+            auto* world = SDK::UWorld::GetWorld();
+            if (!world)
+                return false;
+
+            const SDK::FVector desiredLocation = viewLocation
+                - (forward * static_cast<double>(distanceOffset));
+
+            SDK::AActor* ignoredActors[2]{ActivePlayer, viewTarget};
+            const int ignoredActorCount = viewTarget && viewTarget != ActivePlayer ? 2 : 1;
+            const SDK::TArray<SDK::AActor*> actorsToIgnore(
+                ignoredActors,
+                ignoredActorCount,
+                ignoredActorCount
+            );
+
+            SDK::FHitResult hit{};
+            const auto traceChannel = springArm->ProbeChannel == SDK::ECollisionChannel::ECC_Visibility
+                ? SDK::ETraceTypeQuery::TraceTypeQuery1
+                : SDK::ETraceTypeQuery::TraceTypeQuery2;
+            const bool blocked = SDK::UKismetSystemLibrary::SphereTraceSingle(
+                world,
+                viewLocation,
+                desiredLocation,
+                springArm->ProbeSize,
+                traceChannel,
+                false,
+                actorsToIgnore,
+                SDK::EDrawDebugTrace::None,
+                &hit,
+                true,
+                {},
+                {},
+                0.0f
+            );
+
+            if (blocked && blockedLocation)
+                *blockedLocation = static_cast<SDK::FVector>(hit.Location);
+            return blocked;
+        }
+
+
+        void ApplyModifierOutput(BlueprintModifyCameraParams& params)
+        {
+            // The base modifier has no Blueprint implementation. Supply an explicit
+            // identity result first so non-gameplay cameras always pass through.
+            params.NewViewLocation = params.ViewLocation;
+            params.NewViewRotation = params.ViewRotation;
+            params.NewFOV = params.FOV;
+
+            if (!Config::AdjustCamera) {
+                BlendInitialized = false;
+                return;
+            }
+
+            if (!IsUsableActivePlayer() || !IsUsablePlayerCamera() || !IsUsableCameraManager()) {
+                BlendInitialized = false;
+                return;
+            }
+
+            const auto* settings = SelectCameraSettings(PlayerCameraManager->ViewTarget.Target);
+            if (!settings) {
+                BlendInitialized = false;
+                return;
+            }
+
+            // The ease follows the settings SOURCE, not the profile: Ku and
+            // finisher cameras that inherit the gameplay values keep blending
+            // through the cut, so a fight ending mid-killcam eases instead of
+            // popping on handback. Profiles with their own explicit values (and
+            // cutscene passthrough) reset the ease and apply instantly.
+            const bool blendableSource = settings == &RuntimeSettings
+                || settings == &CombatSettings
+                || settings == &ObstructedSettings;
+            if (blendableSource && (IsCombatProfileConfigured() || IsObstructedProfileConfigured())) {
+                // Snapping while frozen keeps hotkey tuning responsive: the
+                // blend clock is the dilated DeltaTime, which stalls at the
+                // freeze's 0.0001x rate.
+                if (!BlendInitialized || TimeFreezeActive) {
+                    BlendedSettings = *settings;
+                    BlendInitialized = true;
+                }
+                else {
+                    // Transitions in and out of the obstructed values run at
+                    // their own pace until the ease has converged.
+                    if (settings == &ObstructedSettings)
+                        BlendPaceObstructed = true;
+                    else if (!SettingsDiffer(BlendedSettings, *settings))
+                        BlendPaceObstructed = false;
+                    const float transitionTime = BlendPaceObstructed
+                        ? Config::ObstructedTransitionTime.Get()
+                        : Config::CombatTransitionTime.Get();
+                    BlendSettingsTowards(BlendedSettings, *settings, params.DeltaTime, transitionTime);
+                }
+                settings = &BlendedSettings;
+            }
+            else {
+                // Also covers the unconfigured case: hotkey edits stay instant
+                // when no separate combat values exist.
+                BlendInitialized = false;
+                BlendPaceObstructed = false;
+            }
+
+            if (!ModifierEventSeen) {
+                ModifierEventSeen = true;
+                LOG_INFO("Camera Adjustments: Native camera modifier is active.");
+            }
+
+            constexpr double DegreesToRadians = 3.14159265358979323846 / 180.0;
+            const double pitch = params.ViewRotation.Pitch * DegreesToRadians;
+            const double yaw = params.ViewRotation.Yaw * DegreesToRadians;
+            const double cosPitch = std::cos(pitch);
+            const double sinPitch = std::sin(pitch);
+            const double cosYaw = std::cos(yaw);
+            const double sinYaw = std::sin(yaw);
+
+            const SDK::FVector forward{cosPitch * cosYaw, cosPitch * sinYaw, sinPitch};
+            const SDK::FVector right{-sinYaw, cosYaw, 0.0};
+            const SDK::FVector up{-sinPitch * cosYaw, -sinPitch * sinYaw, cosPitch};
+
+            auto* springArm = static_cast<SDK::USpringArmComponent*>(nullptr);
+            float baseDistance = 300.0f;
+            if ((LastCameraProfile == CameraProfile::Gameplay
+                    || LastCameraProfile == CameraProfile::Combat
+                    || LastCameraProfile == CameraProfile::Obstructed)
+                && PlayerCamera->CameraBoom) {
+                springArm = PlayerCamera->CameraBoom;
+                baseDistance = springArm->TargetArmLength;
+            }
+            else if (const auto* target = PlayerCameraManager->ViewTarget.Target;
+                target && target->IsA(CachedClass<&SDK::AAibouAIBuddy::StaticClass>())) {
+                const auto* buddy = static_cast<const SDK::AAibouAIBuddy*>(target);
+                if (buddy->BuddyCamera && buddy->BuddyCamera->CameraBoom) {
+                    springArm = buddy->BuddyCamera->CameraBoom;
+                    baseDistance = springArm->TargetArmLength;
+                }
+            }
+            else if (const auto* vehicleTarget = PlayerCameraManager->ViewTarget.Target;
+                vehicleTarget && vehicleTarget->IsA(CachedClass<&SDK::AAibouVehicle::StaticClass>())) {
+                const auto* vehicle = static_cast<const SDK::AAibouVehicle*>(vehicleTarget);
+                if (vehicle->VehicleCamera && vehicle->VehicleCamera->CameraBoom) {
+                    springArm = vehicle->VehicleCamera->CameraBoom;
+                    baseDistance = springArm->TargetArmLength;
+                }
+            }
+            else if (LastCameraProfile == CameraProfile::Vehicle && PlayerCamera->CameraBoom) {
+                // Interior: the player camera keeps rendering the view.
+                springArm = PlayerCamera->CameraBoom;
+                baseDistance = springArm->TargetArmLength;
+            }
+
+            // The arm's collision state and the probe trace feed both the
+            // obstruction detection and the offset application below; evaluate
+            // them once per frame.
+            bool armCollisionFixedKnown = false;
+            bool armCollisionFixedValue = false;
+            const auto armCollisionFixed = [&]() {
+                if (!armCollisionFixedKnown) {
+                    armCollisionFixedKnown = true;
+                    // The game's Spring Arm found an obstruction on its own
+                    // segment; extending behind it would push through the wall.
+                    armCollisionFixedValue = springArm->IsCollisionFixApplied();
+                }
+                return armCollisionFixedValue;
+            };
+            float probedOffset = -1.0f;
+            bool probedBlocked = false;
+            SDK::FVector probedBlockedLocation{};
+
+            // Obstruction probe for the obstructed profile. It measures the
+            // game's own arm plus the UNDERLYING profile's desired offset, never
+            // the currently applied one - probing the applied offset would make
+            // the profile release itself and oscillate against the wall.
+            if (IsObstructedProfileConfigured()
+                && UnderlyingPlayerSettings
+                && (LastCameraProfile == CameraProfile::Gameplay
+                    || LastCameraProfile == CameraProfile::Combat
+                    || LastCameraProfile == CameraProfile::Obstructed)
+                && springArm
+                && springArm->bDoCollisionTest) {
+                bool obstructedNow = armCollisionFixed();
+                if (!obstructedNow && UnderlyingPlayerSettings->DistanceOffset != 0.0f) {
+                    const float desiredOffset = std::clamp(
+                        baseDistance + UnderlyingPlayerSettings->DistanceOffset,
+                        MinCameraDistance,
+                        MaxCameraDistance
+                    ) - baseDistance;
+                    if (desiredOffset > 0.0f) {
+                        probedOffset = desiredOffset;
+                        probedBlocked = TraceCameraOffset(
+                            params.ViewLocation,
+                            forward,
+                            desiredOffset,
+                            springArm,
+                            PlayerCameraManager->ViewTarget.Target,
+                            &probedBlockedLocation
+                        );
+                        obstructedNow = probedBlocked;
+                    }
+                }
+                if (obstructedNow)
+                    LastObstructedTick = GetTickCount64();
+            }
+
+            // A zero configured offset must never move the camera; without this
+            // guard the clamp would manufacture an offset (and a per-frame
+            // collision sweep) whenever the game's own arm length is outside
+            // [MinCameraDistance, MaxCameraDistance].
+            const float distanceOffset = settings->DistanceOffset == 0.0f
+                ? 0.0f
+                : std::clamp(
+                    baseDistance + settings->DistanceOffset,
+                    MinCameraDistance,
+                    MaxCameraDistance
+                ) - baseDistance;
+
+            const float adjustedFOV = std::clamp(params.FOV + settings->FOVOffset, MinFOV, MaxFOV);
+            const double halfViewWidth = static_cast<double>(baseDistance)
+                * std::tan(static_cast<double>(adjustedFOV) * DegreesToRadians * 0.5);
+            const double aspectRatio = Screen::AspectRatio > 0.0f
+                ? static_cast<double>(Screen::AspectRatio)
+                : static_cast<double>(Screen::NativeAspect);
+            const double halfViewHeight = halfViewWidth / aspectRatio;
+
+            // Collision-aware application of the distance offset, reusing the
+            // probe's results where the offsets coincide (the steady state).
+            SDK::FVector adjustedLocation = params.ViewLocation
+                - (forward * static_cast<double>(distanceOffset));
+            if (distanceOffset > 0.0f && springArm && springArm->bDoCollisionTest) {
+                if (armCollisionFixed()) {
+                    adjustedLocation = params.ViewLocation;
+                }
+                else if (distanceOffset == probedOffset) {
+                    if (probedBlocked)
+                        adjustedLocation = probedBlockedLocation;
+                }
+                else {
+                    SDK::FVector blockedLocation{};
+                    if (TraceCameraOffset(
+                            params.ViewLocation,
+                            forward,
+                            distanceOffset,
+                            springArm,
+                            PlayerCameraManager->ViewTarget.Target,
+                            &blockedLocation
+                        ))
+                        adjustedLocation = blockedLocation;
+                }
+            }
+
+            params.NewViewLocation = adjustedLocation
+                + (right * (static_cast<double>(settings->HorizontalOffset) * halfViewWidth))
+                + (up * (static_cast<double>(settings->VerticalOffset) * halfViewHeight));
+            params.NewFOV = adjustedFOV;
+        }
+
+        // Logs a material chain down to its base material, with every override
+        // parameter per level - used once per gauge family to compare the
+        // working buddy chain against the broken enemy chain.
+        void LogMaterialChain(std::string_view label, const SDK::UObject* resource)
+        {
+            std::string chain;
+            const auto* materialInstanceClass = SDK::UMaterialInstance::StaticClass();
+            const SDK::UObject* node = resource;
+            for (int depth = 0; node && depth < 5; ++depth) {
+                if (node->IsA(materialInstanceClass)) {
+                    const auto* instance = static_cast<const SDK::UMaterialInstance*>(node);
+                    std::string parameters;
+                    for (const auto& scalar : instance->ScalarParameterValues)
+                        parameters += std::format("{}={:.3f} ", scalar.ParameterInfo.Name.ToString(), scalar.ParameterValue);
+                    for (const auto& vector : instance->VectorParameterValues)
+                        parameters += std::format(
+                            "{}=({:.2f},{:.2f},{:.2f},{:.2f}) ",
+                            vector.ParameterInfo.Name.ToString(),
+                            vector.ParameterValue.R,
+                            vector.ParameterValue.G,
+                            vector.ParameterValue.B,
+                            vector.ParameterValue.A
+                        );
+                    for (const auto& texture : instance->TextureParameterValues)
+                        parameters += std::format(
+                            "{}={} ",
+                            texture.ParameterInfo.Name.ToString(),
+                            texture.ParameterValue ? texture.ParameterValue->GetName() : "NULL"
+                        );
+                    chain += std::format("[{} ({}): {}] -> ", node->GetName(), node->Class->GetName(), parameters);
+                    node = instance->Parent;
+                }
+                else {
+                    chain += std::format("[{} ({})]", node->GetName(), node->Class->GetName());
+                    break;
+                }
+            }
+            LOG_INFO("Enemy Gauge Fix: {} chain: {}", label, chain);
+        }
+
+        struct KnownTextStyle
+        {
+            SDK::UClass* StyleClass = nullptr;
+            int Index = -1;
+            float OriginalSize = 0.0f;
+        };
+        KnownTextStyle KnownTextStyles[16]{};
+        int KnownTextStyleCount = 0;
+
+        // The game's text blocks are CommonUI text blocks: when a style class
+        // is assigned, the block re-applies the font from that class's
+        // defaults on every text/style refresh, which stomps a font set
+        // directly on the block. Scaling the size inside the style's class
+        // defaults instead makes every (re-)application come out scaled. The
+        // shipped size is remembered per style class, so repeated calls
+        // cannot compound and scale 1.0 restores the original.
+        void ScaleTextStyleDefaults(SDK::UClass* styleClass, float scale)
+        {
+            auto* styleDefaults = static_cast<SDK::UCommonTextStyle*>(styleClass->ClassDefaultObject);
+            if (!styleDefaults)
+                return;
+
+            float originalSize = styleDefaults->Font.Size;
+            bool known = false;
+            for (int i = 0; i < KnownTextStyleCount; ++i) {
+                if (KnownTextStyles[i].StyleClass == styleClass && KnownTextStyles[i].Index == styleClass->Index) {
+                    originalSize = KnownTextStyles[i].OriginalSize;
+                    known = true;
+                    break;
+                }
+            }
+            if (!known) {
+                if (KnownTextStyleCount >= static_cast<int>(std::size(KnownTextStyles))) {
+                    // Compact entries whose style class has been unloaded.
+                    int alive = 0;
+                    for (int i = 0; i < KnownTextStyleCount; ++i) {
+                        if (IsUsableObject(KnownTextStyles[i].StyleClass, KnownTextStyles[i].Index))
+                            KnownTextStyles[alive++] = KnownTextStyles[i];
+                    }
+                    KnownTextStyleCount = alive;
+                    if (KnownTextStyleCount >= static_cast<int>(std::size(KnownTextStyles)))
+                        return; // fail safe: leave this style at its original size
+                }
+                KnownTextStyles[KnownTextStyleCount++] = {styleClass, styleClass->Index, originalSize};
+                LOG_INFO("Subtitles: Scaling text style {} (font size {:.1f}).", styleClass->GetName(), originalSize);
+            }
+
+            styleDefaults->Font.Size = originalSize * scale;
+        }
+
+        void RestoreKnownTextStyles()
+        {
+            for (int i = 0; i < KnownTextStyleCount; ++i) {
+                if (!IsUsableObject(KnownTextStyles[i].StyleClass, KnownTextStyles[i].Index))
+                    continue;
+                auto* styleDefaults = static_cast<SDK::UCommonTextStyle*>(KnownTextStyles[i].StyleClass->ClassDefaultObject);
+                if (styleDefaults)
+                    styleDefaults->Font.Size = KnownTextStyles[i].OriginalSize;
+            }
+            KnownTextStyleCount = 0;
+        }
+
+        float KnownStyleOriginalSize(SDK::UClass* styleClass)
+        {
+            if (!styleClass)
+                return 0.0f;
+            for (int i = 0; i < KnownTextStyleCount; ++i) {
+                if (KnownTextStyles[i].StyleClass == styleClass && KnownTextStyles[i].Index == styleClass->Index)
+                    return KnownTextStyles[i].OriginalSize;
+            }
+            return 0.0f;
+        }
+
+        // The dialogue window's text blocks have neither a resolvable default
+        // style nor a style class: their styles live in the rows of a
+        // TextStyleSet data table, which the rich text runs reference by
+        // name. Scaling the row styles - with the shipped size remembered per
+        // row - makes every style such a block can use come out scaled.
+        struct KnownStyleRow
+        {
+            SDK::UDataTable* Table = nullptr;
+            int TableIndex = -1;
+            SDK::FName RowName{};
+            float OriginalSize = 0.0f;
+        };
+        KnownStyleRow KnownStyleRows[64]{};
+        int KnownStyleRowCount = 0;
+
+        void ScaleTextStyleTable(SDK::UDataTable* table, float scale)
+        {
+            int newRows = 0;
+            for (auto& pair : table->RowMap) {
+                auto* row = reinterpret_cast<SDK::FRichTextStyleRow*>(pair.Value());
+                if (!row)
+                    continue;
+                if (!row->TextStyle.Font.FontObject || !(row->TextStyle.Font.Size > 0.0f))
+                    continue;
+
+                float originalSize = row->TextStyle.Font.Size;
+                bool known = false;
+                for (int i = 0; i < KnownStyleRowCount; ++i) {
+                    if (KnownStyleRows[i].Table == table && KnownStyleRows[i].TableIndex == table->Index
+                        && KnownStyleRows[i].RowName == pair.Key()) {
+                        originalSize = KnownStyleRows[i].OriginalSize;
+                        known = true;
+                        break;
+                    }
+                }
+                if (!known) {
+                    if (KnownStyleRowCount >= static_cast<int>(std::size(KnownStyleRows))) {
+                        // Compact entries whose table has been unloaded.
+                        int alive = 0;
+                        for (int i = 0; i < KnownStyleRowCount; ++i) {
+                            if (IsUsableObject(KnownStyleRows[i].Table, KnownStyleRows[i].TableIndex))
+                                KnownStyleRows[alive++] = KnownStyleRows[i];
+                        }
+                        KnownStyleRowCount = alive;
+                        if (KnownStyleRowCount >= static_cast<int>(std::size(KnownStyleRows)))
+                            continue; // fail safe: leave this row at its original size
+                    }
+                    KnownStyleRows[KnownStyleRowCount++] = {table, table->Index, pair.Key(), originalSize};
+                    ++newRows;
+                }
+                row->TextStyle.Font.Size = originalSize * scale;
+            }
+            if (newRows > 0)
+                LOG_INFO("Subtitles: Scaling style table {} ({} rows registered).", table->GetName(), newRows);
+        }
+
+        void RestoreKnownStyleRows()
+        {
+            for (int i = 0; i < KnownStyleRowCount; ++i) {
+                if (!IsUsableObject(KnownStyleRows[i].Table, KnownStyleRows[i].TableIndex))
+                    continue;
+                for (auto& pair : KnownStyleRows[i].Table->RowMap) {
+                    if (!(pair.Key() == KnownStyleRows[i].RowName))
+                        continue;
+                    if (auto* row = reinterpret_cast<SDK::FRichTextStyleRow*>(pair.Value()))
+                        row->TextStyle.Font.Size = KnownStyleRows[i].OriginalSize;
+                    break;
+                }
+            }
+            KnownStyleRowCount = 0;
+        }
+
+        // Widgets whose fonts are (or must become) scaled. The dialogue
+        // window receives no per-line ProcessEvent call - the game sets its
+        // text through native functions - so unresolved styles, F5 changes
+        // and the restore to 1.0 can only reach it through a later sweep
+        // over this registry.
+        struct KnownSubtitleWidget
+        {
+            SDK::UWidget* Widget = nullptr;
+            int Index = -1;
+            bool Resolved = false;
+        };
+        KnownSubtitleWidget KnownSubtitleWidgets[16]{};
+        int KnownSubtitleWidgetCount = 0;
+        // Mirrors the number of unresolved registry entries so the maintenance
+        // check on every ProcessEvent call stays two loads instead of a scan.
+        int UnresolvedSubtitleWidgetCount = 0;
+        float AppliedSubtitleScale = 1.0f;
+        ULONGLONG LastSubtitleMaintenance = 0;
+
+        void RecountUnresolvedSubtitleWidgets()
+        {
+            int unresolved = 0;
+            for (int i = 0; i < KnownSubtitleWidgetCount; ++i) {
+                if (!KnownSubtitleWidgets[i].Resolved)
+                    ++unresolved;
+            }
+            UnresolvedSubtitleWidgetCount = unresolved;
+        }
+
+        void RegisterSubtitleWidget(SDK::UWidget* widget, bool resolved)
+        {
+            for (int i = 0; i < KnownSubtitleWidgetCount; ++i) {
+                if (KnownSubtitleWidgets[i].Widget == widget && KnownSubtitleWidgets[i].Index == widget->Index) {
+                    KnownSubtitleWidgets[i].Resolved = resolved;
+                    RecountUnresolvedSubtitleWidgets();
+                    return;
+                }
+            }
+            // Compact on every add so a recycled object slot cannot linger
+            // behind a stale entry (pooled conversation items come and go).
+            int alive = 0;
+            for (int i = 0; i < KnownSubtitleWidgetCount; ++i) {
+                if (IsUsableObject(KnownSubtitleWidgets[i].Widget, KnownSubtitleWidgets[i].Index))
+                    KnownSubtitleWidgets[alive++] = KnownSubtitleWidgets[i];
+            }
+            KnownSubtitleWidgetCount = alive;
+            if (KnownSubtitleWidgetCount < static_cast<int>(std::size(KnownSubtitleWidgets)))
+                KnownSubtitleWidgets[KnownSubtitleWidgetCount++] = {widget, widget->Index, resolved};
+            // else fail safe: the per-event path still covers this widget
+            RecountUnresolvedSubtitleWidgets();
+        }
+
+        // The dialogue window's layout does not adapt to the font size: the
+        // text sits in SizeBoxes with fixed extents and the whole box hangs
+        // at a fixed offset from the screen edge. Scale the box extents and
+        // the canvas offsets along with the font so nothing clips and the
+        // margins keep their proportions.
+        struct KnownSizeBox
+        {
+            SDK::USizeBox* Box = nullptr;
+            int Index = -1;
+            float Width = 0.0f;
+            float Height = 0.0f;
+            float MinWidth = 0.0f;
+            float MinHeight = 0.0f;
+            float MaxWidth = 0.0f;
+            float MaxHeight = 0.0f;
+        };
+        KnownSizeBox KnownSizeBoxes[16]{};
+        int KnownSizeBoxCount = 0;
+
+        struct KnownCanvasSlot
+        {
+            SDK::UCanvasPanelSlot* Slot = nullptr;
+            int Index = -1;
+            SDK::FMargin Offsets{};
+        };
+        KnownCanvasSlot KnownCanvasSlots[8]{};
+        int KnownCanvasSlotCount = 0;
+
+        void ScaleSizeBox(SDK::USizeBox* box, float scale)
+        {
+            KnownSizeBox* entry = nullptr;
+            for (int i = 0; i < KnownSizeBoxCount; ++i) {
+                if (KnownSizeBoxes[i].Box == box && KnownSizeBoxes[i].Index == box->Index) {
+                    entry = &KnownSizeBoxes[i];
+                    break;
+                }
+            }
+            if (!entry) {
+                if (scale == 1.0f)
+                    return; // nothing to restore, nothing to remember
+                int alive = 0;
+                for (int i = 0; i < KnownSizeBoxCount; ++i) {
+                    if (IsUsableObject(KnownSizeBoxes[i].Box, KnownSizeBoxes[i].Index))
+                        KnownSizeBoxes[alive++] = KnownSizeBoxes[i];
+                }
+                KnownSizeBoxCount = alive;
+                if (KnownSizeBoxCount >= static_cast<int>(std::size(KnownSizeBoxes)))
+                    return; // fail safe: leave this box at its original extent
+                KnownSizeBoxes[KnownSizeBoxCount] = {
+                    box, box->Index,
+                    box->WidthOverride, box->HeightOverride,
+                    box->MinDesiredWidth, box->MinDesiredHeight,
+                    box->MaxDesiredWidth, box->MaxDesiredHeight,
+                };
+                entry = &KnownSizeBoxes[KnownSizeBoxCount++];
+                LOG_INFO(
+                    "Subtitles: SizeBox {}: {}x{} (min {}x{}, max {}x{}).",
+                    box->GetName(), entry->Width, entry->Height,
+                    entry->MinWidth, entry->MinHeight, entry->MaxWidth, entry->MaxHeight
+                );
+            }
+
+            if (box->bOverride_WidthOverride && entry->Width > 0.0f)
+                box->SetWidthOverride(entry->Width * scale);
+            if (box->bOverride_HeightOverride && entry->Height > 0.0f)
+                box->SetHeightOverride(entry->Height * scale);
+            if (box->bOverride_MinDesiredWidth && entry->MinWidth > 0.0f)
+                box->SetMinDesiredWidth(entry->MinWidth * scale);
+            if (box->bOverride_MinDesiredHeight && entry->MinHeight > 0.0f)
+                box->SetMinDesiredHeight(entry->MinHeight * scale);
+            if (box->bOverride_MaxDesiredWidth && entry->MaxWidth > 0.0f)
+                box->SetMaxDesiredWidth(entry->MaxWidth * scale);
+            if (box->bOverride_MaxDesiredHeight && entry->MaxHeight > 0.0f)
+                box->SetMaxDesiredHeight(entry->MaxHeight * scale);
+        }
+
+        void ScaleCanvasSlot(SDK::UCanvasPanelSlot* slot, float scale)
+        {
+            KnownCanvasSlot* entry = nullptr;
+            for (int i = 0; i < KnownCanvasSlotCount; ++i) {
+                if (KnownCanvasSlots[i].Slot == slot && KnownCanvasSlots[i].Index == slot->Index) {
+                    entry = &KnownCanvasSlots[i];
+                    break;
+                }
+            }
+            if (!entry) {
+                if (scale == 1.0f)
+                    return; // nothing to restore, nothing to remember
+                int alive = 0;
+                for (int i = 0; i < KnownCanvasSlotCount; ++i) {
+                    if (IsUsableObject(KnownCanvasSlots[i].Slot, KnownCanvasSlots[i].Index))
+                        KnownCanvasSlots[alive++] = KnownCanvasSlots[i];
+                }
+                KnownCanvasSlotCount = alive;
+                if (KnownCanvasSlotCount >= static_cast<int>(std::size(KnownCanvasSlots)))
+                    return; // fail safe: leave this slot at its original layout
+                KnownCanvasSlots[KnownCanvasSlotCount] = {slot, slot->Index, slot->LayoutData.Offsets};
+                entry = &KnownCanvasSlots[KnownCanvasSlotCount++];
+                LOG_INFO(
+                    "Subtitles: Canvas slot {}: offsets ({}, {}, {}, {}), anchors ({}, {})-({}, {}).",
+                    slot->GetName(),
+                    entry->Offsets.Left, entry->Offsets.Top, entry->Offsets.Right, entry->Offsets.Bottom,
+                    slot->LayoutData.Anchors.Minimum.X, slot->LayoutData.Anchors.Minimum.Y,
+                    slot->LayoutData.Anchors.Maximum.X, slot->LayoutData.Anchors.Maximum.Y
+                );
+            }
+
+            // With point anchors the offsets are position and size; scale
+            // both so the box grows and its distance to the screen edge
+            // keeps its proportion. A stretched axis uses its offsets as
+            // inner margins, where scaling up would shrink the box instead -
+            // leave that axis alone.
+            const SDK::FAnchors& anchors = slot->LayoutData.Anchors;
+            SDK::FMargin offsets = slot->LayoutData.Offsets;
+            if (anchors.Minimum.X == anchors.Maximum.X) {
+                offsets.Left = entry->Offsets.Left * scale;
+                offsets.Right = entry->Offsets.Right * scale;
+            }
+            if (anchors.Minimum.Y == anchors.Maximum.Y) {
+                offsets.Top = entry->Offsets.Top * scale;
+                offsets.Bottom = entry->Offsets.Bottom * scale;
+            }
+            slot->SetOffsets(offsets);
+        }
+
+        // Walks the dialogue widget and scales every fixed layout extent it
+        // contains (nested user widgets included). skipBox stays at its shipped
+        // extents: the telop container recomputes its item box from the line
+        // count, and a scaled "original" captured mid-recompute would pin the
+        // box to whatever line count happened to be on screen first.
+        void ScaleSubtitleLayout(SDK::UWidget* widget, float scale, const SDK::USizeBox* skipBox = nullptr)
+        {
+            if (!widget)
+                return;
+
+            if (widget->Slot && widget->Slot->IsA(SDK::UCanvasPanelSlot::StaticClass()))
+                ScaleCanvasSlot(static_cast<SDK::UCanvasPanelSlot*>(widget->Slot), scale);
+
+            if (widget != skipBox && widget->IsA(SDK::USizeBox::StaticClass()))
+                ScaleSizeBox(static_cast<SDK::USizeBox*>(widget), scale);
+
+            if (widget->IsA(SDK::UUserWidget::StaticClass())) {
+                auto* userWidget = static_cast<SDK::UUserWidget*>(widget);
+                if (userWidget->WidgetTree && userWidget->WidgetTree->RootWidget)
+                    ScaleSubtitleLayout(userWidget->WidgetTree->RootWidget, scale, skipBox);
+                return;
+            }
+
+            if (widget->IsA(SDK::UPanelWidget::StaticClass())) {
+                auto* panel = static_cast<SDK::UPanelWidget*>(widget);
+                for (SDK::UPanelSlot* slot : panel->Slots) {
+                    if (slot)
+                        ScaleSubtitleLayout(slot->Content, scale, skipBox);
+                }
+            }
+        }
+
+        // Scales a text block's font size. Slate re-renders the glyphs at the
+        // new size, so the text stays sharp (a render-transform scale would
+        // just stretch the rasterized output). The original size is remembered
+        // per block so repeated Construct calls cannot compound the scale.
+        // Returns false while the block's font is not resolved yet; the
+        // caller retries on a later event or maintenance sweep.
+        bool ScaleTextBlockFont(SDK::UTextBlock* textBlock, float scale)
+        {
+            struct KnownBlock
+            {
+                SDK::UTextBlock* Block = nullptr;
+                int Index = -1;
+                float OriginalSize = 0.0f;
+            };
+            static KnownBlock knownBlocks[32]{};
+            static int knownCount = 0;
+
+            float originalSize = textBlock->Font.Size;
+            bool known = false;
+            for (int i = 0; i < knownCount; ++i) {
+                if (knownBlocks[i].Block == textBlock && knownBlocks[i].Index == textBlock->Index) {
+                    originalSize = knownBlocks[i].OriginalSize;
+                    known = true;
+                    break;
+                }
+            }
+
+            if (scale == 1.0f && !known)
+                return true; // nothing to restore, nothing to remember
+
+            SDK::UClass* styleClass = nullptr;
+            if (textBlock->IsA(SDK::UCommonTextBlock::StaticClass()))
+                styleClass = static_cast<SDK::UCommonTextBlock*>(textBlock)->Style;
+
+            if (!known) {
+                // Never trust an unresolved font as the original: a default
+                // FSlateFontInfo has no font asset, and pinning its size
+                // would make the text invisible once the real font arrives.
+                if (!textBlock->Font.FontObject || !(originalSize > 0.0f)) {
+                    // Keep the style class defaults scaled anyway so a later
+                    // derivation comes out at the right size (see the rich
+                    // text path).
+                    if (styleClass) {
+                        auto* styleDefaults = static_cast<SDK::UCommonTextStyle*>(styleClass->ClassDefaultObject);
+                        if (styleDefaults && styleDefaults->Font.FontObject && styleDefaults->Font.Size > 0.0f)
+                            ScaleTextStyleDefaults(styleClass, scale);
+                    }
+                    return false;
+                }
+                // A block first seen after its style class was already
+                // scaled presents the scaled size as its current value; the
+                // class registry still knows the shipped size. Without this,
+                // widgets created while a scale is active compound to
+                // scale^2.
+                if (float knownStyleSize = KnownStyleOriginalSize(styleClass); knownStyleSize > 0.0f)
+                    originalSize = knownStyleSize;
+                // Compact on every add so a recycled object slot cannot
+                // inherit a stale original size.
+                int alive = 0;
+                for (int i = 0; i < knownCount; ++i) {
+                    if (IsUsableObject(knownBlocks[i].Block, knownBlocks[i].Index))
+                        knownBlocks[alive++] = knownBlocks[i];
+                }
+                knownCount = alive;
+                if (knownCount >= static_cast<int>(std::size(knownBlocks)))
+                    return true; // fail safe: leave this block at its original size
+                knownBlocks[knownCount++] = {textBlock, textBlock->Index, originalSize};
+            }
+
+            // A styled CommonUI block re-derives its font from its style
+            // class (stomping SetFont); keep those class defaults scaled
+            // regardless of the block's own Font state.
+            if (styleClass)
+                ScaleTextStyleDefaults(styleClass, scale);
+
+            SDK::FSlateFontInfo font = textBlock->Font;
+            if (!font.FontObject)
+                return false; // never push a font that cannot render
+            if (std::fabs(font.Size - originalSize * scale) < 0.05f)
+                return true; // already at the target size
+            // Unreflected shared-pointer state hides in this padding; the
+            // ProcessEvent parameter copy is destroyed through the real
+            // destructor and must not release references the block still owns.
+            std::memset(font.Pad_30, 0, sizeof(font.Pad_30));
+            font.Size = originalSize * scale;
+            textBlock->SetFont(font);
+            return true;
+        }
+
+        // Builds a style override from a zero-initialized struct and copies
+        // only the reflected fields. A raw copy of the live style would also
+        // duplicate unreflected internals (shared pointers hidden in the
+        // padding of the font and the brushes); ProcessEvent destroys its
+        // parameter copy through the struct's real destructor, which would
+        // release references the original style still owns.
+        void PushRichTextStyleSize(SDK::URichTextBlock* richBlock, const SDK::FTextBlockStyle& resolved, float size)
+        {
+            SDK::FTextBlockStyle style{};
+            style.Font = resolved.Font;
+            std::memset(style.Font.Pad_30, 0, sizeof(style.Font.Pad_30));
+            style.Font.Size = size;
+            style.ColorAndOpacity = resolved.ColorAndOpacity;
+            style.ShadowOffset = resolved.ShadowOffset;
+            style.ShadowColorAndOpacity = resolved.ShadowColorAndOpacity;
+            style.TransformPolicy = resolved.TransformPolicy;
+            style.OverflowPolicy = resolved.OverflowPolicy;
+            richBlock->SetDefaultTextStyle(style);
+        }
+
+        // Rich text blocks (the dialogue and conversation subtitles use
+        // UAibouLocalizeRichTextBlock) ignore the Font property entirely and
+        // resolve their default style from a style table or style class into
+        // DefaultTextStyle. SetDefaultTextStyle with a scaled copy of that
+        // resolved style keeps colors and shadows intact, pushes the change
+        // to the live Slate widget immediately, and wins over later style
+        // re-resolution (the override it installs is the new default source).
+        // Returns false while the block's style is not resolved yet; the
+        // caller retries on a later event or maintenance sweep.
+        bool ScaleRichTextBlockFont(SDK::URichTextBlock* richBlock, float scale)
+        {
+            struct KnownRichBlock
+            {
+                SDK::URichTextBlock* Block = nullptr;
+                int Index = -1;
+                float OriginalSize = 0.0f;
+            };
+            static KnownRichBlock knownBlocks[32]{};
+            static int knownCount = 0;
+
+            // Blocks styled purely through a TextStyleSet data table; tracks
+            // which scale their Slate style instance was last rebuilt for.
+            struct TableStyledBlock
+            {
+                SDK::URichTextBlock* Block = nullptr;
+                int Index = -1;
+                float RefreshedScale = 1.0f;
+            };
+            static TableStyledBlock tableBlocks[16]{};
+            static int tableCount = 0;
+
+            const auto findTableBlock = [&]() -> TableStyledBlock* {
+                for (int i = 0; i < tableCount; ++i) {
+                    if (tableBlocks[i].Block == richBlock && tableBlocks[i].Index == richBlock->Index)
+                        return &tableBlocks[i];
+                }
+                return nullptr;
+            };
+            // Setting the same table is a no-op in the engine, so bounce it
+            // through null: the second call rebuilds the block's Slate style
+            // instance from the (re)scaled rows and refreshes the layout.
+            const auto refreshTableStyles = [&]() {
+                if (SDK::UDataTable* table = richBlock->TextStyleSet) {
+                    richBlock->SetTextStyleSet(nullptr);
+                    richBlock->SetTextStyleSet(table);
+                }
+            };
+
+            const SDK::FTextBlockStyle& resolved = richBlock->DefaultTextStyle;
+
+            float originalSize = resolved.Font.Size;
+            bool known = false;
+            for (int i = 0; i < knownCount; ++i) {
+                if (knownBlocks[i].Block == richBlock && knownBlocks[i].Index == richBlock->Index) {
+                    originalSize = knownBlocks[i].OriginalSize;
+                    known = true;
+                    break;
+                }
+            }
+
+            if (scale == 1.0f) {
+                if (known) {
+                    // Push the original size so visible text reverts
+                    // immediately, then drop the override so future style
+                    // updates re-derive from the (restored) original source.
+                    const SDK::FTextBlockStyle& base =
+                        resolved.Font.FontObject ? resolved : richBlock->DefaultTextStyleOverride;
+                    if (base.Font.FontObject)
+                        PushRichTextStyleSize(richBlock, base, originalSize);
+                    richBlock->ClearAllDefaultStyleOverrides();
+                }
+                if (TableStyledBlock* entry = findTableBlock(); entry && entry->RefreshedScale != 1.0f) {
+                    RestoreKnownStyleRows();
+                    refreshTableStyles();
+                    entry->RefreshedScale = 1.0f;
+                }
+                return true;
+            }
+
+            SDK::UClass* styleClass = nullptr;
+            if (richBlock->IsA(SDK::UCommonRichTextBlock::StaticClass()))
+                styleClass = static_cast<SDK::UCommonRichTextBlock*>(richBlock)->DefaultTextStyleOverrideClass;
+
+            if (!known) {
+                // Only trust a resolved style: the per-line events can fire
+                // before the widget has built its Slate content, and an
+                // unresolved default style has no font asset yet. A later
+                // event on the same block retries.
+                if (!resolved.Font.FontObject || !(originalSize > 0.0f)) {
+                    // Blueprint designers can style a block through the
+                    // serialized override without the transient default style
+                    // ever resolving. If that override carries a real font,
+                    // it is the authoritative original look: push a scaled
+                    // copy of it (SetDefaultTextStyle replaces whatever style
+                    // the game installed at the Slate level).
+                    const SDK::FTextBlockStyle& overrideStyle = richBlock->DefaultTextStyleOverride;
+                    if (overrideStyle.Font.FontObject && overrideStyle.Font.Size > 0.0f) {
+                        originalSize = overrideStyle.Font.Size;
+                        int alive = 0;
+                        for (int i = 0; i < knownCount; ++i) {
+                            if (IsUsableObject(knownBlocks[i].Block, knownBlocks[i].Index))
+                                knownBlocks[alive++] = knownBlocks[i];
+                        }
+                        knownCount = alive;
+                        if (knownCount >= static_cast<int>(std::size(knownBlocks)))
+                            return true; // fail safe: leave this block alone
+                        knownBlocks[knownCount++] = {richBlock, richBlock->Index, originalSize};
+                        LOG_INFO(
+                            "Subtitles: Rich text {} ({}): base size {:.1f} from serialized override, font {}.",
+                            richBlock->GetName(),
+                            richBlock->Class->GetName(),
+                            originalSize,
+                            overrideStyle.Font.FontObject->GetName()
+                        );
+                        PushRichTextStyleSize(richBlock, overrideStyle, originalSize * scale);
+                        return true;
+                    }
+                    // The block may derive its style from a class the moment
+                    // its Slate content builds. Scale the class defaults now
+                    // (the registry records the pristine size) so that
+                    // derivation comes out scaled even if this block never
+                    // reports a resolved style of its own.
+                    if (styleClass) {
+                        auto* styleDefaults = static_cast<SDK::UCommonTextStyle*>(styleClass->ClassDefaultObject);
+                        if (styleDefaults && styleDefaults->Font.FontObject && styleDefaults->Font.Size > 0.0f)
+                            ScaleTextStyleDefaults(styleClass, scale);
+                    }
+                    // Without a style class the block styles its runs from a
+                    // TextStyleSet data table and its default style never
+                    // resolves (no "Default" row). Scale the rows instead and
+                    // rebuild this block's style instance from them.
+                    SDK::UDataTable* table = richBlock->TextStyleSet;
+                    if (!styleClass && table && table->RowStruct
+                        && table->RowStruct->IsSubclassOf(RichTextStyleRowStructName)) {
+                        ScaleTextStyleTable(table, scale);
+                        TableStyledBlock* entry = findTableBlock();
+                        if (!entry) {
+                            // Compact on every add, same as the other registries.
+                            int alive = 0;
+                            for (int i = 0; i < tableCount; ++i) {
+                                if (IsUsableObject(tableBlocks[i].Block, tableBlocks[i].Index))
+                                    tableBlocks[alive++] = tableBlocks[i];
+                            }
+                            tableCount = alive;
+                            if (tableCount >= static_cast<int>(std::size(tableBlocks)))
+                                return false; // fail safe: retry once an entry frees up
+                            tableBlocks[tableCount] = {richBlock, richBlock->Index, 1.0f};
+                            entry = &tableBlocks[tableCount++];
+                            LOG_INFO(
+                                "Subtitles: {} ({}) styled by table {}.",
+                                richBlock->GetName(),
+                                richBlock->Class->GetName(),
+                                table->GetName()
+                            );
+                        }
+                        if (entry->RefreshedScale != scale) {
+                            refreshTableStyles();
+                            entry->RefreshedScale = scale;
+                        }
+                        return true;
+                    }
+                    static ULONGLONG lastUnresolvedLog = 0;
+                    const ULONGLONG now = GetTickCount64();
+                    if (now - lastUnresolvedLog > 5000) {
+                        lastUnresolvedLog = now;
+                        LOG_INFO(
+                            "Subtitles: {} ({}) style not resolved yet (size {:.1f}, font {}, style class {}, table {}).",
+                            richBlock->GetName(),
+                            richBlock->Class->GetName(),
+                            resolved.Font.Size,
+                            resolved.Font.FontObject ? "set" : "null",
+                            styleClass ? styleClass->GetName() : "none",
+                            table ? table->GetName() : "none"
+                        );
+                    }
+                    return false;
+                }
+                // A block first seen after its style class was already
+                // scaled presents the scaled size as its current value; the
+                // class registry still knows the shipped size. Without this,
+                // widgets created while a scale is active compound to
+                // scale^2.
+                if (float knownStyleSize = KnownStyleOriginalSize(styleClass); knownStyleSize > 0.0f)
+                    originalSize = knownStyleSize;
+                // Compact on every add so a recycled object slot cannot
+                // inherit a stale original size.
+                int alive = 0;
+                for (int i = 0; i < knownCount; ++i) {
+                    if (IsUsableObject(knownBlocks[i].Block, knownBlocks[i].Index))
+                        knownBlocks[alive++] = knownBlocks[i];
+                }
+                knownCount = alive;
+                if (knownCount >= static_cast<int>(std::size(knownBlocks)))
+                    return true; // fail safe: leave this block at its original size
+                knownBlocks[knownCount++] = {richBlock, richBlock->Index, originalSize};
+                LOG_INFO(
+                    "Subtitles: Rich text {} ({}): base size {:.1f}, font {}.",
+                    richBlock->GetName(),
+                    richBlock->Class->GetName(),
+                    originalSize,
+                    resolved.Font.FontObject->GetName()
+                );
+            }
+
+            if (!resolved.Font.FontObject) {
+                // Known block whose transient style still is not resolved:
+                // keep working through the serialized override if it renders.
+                const SDK::FTextBlockStyle& overrideStyle = richBlock->DefaultTextStyleOverride;
+                if (overrideStyle.Font.FontObject && overrideStyle.Font.Size > 0.0f) {
+                    if (std::fabs(overrideStyle.Font.Size - originalSize * scale) >= 0.05f)
+                        PushRichTextStyleSize(richBlock, overrideStyle, originalSize * scale);
+                    return true;
+                }
+                return false; // never push a style that cannot render
+            }
+
+            // CommonUI rich blocks may re-derive their default style from a
+            // style class; keep that class's defaults scaled so any
+            // re-derivation comes out at the same size.
+            if (styleClass)
+                ScaleTextStyleDefaults(styleClass, scale);
+
+            if (std::fabs(resolved.Font.Size - originalSize * scale) >= 0.05f)
+                PushRichTextStyleSize(richBlock, resolved, originalSize * scale);
+            return true;
+        }
+
+        // Walks a subtitle widget's tree (including nested user widgets) and
+        // scales every text block it contains. Returns false while any
+        // encountered block is not resolved yet.
+        bool ScaleSubtitleTreeFonts(SDK::UWidget* widget, float scale)
+        {
+            if (!widget)
+                return true;
+
+            if (widget->IsA(SDK::UTextBlock::StaticClass()))
+                return ScaleTextBlockFont(static_cast<SDK::UTextBlock*>(widget), scale);
+
+            if (widget->IsA(SDK::URichTextBlock::StaticClass()))
+                return ScaleRichTextBlockFont(static_cast<SDK::URichTextBlock*>(widget), scale);
+
+            if (widget->IsA(SDK::UUserWidget::StaticClass())) {
+                auto* userWidget = static_cast<SDK::UUserWidget*>(widget);
+                if (userWidget->WidgetTree && userWidget->WidgetTree->RootWidget)
+                    return ScaleSubtitleTreeFonts(userWidget->WidgetTree->RootWidget, scale);
+                return true;
+            }
+
+            bool resolved = true;
+            if (widget->IsA(SDK::UPanelWidget::StaticClass())) {
+                auto* panel = static_cast<SDK::UPanelWidget*>(widget);
+                for (SDK::UPanelSlot* slot : panel->Slots) {
+                    if (slot)
+                        resolved &= ScaleSubtitleTreeFonts(slot->Content, scale);
+                }
+            }
+            return resolved;
+        }
+
+        // The exploration and cutscene subtitles ("telop") are pooled items
+        // inside a conversation container. The container carries the placement
+        // that has to move with the font, but it fires none of the matched
+        // events itself, so it is reached from an item that does.
+        SDK::UWidget* FindOwningTelopContainer(SDK::UWidget* widget)
+        {
+            if (ConversationContainerClassName.IsNone())
+                return nullptr;
+
+            SDK::UWidget* current = widget;
+            for (int level = 0; level < 8 && current; ++level) {
+                // Climb to the root of the widget tree this widget sits in.
+                // Bounded: a parent chain that ever pointed back at itself
+                // would otherwise hang the game thread.
+                for (int hop = 0; hop < 32 && current->Slot && current->Slot->Parent; ++hop)
+                    current = current->Slot->Parent;
+
+                // A widget tree's outer is the user widget that owns it.
+                SDK::UObject* tree = current->Outer;
+                SDK::UObject* owner = tree ? tree->Outer : nullptr;
+                if (!owner || !owner->IsA(SDK::UUserWidget::StaticClass()))
+                    return nullptr;
+                if (owner->IsA(ConversationContainerClassName))
+                    return static_cast<SDK::UWidget*>(owner);
+
+                current = static_cast<SDK::UWidget*>(owner);
+            }
+            return nullptr;
+        }
+
+        void ScaleTelopContainerLayout(SDK::UWidget* widget, float scale)
+        {
+            auto* container = static_cast<SDK::UAibouConversationContainerWidget*>(widget);
+
+            static SDK::UWidget* loggedContainer = nullptr;
+            if (loggedContainer != widget) {
+                loggedContainer = widget;
+                LOG_INFO(
+                    "Subtitles: Telop container {} ({}): line height {}, max lines {}, container size {}x{}.",
+                    widget->GetName(), widget->Class->GetName(),
+                    container->LineHeight, container->MaxTextLine,
+                    container->ContainerSize.X, container->ContainerSize.Y
+                );
+            }
+
+            ScaleSubtitleLayout(widget, scale, container->ItemContainerSizeBox);
+        }
+
+        bool ScaleSubtitleWidget(SDK::UWidget* widget, float scale)
+        {
+            bool resolved = ScaleSubtitleTreeFonts(widget, scale);
+
+            // A telop item carries no placement of its own; the container it
+            // hangs in does, and it is reached from the item because it fires
+            // none of the matched events itself.
+            if (widget->IsA(ConversationItemClassName)) {
+                if (auto* container = FindOwningTelopContainer(widget))
+                    ScaleTelopContainerLayout(container, scale);
+            }
+            else if (widget->IsA(ConversationContainerClassName)) {
+                ScaleTelopContainerLayout(widget, scale);
+            }
+
+            // The dialogue window exposes its text blocks as native members;
+            // scale them directly so the fix cannot depend on how deeply the
+            // Blueprint nests them (the per-block registry absorbs a second
+            // visit through the tree walk). Members still unbound count as
+            // unresolved so the maintenance sweep keeps retrying.
+            if (widget->IsA(DialogueWidgetClassName)) {
+                auto* dialogue = static_cast<SDK::UAibouDialogueWidget*>(widget);
+                if (dialogue->Text_Dialogue)
+                    resolved &= ScaleRichTextBlockFont(dialogue->Text_Dialogue, scale);
+                else
+                    resolved = false;
+                if (dialogue->Text_Speaker)
+                    resolved &= ScaleRichTextBlockFont(dialogue->Text_Speaker, scale);
+                else
+                    resolved = false;
+
+                // The dialogue window's fixed extents and screen offset must
+                // follow the font, or two lines at higher scales clip inside
+                // the retainer boxes. The telop items are left alone: the
+                // game manages their height itself (UpdateTelopHeight).
+                ScaleSubtitleLayout(widget, scale);
+            }
+            return resolved;
+        }
+
+        void ApplySubtitleScale(SDK::UWidget* widget)
+        {
+            const float scale = Config::SubtitleScale.Get();
+            const bool resolved = ScaleSubtitleWidget(widget, scale);
+            // Track the widget even at scale 1.0: the dialogue window is a
+            // long-lived widget that may never fire another matching event,
+            // so a later F5 change can only reach it through the sweep.
+            RegisterSubtitleWidget(widget, resolved || scale == 1.0f);
+
+            // The telop container outlives the pooled items it shows, and it
+            // fires no matched event of its own; registering it here (never
+            // from inside the sweep, which iterates this registry) is what
+            // lets an F5 change and the restore to 1.0 reach its placement.
+            if (widget->IsA(ConversationItemClassName)) {
+                if (auto* container = FindOwningTelopContainer(widget))
+                    RegisterSubtitleWidget(container, true);
+            }
+            if (scale == 1.0f)
+                return;
+
+            static SDK::FName loggedClasses[4]{};
+            static int loggedCount = 0;
+            const SDK::FName className = widget->Class->Name;
+            for (int i = 0; i < loggedCount; ++i) {
+                if (loggedClasses[i] == className)
+                    return;
+            }
+            if (loggedCount >= static_cast<int>(std::size(loggedClasses)))
+                return;
+            loggedClasses[loggedCount++] = className;
+            LOG_INFO("Subtitles: Applied font scale {:.2f} to {} ({}).", scale, widget->GetName(), widget->Class->GetName());
+        }
+
+        // One-shot diagnostics for a subtitle widget that refuses to resolve:
+        // dumps its widget tree and every live rich text block with its full
+        // object path, to identify which widget actually renders the visible
+        // dialogue text.
+        void DumpSubtitleTree(SDK::UWidget* widget, int depth, int& lines)
+        {
+            if (!widget || lines >= 96)
+                return;
+            ++lines;
+            std::string details;
+            if (widget->IsA(SDK::URichTextBlock::StaticClass())) {
+                auto* block = static_cast<SDK::URichTextBlock*>(widget);
+                details = std::format(
+                    " [size {:.1f}, font {}, table {}, override {} (size {:.1f}, font {}), decorators {}/{}]",
+                    block->DefaultTextStyle.Font.Size,
+                    block->DefaultTextStyle.Font.FontObject ? block->DefaultTextStyle.Font.FontObject->GetName() : "null",
+                    block->TextStyleSet ? block->TextStyleSet->GetName() : "none",
+                    block->bOverrideDefaultStyle ? "on" : "off",
+                    block->DefaultTextStyleOverride.Font.Size,
+                    block->DefaultTextStyleOverride.Font.FontObject ? block->DefaultTextStyleOverride.Font.FontObject->GetName() : "null",
+                    block->DecoratorClasses.Num(),
+                    block->InstanceDecorators.Num()
+                );
+            }
+            else if (widget->IsA(SDK::UTextBlock::StaticClass())) {
+                auto* block = static_cast<SDK::UTextBlock*>(widget);
+                details = std::format(
+                    " [size {:.1f}, font {}]",
+                    block->Font.Size,
+                    block->Font.FontObject ? block->Font.FontObject->GetName() : "null"
+                );
+            }
+            LOG_INFO("Subtitles[tree]: {}{} ({}){}", std::string(static_cast<size_t>(depth) * 2, ' '), widget->GetName(), widget->Class->GetName(), details);
+
+            if (widget->IsA(SDK::UUserWidget::StaticClass())) {
+                auto* userWidget = static_cast<SDK::UUserWidget*>(widget);
+                if (userWidget->WidgetTree && userWidget->WidgetTree->RootWidget)
+                    DumpSubtitleTree(userWidget->WidgetTree->RootWidget, depth + 1, lines);
+                return;
+            }
+            if (widget->IsA(SDK::UPanelWidget::StaticClass())) {
+                auto* panel = static_cast<SDK::UPanelWidget*>(widget);
+                for (SDK::UPanelSlot* slot : panel->Slots) {
+                    if (slot)
+                        DumpSubtitleTree(slot->Content, depth + 1, lines);
+                }
+            }
+        }
+
+        void DumpLiveRichTextBlocks()
+        {
+            constexpr auto destroyedFlags = SDK::EObjectFlags::BeginDestroyed | SDK::EObjectFlags::FinishDestroyed;
+            const int num = SDK::UObject::GObjects->Num();
+            int logged = 0;
+            for (int i = 0; i < num && logged < 48; ++i) {
+                SDK::UObject* object = SDK::UObject::GObjects->GetByIndex(i);
+                if (!object || !object->Class)
+                    continue;
+                // Skip class defaults and asset templates; only live widget
+                // instances say anything about what is on screen.
+                if (object->Flags
+                    & (destroyedFlags | SDK::EObjectFlags::ClassDefaultObject | SDK::EObjectFlags::ArchetypeObject))
+                    continue;
+                if (!object->IsA(SDK::URichTextBlock::StaticClass()))
+                    continue;
+                auto* block = static_cast<SDK::URichTextBlock*>(object);
+                LOG_INFO(
+                    "Subtitles[scan]: {} [size {:.1f}, font {}, table {}, override {} (size {:.1f}, font {})]",
+                    object->GetFullName(),
+                    block->DefaultTextStyle.Font.Size,
+                    block->DefaultTextStyle.Font.FontObject ? block->DefaultTextStyle.Font.FontObject->GetName() : "null",
+                    block->TextStyleSet ? block->TextStyleSet->GetName() : "none",
+                    block->bOverrideDefaultStyle ? "on" : "off",
+                    block->DefaultTextStyleOverride.Font.Size,
+                    block->DefaultTextStyleOverride.Font.FontObject ? block->DefaultTextStyleOverride.Font.FontObject->GetName() : "null"
+                );
+                ++logged;
+            }
+            LOG_INFO("Subtitles[scan]: {} live rich text blocks listed.", logged);
+        }
+
+        // Re-applies the scale outside the subtitle trigger events: retries
+        // widgets whose styles were not resolved yet, picks up F5 changes for
+        // widgets that fire no further events, and restores everything -
+        // including the shared style class defaults - when the scale returns
+        // to 1.0, no matter which widget triggered the change. Runs from the
+        // ProcessEvent hook, gated to widget events (game thread) and
+        // throttled.
+        void MaintainSubtitleScale(const SDK::UObject* context)
+        {
+            if (KnownSubtitleWidgetCount == 0)
+                return;
+
+            // This runs on every ProcessEvent call in the game; the steady
+            // state must get out on these two compares alone.
+            const float scale = Config::SubtitleScale.Get();
+            if (scale == AppliedSubtitleScale
+                && (scale == 1.0f || UnresolvedSubtitleWidgetCount == 0))
+                return;
+
+            const ULONGLONG now = GetTickCount64();
+            if (LastSubtitleMaintenance != 0 && now - LastSubtitleMaintenance < 250)
+                return;
+            // Widgets must only be touched from the game thread. UMG widgets
+            // receive their events there, and so does the mod's own camera
+            // modifier, whose per-frame Blueprint event keeps the sweep
+            // running during dialogue and cutscene scenes where no other
+            // widget may fire an event at all.
+            if (!context)
+                return;
+            if (!(CameraModifier && context == CameraModifier)
+                && !context->IsA(SDK::UUserWidget::StaticClass()))
+                return;
+            LastSubtitleMaintenance = now;
+
+            int alive = 0;
+            for (int i = 0; i < KnownSubtitleWidgetCount; ++i) {
+                if (IsUsableObject(KnownSubtitleWidgets[i].Widget, KnownSubtitleWidgets[i].Index))
+                    KnownSubtitleWidgets[alive++] = KnownSubtitleWidgets[i];
+            }
+            KnownSubtitleWidgetCount = alive;
+
+            for (int i = 0; i < KnownSubtitleWidgetCount; ++i) {
+                KnownSubtitleWidgets[i].Resolved =
+                    ScaleSubtitleWidget(KnownSubtitleWidgets[i].Widget, scale) || scale == 1.0f;
+            }
+            RecountUnresolvedSubtitleWidgets();
+            if (scale == 1.0f) {
+                RestoreKnownTextStyles();
+                RestoreKnownStyleRows();
+            }
+            AppliedSubtitleScale = scale;
+
+            // A widget that stays unresolved across ~3 s of retries needs
+            // asset-level insight: dump diagnostics once per session.
+            static int unresolvedSweeps = 0;
+            static bool dumped = false;
+            if (scale != 1.0f && !dumped) {
+                bool anyUnresolved = false;
+                for (int i = 0; i < KnownSubtitleWidgetCount && !anyUnresolved; ++i)
+                    anyUnresolved = !KnownSubtitleWidgets[i].Resolved;
+                if (anyUnresolved && ++unresolvedSweeps >= 12) {
+                    dumped = true;
+                    int lines = 0;
+                    for (int i = 0; i < KnownSubtitleWidgetCount; ++i) {
+                        if (!KnownSubtitleWidgets[i].Resolved)
+                            DumpSubtitleTree(KnownSubtitleWidgets[i].Widget, 0, lines);
+                    }
+                    DumpLiveRichTextBlocks();
+                }
+            }
+        }
+
+        bool IsSwapTargetGauge(const SDK::UObject* object)
+        {
+            return object->IsA(EnemyHealthGaugeClassName)
+                || object->IsA(BossHealthGaugeClassName);
+        }
+
+
+        void CaptureGaugeDonor(const SDK::UObject* object)
+        {
+            if (IsUsableObjectOfClass(GaugeDonorMaterial, GaugeDonorMaterialIndex, SDK::UMaterialInterface::StaticClass()))
+                return;
+
+            const auto* widget = static_cast<const SDK::UAibouHudHealthWidget*>(object);
+            auto* gauge = widget->Gauge;
+            auto* resource = gauge ? gauge->Brush.ResourceObject : nullptr;
+            if (!resource)
+                return;
+
+            // At construct the brush still holds the material asset; after the
+            // first update it holds the dynamic instance, whose parent is the
+            // asset we want. Brushes can also hold plain textures - only a
+            // material is a usable donor.
+            SDK::UObject* donor = resource;
+            if (resource->IsA(SDK::UMaterialInstanceDynamic::StaticClass()))
+                donor = static_cast<SDK::UMaterialInstanceDynamic*>(resource)->Parent;
+            if (!donor || !donor->IsA(SDK::UMaterialInterface::StaticClass()))
+                return;
+
+            GaugeDonorMaterial = static_cast<SDK::UMaterialInterface*>(donor);
+            GaugeDonorMaterialIndex = GaugeDonorMaterial->Index;
+
+            LOG_INFO("Enemy Gauge Fix: Captured donor material {}.", GaugeDonorMaterial->GetName());
+            LogMaterialChain("buddy (working)", GaugeDonorMaterial);
+        }
+
+        struct GaugeSwapStyle
+        {
+            SDK::FLinearColor Body;
+            SDK::FLinearColor Diff;
+            SDK::FLinearColor NoiseBase;
+            SDK::FLinearColor NoiseSecondary;
+            float ScaleX;
+            float ScaleY;
+        };
+
+        void RegisterSwappedGauge(SDK::UMaterialInstanceDynamic* material, const SDK::FLinearColor& diffColor)
+        {
+            for (int i = 0; i < SwappedGaugeCount; ++i) {
+                if (SwappedGauges[i].Material == material)
+                    return;
+            }
+
+            if (SwappedGaugeCount >= static_cast<int>(std::size(SwappedGauges))) {
+                // Compact dead entries (gauges are transient widgets).
+                int alive = 0;
+                for (int i = 0; i < SwappedGaugeCount; ++i) {
+                    if (IsUsableObject(SwappedGauges[i].Material, SwappedGauges[i].Index))
+                        SwappedGauges[alive++] = SwappedGauges[i];
+                }
+                SwappedGaugeCount = alive;
+                if (SwappedGaugeCount >= static_cast<int>(std::size(SwappedGauges)))
+                    return;
+            }
+
+            SwappedGauges[SwappedGaugeCount++] = {material, material->Index, 0.0f, -1.0f, false, diffColor};
+        }
+
+        // Keeps the preview baseline in sync when the game applies real damage.
+        void UpdateRegisteredGaugeFill(SDK::UImage* gauge, float fill)
+        {
+            auto* resource = gauge ? gauge->Brush.ResourceObject : nullptr;
+            if (!resource)
+                return;
+            for (int i = 0; i < SwappedGaugeCount; ++i) {
+                if (SwappedGauges[i].Material == resource) {
+                    SwappedGauges[i].GameFillrate = fill;
+                    return;
+                }
+            }
+        }
+
+        // Reads a scalar parameter straight from the dynamic instance's
+        // override array. K2_GetScalarParameterValue would dispatch through
+        // ProcessEvent (re-entering the mod's own hook) on every read at the
+        // input-poll rate; the game writes these parameters onto the instance
+        // itself, so the override array is authoritative here. Returns
+        // fallback while the game has not written the parameter yet.
+        float ReadOverriddenScalar(const SDK::UMaterialInstanceDynamic* material, const SDK::FName& name, float fallback)
+        {
+            for (const auto& scalar : material->ScalarParameterValues) {
+                if (scalar.ParameterInfo.Name == name)
+                    return scalar.ParameterValue;
+            }
+            return fallback;
+        }
+
+        // The game keeps writing its damage prediction (aiming with the bow)
+        // to PredictionRatio, which the donor graph does not know. Render the
+        // preview through the donor's diff layer instead: drop the solid fill
+        // to the post-hit value and show the would-be loss as a full-height
+        // bright segment. Called from the input poll.
+        void UpdateGaugePredictions()
+        {
+            if (!Config::FixEnemyGauge || SwappedGaugeCount == 0)
+                return;
+
+            for (int i = 0; i < SwappedGaugeCount; ++i) {
+                auto& entry = SwappedGauges[i];
+                if (!IsUsableObject(entry.Material, entry.Index))
+                    continue;
+
+                const float prediction = ReadOverriddenScalar(entry.Material, PredictionRatioParamName, 0.0f);
+                if (prediction <= 0.0f) {
+                    if (entry.PreviewActive) {
+                        entry.PreviewActive = false;
+                        entry.LastPrediction = 0.0f;
+                        entry.Material->SetScalarParameterValue(FillrateParamName, entry.GameFillrate);
+                        entry.Material->SetScalarParameterValue(DiffFillrateParamName, entry.GameFillrate);
+                        entry.Material->SetVectorParameterValue(DiffGaugeBodyColorParamName, entry.DiffColor);
+                    }
+                    else {
+                        // Track the authoritative fill while not previewing.
+                        entry.GameFillrate = ReadOverriddenScalar(entry.Material, FillrateParamName, entry.GameFillrate);
+                    }
+                    continue;
+                }
+
+                if (entry.PreviewActive && prediction == entry.LastPrediction)
+                    continue;
+                entry.LastPrediction = prediction;
+                entry.PreviewActive = true;
+                if (entry.GameFillrate < 0.0f)
+                    entry.GameFillrate = ReadOverriddenScalar(entry.Material, FillrateParamName, 0.0f);
+
+                const float previewFill = entry.GameFillrate - prediction > 0.0f
+                    ? entry.GameFillrate - prediction
+                    : 0.0f;
+                entry.Material->SetVectorParameterValue(DiffGaugeBodyColorParamName, SDK::FLinearColor{1.0f, 0.90f, 0.35f, 1.0f});
+                entry.Material->SetScalarParameterValue(DiffFillrateParamName, entry.GameFillrate);
+                entry.Material->SetScalarParameterValue(FillrateParamName, previewFill);
+            }
+        }
+
+        // The enemy status gauge materials map their fill through view
+        // coordinates and break above ~2560x1440 (the fill shrinks, shifts,
+        // or vanishes - a game bug). Re-base those gauges onto the
+        // resolution-safe material of the buddy gauge; when the swap happens
+        // at construct time, the game builds its dynamic instance on top of
+        // the donor and drives all parameters itself.
+        void SwapGaugeMaterial(
+            SDK::UObject* object,
+            SDK::UImage* gauge,
+            const GaugeSwapStyle& style,
+            bool applyValues,
+            float fillRate,
+            float diffFillRate)
+        {
+            // The original material is healthy at common resolutions.
+            if (Screen::ResX <= 2560 && Screen::ResY <= 1440)
+                return;
+            if (!IsUsableObjectOfClass(GaugeDonorMaterial, GaugeDonorMaterialIndex, SDK::UMaterialInterface::StaticClass()))
+                return;
+            if (!gauge)
+                return;
+
+            // Once swapped, the widget's own update events fetch the brush
+            // instance via GetDynamicMaterial and drive Fillrate/DiffFillrate
+            // themselves - no mirroring wanted (it would stomp the game's
+            // easing logic). Style (colors, fit) is reapplied every time so
+            // the INI values remain F5-tunable.
+            auto* resource = gauge->Brush.ResourceObject;
+            const bool alreadySwapped = resource
+                && resource->IsA(SDK::UMaterialInstanceDynamic::StaticClass())
+                && static_cast<SDK::UMaterialInstanceDynamic*>(resource)->Parent == GaugeDonorMaterial;
+
+            SDK::UMaterialInstanceDynamic* material = nullptr;
+            if (alreadySwapped) {
+                material = static_cast<SDK::UMaterialInstanceDynamic*>(resource);
+            }
+            else {
+                // One-shot comparison log of the broken original chain before
+                // it is replaced.
+                static bool originalChainLogged = false;
+                if (!originalChainLogged && resource) {
+                    originalChainLogged = true;
+                    LogMaterialChain("enemy (broken, pre-swap)", resource);
+                }
+
+                gauge->SetBrushFromMaterial(GaugeDonorMaterial);
+                material = gauge->GetDynamicMaterial();
+                if (!material)
+                    return;
+
+                // Only a swap that happens mid-update (gauge existed before
+                // the donor was captured) seeds the current values; from the
+                // next update on the game drives them.
+                if (applyValues) {
+                    material->SetScalarParameterValue(FillrateParamName, fillRate);
+                    material->SetScalarParameterValue(DiffFillrateParamName, diffFillRate);
+                }
+
+                static SDK::FName loggedClasses[8]{};
+                static int loggedCount = 0;
+                const SDK::FName className = object->Class->Name;
+                bool seen = false;
+                for (int i = 0; i < loggedCount; ++i) {
+                    if (loggedClasses[i] == className) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) {
+                    if (loggedCount < 8)
+                        loggedClasses[loggedCount++] = className;
+                    LOG_INFO(
+                        "Enemy Gauge Fix: Swapped gauge material of {} ({}).",
+                        object->GetName(),
+                        object->Class->GetName()
+                    );
+                }
+            }
+
+            RegisterSwappedGauge(material, style.Diff);
+
+            // Recolor: the donor renders the buddy blue. Confirmed parameter
+            // set of MIF_UI_HUD_BuddyHealthGauge_01: GaugeBodyColor (the blue
+            // body), DiffGaugeBodyColor (damage diff), and two noise overlay
+            // colors. The noise layers multiply into the fill - zeroing them
+            // blacks the bar out - so they keep their original brightness and
+            // alpha, only tinted toward the target color.
+            material->SetVectorParameterValue(GaugeBodyColorParamName, style.Body);
+            material->SetVectorParameterValue(DiffGaugeBodyColorParamName, style.Diff);
+            material->SetVectorParameterValue(NoiseBaseColorParamName, style.NoiseBase);
+            material->SetVectorParameterValue(NoiseSecondaryColorParamName, style.NoiseSecondary);
+
+            // Fit: squeeze the fill visual into the gauge frame; tunable via
+            // the INI and reapplied on every update for live F5 tuning.
+            gauge->SetRenderTransformPivot(SDK::FVector2D(0.5, 0.5));
+            gauge->SetRenderScale(SDK::FVector2D(
+                static_cast<double>(style.ScaleX),
+                static_cast<double>(style.ScaleY)
+            ));
+        }
+
+        GaugeSwapStyle HealthGaugeStyle(bool isBossGauge)
+        {
+            return {
+                .Body = {0.78f, 0.09f, 0.07f, 1.0f},
+                .Diff = {1.0f, 0.30f, 0.23f, 1.0f},
+                .NoiseBase = {0.29f, 0.10f, 0.08f, 0.30f},
+                .NoiseSecondary = {0.20f, 0.08f, 0.06f, 0.40f},
+                .ScaleX = isBossGauge ? Config::BossFillScaleX.Get() : Config::GaugeFillScaleX.Get(),
+                .ScaleY = isBossGauge ? Config::BossFillScaleY.Get() : Config::GaugeFillScaleY.Get(),
+            };
+        }
+
+        GaugeSwapStyle StaggerGaugeStyle()
+        {
+            return {
+                .Body = {0.82f, 0.60f, 0.07f, 1.0f},
+                .Diff = {1.0f, 0.85f, 0.30f, 1.0f},
+                .NoiseBase = {0.30f, 0.24f, 0.06f, 0.30f},
+                .NoiseSecondary = {0.22f, 0.18f, 0.05f, 0.40f},
+                .ScaleX = Config::StaggerFillScaleX.Get(),
+                .ScaleY = Config::StaggerFillScaleY.Get(),
+            };
+        }
+
+        void HookedProcessEvent(const SDK::UObject* context, SDK::UFunction* function, void* params)
+        {
+            using ProcessEventFn = void (*)(const SDK::UObject*, SDK::UFunction*, void*);
+
+            // This runs for every ProcessEvent call in the game. The FName
+            // comparison comes first because it is the most selective check and
+            // costs only two integer compares.
+            if (context && function) {
+                if (function->Name == KuRadialBlurStartName
+                    && Config::DisableKuAttackRadialBlur
+                    && context->IsA(KuRadialBlurClassName)) {
+                    LOG_INFO("Ku Attack Effects: Suppressed ultrawide-incompatible radial blur {}.", context->GetName());
+                    return;
+                }
+
+                if (function->Name == FinisherBlurStartName
+                    && Config::DisableFinisherConcentrationBlur
+                    && context->IsA(FinisherBlurClassName)
+                    && (LastCameraProfile == CameraProfile::Finisher || IsFinisherAbilityActive())) {
+                    LOG_INFO(
+                        "Finisher Effects: Suppressed ultrawide-incompatible concentration blur {}.",
+                        context->GetName()
+                    );
+                    return;
+                }
+            }
+
+            ProcessEventHook.original<ProcessEventFn>()(context, function, params);
+
+            // After the widget's own Construct logic so the swap wins. A swap
+            // at construct time lets the game build its dynamic material on
+            // top of the donor and drive every parameter itself.
+            if (context && function
+                && function->Name == WidgetConstructName
+                && Config::FixEnemyGauge) {
+                if (context->IsA(HealthWidgetClassName)) {
+                    if (context->IsA(BuddyHealthGaugeClassName)) {
+                        CaptureGaugeDonor(context);
+                    }
+                    else if (IsSwapTargetGauge(context)) {
+                        auto* widget = static_cast<SDK::UAibouHudHealthWidget*>(const_cast<SDK::UObject*>(context));
+                        SwapGaugeMaterial(
+                            widget,
+                            widget->Gauge,
+                            HealthGaugeStyle(context->IsA(BossHealthGaugeClassName)),
+                            false, 0.0f, 0.0f
+                        );
+                    }
+                }
+                else if (context->IsA(StaggerWidgetClassName)) {
+                    auto* widget = static_cast<SDK::UAibouStatusStaggerGaugeWidget*>(const_cast<SDK::UObject*>(context));
+                    SwapGaugeMaterial(widget, widget->Gauge, StaggerGaugeStyle(), false, 0.0f, 0.0f);
+                }
+            }
+
+            // Subtitle scaling. Construct covers freshly created widgets; the
+            // per-line events (telop start, dialogue play) cover pooled
+            // conversation items that skip Construct on reuse and pick up
+            // F5-changed values on the next spoken line.
+            if (context && function
+                && (function->Name == WidgetConstructName
+                    || function->Name == TelopStartEventName
+                    || function->Name == DialoguePlayEventName)
+                && (context->IsA(ConversationItemClassName)
+                    || context->IsA(ConversationContainerClassName)
+                    || context->IsA(DialogueWidgetClassName))) {
+                ApplySubtitleScale(static_cast<SDK::UWidget*>(const_cast<SDK::UObject*>(context)));
+            }
+            MaintainSubtitleScale(context);
+
+            if (context && function
+                && params
+                && Config::FixEnemyGauge) {
+                struct UpdateParams
+                {
+                    float NormalizedOldValue;
+                    float NormalizedNewValue;
+                    bool FlagA;
+                    bool FlagB;
+                };
+
+                if (function->Name == HealthUpdateEventName
+                    && context->IsA(HealthWidgetClassName)) {
+                    if (context->IsA(BuddyHealthGaugeClassName)) {
+                        CaptureGaugeDonor(context);
+                    }
+                    else if (IsSwapTargetGauge(context)) {
+                        const auto* update = static_cast<const UpdateParams*>(params);
+                        auto* widget = static_cast<SDK::UAibouHudHealthWidget*>(const_cast<SDK::UObject*>(context));
+                        SwapGaugeMaterial(
+                            widget,
+                            widget->Gauge,
+                            HealthGaugeStyle(context->IsA(BossHealthGaugeClassName)),
+                            true,
+                            update->NormalizedNewValue,
+                            update->NormalizedOldValue
+                        );
+                        UpdateRegisteredGaugeFill(widget->Gauge, update->NormalizedNewValue);
+                    }
+                }
+                else if (function->Name == StaggerUpdateEventName
+                    && context->IsA(StaggerWidgetClassName)) {
+                    const auto* update = static_cast<const UpdateParams*>(params);
+                    auto* widget = static_cast<SDK::UAibouStatusStaggerGaugeWidget*>(const_cast<SDK::UObject*>(context));
+                    SwapGaugeMaterial(
+                        widget,
+                        widget->Gauge,
+                        StaggerGaugeStyle(),
+                        true,
+                        update->NormalizedNewValue,
+                        update->NormalizedOldValue
+                    );
+                    UpdateRegisteredGaugeFill(widget->Gauge, update->NormalizedNewValue);
+                }
+            }
+
+            if (context == CameraModifier && function == BlueprintModifyCameraFunction && params)
+                ApplyModifierOutput(*static_cast<BlueprintModifyCameraParams*>(params));
+        }
+
+        bool EnsureProcessEventHook()
+        {
+            if (ProcessEventHook)
+                return true;
+            if (!SDK::Offsets::ProcessEvent)
+                return false;
+
+            auto* address = reinterpret_cast<std::uint8_t*>(GetModuleHandle(nullptr)) + SDK::Offsets::ProcessEvent;
+            ProcessEventHook = safetyhook::create_inline(address, HookedProcessEvent);
+            if (!ProcessEventHook) {
+                LOG_ERROR("Camera Adjustments: Failed to hook ProcessEvent for the native camera modifier.");
+                return false;
+            }
+
+            LOG_INFO("Camera Adjustments: Installed shared native event hook.");
+            return true;
+        }
+
+        void ResolveCameraEffectNames()
+        {
+            if (EffectNamesResolved)
+                return;
+
+            const ULONGLONG now = GetTickCount64();
+            if (LastEffectNameResolve != 0 && now - LastEffectNameResolve < EffectSearchIntervalMs)
+                return;
+            LastEffectNameResolve = now;
+
+            // FName pool lookups through the game's own name system. Unlike the
+            // Blueprint StaticClass()/GetFunction() lookups this replaced, these
+            // never scan the object array and work before the effect assets load.
+            KuRadialBlurClassName = SDK::UFXC_ACT_Bloom_RingRadialBlur_01_C::StaticName();
+            KuRadialBlurStartName = SDK::BasicFilesImplUtils::StringToName(L"EV_PER_Start_Blur");
+            FinisherBlurClassName = SDK::UFXC_ACT_PLY001_InConcentration_01_C::StaticName();
+            FinisherBlurStartName = SDK::BasicFilesImplUtils::StringToName(L"EV_PER_Start");
+            WidgetConstructName = SDK::BasicFilesImplUtils::StringToName(L"Construct");
+            HealthWidgetClassName = SDK::UAibouHudHealthWidget::StaticName();
+            HealthUpdateEventName = SDK::BasicFilesImplUtils::StringToName(L"OnUpdateHealthValue");
+            BuddyHealthGaugeClassName = SDK::BasicFilesImplUtils::StringToName(L"WBP_BuddyHealthGauge_C");
+            EnemyHealthGaugeClassName = SDK::BasicFilesImplUtils::StringToName(L"WBP_EnemyHealthGauge_C");
+            BossHealthGaugeClassName = SDK::UWBP_BossHealthGauge_C::StaticName();
+            StaggerWidgetClassName = SDK::UAibouStatusStaggerGaugeWidget::StaticName();
+            StaggerUpdateEventName = SDK::BasicFilesImplUtils::StringToName(L"OnUpdateStaggerValue");
+            ConversationItemClassName = SDK::UAibouConversationItemWidget::StaticName();
+            ConversationContainerClassName = SDK::UAibouConversationContainerWidget::StaticName();
+            DialogueWidgetClassName = SDK::UAibouDialogueWidget::StaticName();
+            TelopStartEventName = SDK::BasicFilesImplUtils::StringToName(L"PlayStartTelop");
+            DialoguePlayEventName = SDK::BasicFilesImplUtils::StringToName(L"BP_OnPlayDialogue");
+            RichTextStyleRowStructName = SDK::BasicFilesImplUtils::StringToName(L"RichTextStyleRow");
+            FillrateParamName = SDK::BasicFilesImplUtils::StringToName(L"Fillrate");
+            DiffFillrateParamName = SDK::BasicFilesImplUtils::StringToName(L"DiffFillrate");
+            DiffGaugeBodyColorParamName = SDK::BasicFilesImplUtils::StringToName(L"DiffGaugeBodyColor");
+            GaugeBodyColorParamName = SDK::BasicFilesImplUtils::StringToName(L"GaugeBodyColor");
+            NoiseBaseColorParamName = SDK::BasicFilesImplUtils::StringToName(L"NoiseBaseColor");
+            NoiseSecondaryColorParamName = SDK::BasicFilesImplUtils::StringToName(L"NoiseSecondaryColor");
+            PredictionRatioParamName = SDK::BasicFilesImplUtils::StringToName(L"PredictionRatio");
+
+            EffectNamesResolved = !KuRadialBlurClassName.IsNone()
+                && !KuRadialBlurStartName.IsNone()
+                && !FinisherBlurClassName.IsNone()
+                && !FinisherBlurStartName.IsNone()
+                && !WidgetConstructName.IsNone()
+                && !HealthWidgetClassName.IsNone()
+                && !HealthUpdateEventName.IsNone()
+                && !BuddyHealthGaugeClassName.IsNone()
+                && !EnemyHealthGaugeClassName.IsNone()
+                && !BossHealthGaugeClassName.IsNone()
+                && !FillrateParamName.IsNone()
+                && !DiffFillrateParamName.IsNone()
+                && !DiffGaugeBodyColorParamName.IsNone();
+            if (EffectNamesResolved)
+                LOG_INFO("Camera Effects: Event match names resolved.");
+            else
+                LOG_WARN("Camera Effects: Event match names were not resolved; retrying.");
+        }
+
+        bool BeginFreezeSlomo(SDK::UAibouSlomoSubsystem* subsystem, SDK::FAibouSlomoHandle& handle)
+        {
+            struct Params
+            {
+                SDK::FAibouSlomoHandle Handle{};
+                float Rate = 0.0f;
+                int32_t Priority = 0;
+            };
+            static_assert(sizeof(Params) == 0x10);
+
+            static SDK::UFunction* function = nullptr;
+            if (!function && subsystem && subsystem->Class) {
+                function = subsystem->Class->GetFunction("AibouSlomoSubsystem", "Begin");
+            }
+            if (!function)
+                return false;
+
+            Params params{
+                .Rate = FreezeTimeDilation,
+                .Priority = FreezeSlomoPriority,
+            };
+            const auto flags = function->FunctionFlags;
+            function->FunctionFlags |= 0x400;
+            subsystem->ProcessEvent(function, &params);
+            function->FunctionFlags = flags;
+            handle = params.Handle;
+            return handle.Handle != 0;
+        }
+
+        bool EndFreezeSlomo(SDK::UAibouSlomoSubsystem* subsystem, const SDK::FAibouSlomoHandle& handle)
+        {
+            struct Params
+            {
+                SDK::FAibouSlomoHandle Handle{};
+            };
+            static_assert(sizeof(Params) == 0x8);
+
+            static SDK::UFunction* function = nullptr;
+            if (!function && subsystem && subsystem->Class) {
+                function = subsystem->Class->GetFunction("AibouSlomoSubsystem", "End");
+            }
+            if (!function)
+                return false;
+
+            Params params{.Handle = handle};
+            const auto flags = function->FunctionFlags;
+            function->FunctionFlags |= 0x400;
+            subsystem->ProcessEvent(function, &params);
+            function->FunctionFlags = flags;
+            return true;
+        }
+
+        std::optional<float> GetCurrentSlomoRate(SDK::UAibouSlomoSubsystem* subsystem)
+        {
+            struct Params
+            {
+                float ReturnValue = 0.0f;
+            };
+            static_assert(sizeof(Params) == 0x4);
+
+            static SDK::UFunction* function = nullptr;
+            if (!function && subsystem && subsystem->Class) {
+                function = subsystem->Class->GetFunction("AibouSlomoSubsystem", "GetCurrentSlomoRate");
+            }
+            if (!function)
+                return std::nullopt;
+
+            Params params{};
+            const auto flags = function->FunctionFlags;
+            function->FunctionFlags |= 0x400;
+            subsystem->ProcessEvent(function, &params);
+            function->FunctionFlags = flags;
+            return params.ReturnValue;
+        }
+
+        void EnsureCameraModifier()
+        {
+            if (IsUsableCameraModifier() || ModifierCreationFailed)
+                return;
+            if (!EnsureProcessEventHook() || !IsUsableCameraManager())
+                return;
+
+            BlueprintModifyCameraFunction = SDK::UCameraModifier::StaticClass()->GetFunction(
+                "CameraModifier",
+                "BlueprintModifyCamera"
+            );
+            if (!BlueprintModifyCameraFunction) {
+                ModifierCreationFailed = true;
+                LOG_ERROR("Camera Adjustments: Could not find BlueprintModifyCamera.");
+                return;
+            }
+
+            CameraModifier = PlayerCameraManager->AddNewCameraModifier(SDK::UCameraModifier::StaticClass());
+            if (!CameraModifier) {
+                ModifierCreationFailed = true;
+                CameraModifierIndex = -1;
+                LOG_ERROR("Camera Adjustments: Failed to create the native camera modifier.");
+                return;
+            }
+
+            CameraModifierIndex = CameraModifier->Index;
+            ModifierEventSeen = false;
+            LOG_INFO("Camera Adjustments: Created camera modifier {}.", CameraModifierIndex);
+        }
+
+        // One-shot dump of the engine's input settings plus a transition log of
+        // the process's raw-input mouse registration. Unreal registers the
+        // mouse for raw input only while the viewport captures it, so a
+        // registration that appears during gameplay proves the game reads
+        // WM_INPUT deltas (raw input) instead of legacy WM_MOUSEMOVE.
+        ULONGLONG LastRawInputPoll = 0;
+        int LastRawInputMouseState = -1;
+        bool InputSettingsLogged = false;
+
+        void LogInputDiagnostics()
+        {
+            const ULONGLONG now = GetTickCount64();
+            if (LastRawInputPoll != 0 && now - LastRawInputPoll < 500)
+                return;
+            LastRawInputPoll = now;
+
+            if (!InputSettingsLogged) {
+                if (const auto* inputSettings = SDK::UInputSettings::GetDefaultObj()) {
+                    InputSettingsLogged = true;
+                    LOG_INFO(
+                        "Input Diagnostics: InputSettings: MouseSmoothing={}, FOVScaling={} (FOVScale={:.5f}), "
+                        "CaptureMouseOnLaunch={}, ViewportCaptureMode={}, ViewportLockMode={}.",
+                        inputSettings->bEnableMouseSmoothing != 0,
+                        inputSettings->bEnableFOVScaling != 0,
+                        inputSettings->FOVScale,
+                        inputSettings->bCaptureMouseOnLaunch != 0,
+                        static_cast<int>(inputSettings->DefaultViewportMouseCaptureMode),
+                        static_cast<int>(inputSettings->DefaultViewportMouseLockMode)
+                    );
+                }
+            }
+
+            RAWINPUTDEVICE devices[16]{};
+            UINT deviceCount = static_cast<UINT>(std::size(devices));
+            const UINT result = GetRegisteredRawInputDevices(devices, &deviceCount, sizeof(RAWINPUTDEVICE));
+            if (result == static_cast<UINT>(-1))
+                return; // more than 16 registrations or an API error; skip this poll
+
+            int mouseState = 0;
+            DWORD mouseFlags = 0;
+            for (UINT i = 0; i < result; ++i) {
+                // HID usage page 0x01 (Generic Desktop), usage 0x02 (Mouse).
+                if (devices[i].usUsagePage == 0x01 && devices[i].usUsage == 0x02) {
+                    mouseState = 1;
+                    mouseFlags = devices[i].dwFlags;
+                    break;
+                }
+            }
+
+            if (mouseState == LastRawInputMouseState)
+                return;
+            LastRawInputMouseState = mouseState;
+            if (mouseState == 1) {
+                LOG_INFO(
+                    "Input Diagnostics: Raw input mouse registration is ACTIVE (flags=0x{:X}); "
+                    "the game reads raw WM_INPUT mouse deltas.",
+                    mouseFlags
+                );
+            }
+            else {
+                LOG_INFO(
+                    "Input Diagnostics: No raw input mouse registration; "
+                    "the game is currently using legacy mouse input."
+                );
+            }
+        }
+
+        bool IsGameWindowForeground()
+        {
+            // Through Focus: with the background-behaviour option enabled the
+            // game is handed its own window while it is in the background, and
+            // the hotkeys must keep seeing the real state.
+            return Focus::IsGameWindowForeground();
+        }
+
+        bool WasPressed(int virtualKey, bool& wasDown)
+        {
+            const bool isDown = (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
+            const bool pressed = isDown && !wasDown;
+            wasDown = isDown;
+            return pressed;
+        }
+
+        void ClearHotkeyState()
+        {
+            F6WasDown = F7WasDown = F8WasDown = F9WasDown = F10WasDown = false;
+            Numpad2WasDown = Numpad4WasDown = Numpad6WasDown = Numpad8WasDown = false;
+            ArrowLeftWasDown = ArrowRightWasDown = ArrowUpWasDown = ArrowDownWasDown = false;
+        }
+
+        void LogSettings(std::string_view reason)
+        {
+            LOG_INFO(
+                "Camera Adjustments ({}): FOV {:+.2f} | Distance {:+.2f} | Position X {:+.3f}, Y {:+.3f}",
+                reason,
+                RuntimeSettings.FOVOffset,
+                RuntimeSettings.DistanceOffset,
+                RuntimeSettings.HorizontalOffset,
+                RuntimeSettings.VerticalOffset
+            );
+        }
+
+        void LogProfileSettings(
+            std::string_view profile,
+            const Settings& settings,
+            bool useGameplayValues,
+            std::string_view reason
+        )
+        {
+            if (useGameplayValues) {
+                LOG_INFO("{} Camera Adjustments ({}): Using current gameplay values.", profile, reason);
+                return;
+            }
+
+            LOG_INFO(
+                "{} Camera Adjustments ({}): FOV {:+.2f} | Distance {:+.2f} | Position X {:+.3f}, Y {:+.3f}",
+                profile,
+                reason,
+                settings.FOVOffset,
+                settings.DistanceOffset,
+                settings.HorizontalOffset,
+                settings.VerticalOffset
+            );
+        }
+
+        void LoadSettingsFromConfig(std::string_view reason)
+        {
+            InitialSettings = {
+                .FOVOffset = Config::CameraFOVOffset.Get(),
+                .DistanceOffset = Config::CameraDistanceOffset.Get(),
+                .HorizontalOffset = Config::CameraHorizontalOffset.Get(),
+                .VerticalOffset = Config::CameraVerticalOffset.Get(),
+            };
+            RuntimeSettings = InitialSettings;
+            InitialCombatSettings = {
+                .FOVOffset = Config::CombatFOVOffset.Get(),
+                .DistanceOffset = Config::CombatDistanceOffset.Get(),
+                .HorizontalOffset = Config::CombatHorizontalOffset.Get(),
+                .VerticalOffset = Config::CombatVerticalOffset.Get(),
+            };
+            CombatSettings = InitialCombatSettings;
+            InitialCombatUseGameplayValues = Config::CombatUseGameplayValues.Get();
+            CombatUseGameplayValues = InitialCombatUseGameplayValues;
+            InitialVehicleSettings = {
+                .FOVOffset = Config::VehicleFOVOffset.Get(),
+                .DistanceOffset = Config::VehicleDistanceOffset.Get(),
+                .HorizontalOffset = Config::VehicleHorizontalOffset.Get(),
+                .VerticalOffset = Config::VehicleVerticalOffset.Get(),
+            };
+            VehicleSettings = InitialVehicleSettings;
+            InitialVehicleUseGameplayValues = Config::VehicleUseGameplayValues.Get();
+            VehicleUseGameplayValues = InitialVehicleUseGameplayValues;
+            InitialObstructedSettings = {
+                .FOVOffset = Config::ObstructedFOVOffset.Get(),
+                .DistanceOffset = Config::ObstructedDistanceOffset.Get(),
+                .HorizontalOffset = Config::ObstructedHorizontalOffset.Get(),
+                .VerticalOffset = Config::ObstructedVerticalOffset.Get(),
+            };
+            ObstructedSettings = InitialObstructedSettings;
+            InitialObstructedUseGameplayValues = Config::ObstructedUseGameplayValues.Get();
+            ObstructedUseGameplayValues = InitialObstructedUseGameplayValues;
+            InitialKuAttackSettings = {
+                .FOVOffset = Config::KuAttackFOVOffset.Get(),
+                .DistanceOffset = Config::KuAttackDistanceOffset.Get(),
+                .HorizontalOffset = Config::KuAttackHorizontalOffset.Get(),
+                .VerticalOffset = Config::KuAttackVerticalOffset.Get(),
+            };
+            KuAttackSettings = InitialKuAttackSettings;
+            InitialKuAttackUseGameplayValues = Config::KuAttackUseGameplayValues.Get();
+            KuAttackUseGameplayValues = InitialKuAttackUseGameplayValues;
+            InitialFinisherSettings = {
+                .FOVOffset = Config::FinisherFOVOffset.Get(),
+                .DistanceOffset = Config::FinisherDistanceOffset.Get(),
+                .HorizontalOffset = Config::FinisherHorizontalOffset.Get(),
+                .VerticalOffset = Config::FinisherVerticalOffset.Get(),
+            };
+            FinisherSettings = InitialFinisherSettings;
+            InitialFinisherUseGameplayValues = Config::FinisherUseGameplayValues.Get();
+            FinisherUseGameplayValues = InitialFinisherUseGameplayValues;
+            LastCameraProfile = CameraProfile::None;
+            BlendInitialized = false;
+            BlendPaceObstructed = false;
+            LastObstructedTick = 0;
+
+            if (Config::DisableCameraLag)
+                LOG_INFO("Camera Smoothing ({}): Camera lag will be disabled; the camera follows input 1:1.", reason);
+            if (Config::DisableMouseSmoothing)
+                LOG_INFO("Camera Smoothing ({}): The engine's mouse smoothing will be disabled.", reason);
+
+            if (!Config::AdjustCamera) {
+                LOG_INFO("Camera Adjustments ({}): Disabled.", reason);
+                return;
+            }
+
+            LogSettings(reason);
+            if (!Config::AdjustCombatCamera) {
+                LOG_INFO("Combat Camera Adjustments: Disabled.");
+            }
+            else {
+                LogProfileSettings("Combat", CombatSettings, CombatUseGameplayValues, reason);
+            }
+
+            if (!Config::AdjustVehicleCamera) {
+                LOG_INFO("Vehicle Camera Adjustments: Disabled.");
+            }
+            else {
+                LogProfileSettings("Vehicle", VehicleSettings, VehicleUseGameplayValues, reason);
+            }
+
+            if (!Config::AdjustObstructedCamera) {
+                LOG_INFO("Obstructed Camera Adjustments: Disabled.");
+            }
+            else {
+                LogProfileSettings("Obstructed", ObstructedSettings, ObstructedUseGameplayValues, reason);
+            }
+
+            if (!Config::AdjustKuAttackCamera) {
+                LOG_INFO("Ku Attack Camera Adjustments: Disabled.");
+            }
+            else if (KuAttackUseGameplayValues) {
+                LOG_INFO("Ku Attack Camera Adjustments: Using current gameplay values.");
+            }
+            else {
+                LOG_INFO(
+                    "Ku Attack Camera Adjustments: FOV {:+.2f} | Distance {:+.2f} | Position X {:+.3f}, Y {:+.3f}",
+                    KuAttackSettings.FOVOffset,
+                    KuAttackSettings.DistanceOffset,
+                    KuAttackSettings.HorizontalOffset,
+                    KuAttackSettings.VerticalOffset
+                );
+            }
+
+            if (!Config::AdjustFinisherCamera) {
+                LOG_INFO("Finisher Camera Adjustments: Disabled.");
+            }
+            else if (FinisherUseGameplayValues) {
+                LOG_INFO("Finisher Camera Adjustments: Using current gameplay values.");
+            }
+            else {
+                LOG_INFO(
+                    "Finisher Camera Adjustments: FOV {:+.2f} | Distance {:+.2f} | Position X {:+.3f}, Y {:+.3f}",
+                    FinisherSettings.FOVOffset,
+                    FinisherSettings.DistanceOffset,
+                    FinisherSettings.HorizontalOffset,
+                    FinisherSettings.VerticalOffset
+                );
+            }
+        }
+
+        Config::CameraValues ToConfigValues(const Settings& settings)
+        {
+            return {
+                .FOVOffset = settings.FOVOffset,
+                .DistanceOffset = settings.DistanceOffset,
+                .HorizontalOffset = settings.HorizontalOffset,
+                .VerticalOffset = settings.VerticalOffset,
+            };
+        }
+
+        void SaveRuntimeSettings()
+        {
+            const Config::CameraSaveState state{
+                .Gameplay = ToConfigValues(RuntimeSettings),
+                .Combat = {ToConfigValues(CombatSettings), CombatUseGameplayValues},
+                .Vehicle = {ToConfigValues(VehicleSettings), VehicleUseGameplayValues},
+                .Obstructed = {ToConfigValues(ObstructedSettings), ObstructedUseGameplayValues},
+                .KuAttack = {ToConfigValues(KuAttackSettings), KuAttackUseGameplayValues},
+                .Finisher = {ToConfigValues(FinisherSettings), FinisherUseGameplayValues},
+            };
+            if (!Config::SaveCameraSettings(state))
+                return;
+
+            InitialSettings = RuntimeSettings;
+            InitialCombatSettings = CombatSettings;
+            InitialCombatUseGameplayValues = CombatUseGameplayValues;
+            InitialVehicleSettings = VehicleSettings;
+            InitialVehicleUseGameplayValues = VehicleUseGameplayValues;
+            InitialObstructedSettings = ObstructedSettings;
+            InitialObstructedUseGameplayValues = ObstructedUseGameplayValues;
+            InitialKuAttackSettings = KuAttackSettings;
+            InitialKuAttackUseGameplayValues = KuAttackUseGameplayValues;
+            InitialFinisherSettings = FinisherSettings;
+            InitialFinisherUseGameplayValues = FinisherUseGameplayValues;
+            LOG_INFO("Camera Adjustments: F11 save completed; these values are now the reset baseline.");
+        }
+
+        void ToggleTimeFreeze()
+        {
+            auto* world = SDK::UWorld::GetWorld();
+            if (!world) {
+                LOG_WARN("Camera Time Freeze: No active world was found.");
+                return;
+            }
+
+            if (TimeFreezeActive) {
+                if (world == FrozenWorld
+                    && IsUsableObjectOfClass(
+                        FreezeSlomoSubsystem,
+                        FreezeSlomoSubsystemIndex,
+                        CachedClass<&SDK::UAibouSlomoSubsystem::StaticClass>()
+                    )) {
+                    if (EndFreezeSlomo(FreezeSlomoSubsystem, FreezeSlomoHandle)) {
+                        if (const auto currentRate = GetCurrentSlomoRate(FreezeSlomoSubsystem)) {
+                            LOG_INFO(
+                                "Camera Time Freeze: Removed the mod slomo layer; active game rate is now {:.4f}x.",
+                                *currentRate
+                            );
+                        }
+                        else {
+                            LOG_INFO("Camera Time Freeze: Removed the mod slomo layer.");
+                        }
+                    }
+                    else {
+                        LOG_WARN("Camera Time Freeze: Could not call the game's slomo End function.");
+                    }
+                }
+                else {
+                    LOG_INFO("Camera Time Freeze: World or slomo subsystem changed; the stale freeze handle was discarded.");
+                }
+
+                TimeFreezeActive = false;
+                FrozenWorld = nullptr;
+                FreezeSlomoSubsystem = nullptr;
+                FreezeSlomoSubsystemIndex = -1;
+                FreezeSlomoHandle = {};
+                return;
+            }
+
+            auto* slomoClass = CachedClass<&SDK::UAibouSlomoSubsystem::StaticClass>();
+            auto* subsystem = slomoClass
+                ? SDK::USubsystemBlueprintLibrary::GetWorldSubsystem(world, slomoClass)
+                : nullptr;
+            if (!subsystem || !subsystem->IsA(slomoClass)) {
+                LOG_WARN("Camera Time Freeze: The game's slomo subsystem was not available.");
+                return;
+            }
+
+            FrozenWorld = world;
+            FreezeSlomoSubsystem = static_cast<SDK::UAibouSlomoSubsystem*>(subsystem);
+            FreezeSlomoSubsystemIndex = FreezeSlomoSubsystem->Index;
+            FreezeSlomoHandle = {};
+            if (!BeginFreezeSlomo(FreezeSlomoSubsystem, FreezeSlomoHandle)) {
+                LOG_WARN("Camera Time Freeze: The game did not create a slomo handle.");
+                FrozenWorld = nullptr;
+                FreezeSlomoSubsystem = nullptr;
+                FreezeSlomoSubsystemIndex = -1;
+                return;
+            }
+
+            TimeFreezeActive = true;
+            LOG_INFO(
+                "Camera Time Freeze: Added a removable {:.4f}x slomo layer (handle {}). Press F12 to resume.",
+                FreezeTimeDilation,
+                FreezeSlomoHandle.Handle
+            );
+        }
+
+        void HandleConfigHotkeys(bool gameWindowForeground)
+        {
+            if (!gameWindowForeground) {
+                F5WasDown = false;
+                F11WasDown = false;
+                F12WasDown = false;
+                return;
+            }
+
+            if (WasPressed(VK_F5, F5WasDown) && Config::Reload())
+                LoadSettingsFromConfig("F5 reload");
+
+            if (WasPressed(VK_F11, F11WasDown))
+                SaveRuntimeSettings();
+
+            // F12 drives the overlay; the freeze follows the overlay state in
+            // SyncOverlayRequests so Escape (handled on the render thread)
+            // unfreezes exactly like a second F12.
+            if (WasPressed(VK_F12, F12WasDown))
+                Overlay::Toggle();
+        }
+
+        // Applies overlay-side state changes on the game thread: the freeze
+        // uses engine calls and the save/reload do file I/O, neither of which
+        // may run in the Present hook.
+        void SyncOverlayRequests()
+        {
+            // Only desired-state transitions call the engine, so a freeze that
+            // fails (no world yet) does not retry-spam every poll.
+            const bool wantFreeze = Overlay::IsOpen() && Config::OverlayFreeze;
+            if (wantFreeze != LastOverlayWantFreeze) {
+                LastOverlayWantFreeze = wantFreeze;
+                if (wantFreeze != TimeFreezeActive)
+                    ToggleTimeFreeze();
+            }
+
+            if (OverlayReloadRequested.exchange(false) && Config::Reload())
+                LoadSettingsFromConfig("overlay reload");
+
+            if (OverlaySaveRequested.exchange(false))
+                SaveRuntimeSettings();
+        }
+
+        bool HandleHotkeys(bool gameWindowForeground)
+        {
+            if (!Config::CameraHotkeys || !gameWindowForeground) {
+                ClearHotkeyState();
+                return false;
+            }
+
+            const bool reset = WasPressed(VK_F10, F10WasDown);
+            const bool decreaseFOV = WasPressed(VK_F6, F6WasDown);
+            const bool increaseFOV = WasPressed(VK_F7, F7WasDown);
+            const bool decreaseDistance = WasPressed(VK_F8, F8WasDown);
+            const bool increaseDistance = WasPressed(VK_F9, F9WasDown);
+            const bool decreaseHorizontal = WasPressed(VK_NUMPAD4, Numpad4WasDown);
+            const bool increaseHorizontal = WasPressed(VK_NUMPAD6, Numpad6WasDown);
+            const bool decreaseVertical = WasPressed(VK_NUMPAD2, Numpad2WasDown);
+            const bool increaseVertical = WasPressed(VK_NUMPAD8, Numpad8WasDown);
+            const bool arrowLeft = WasPressed(VK_LEFT, ArrowLeftWasDown);
+            const bool arrowRight = WasPressed(VK_RIGHT, ArrowRightWasDown);
+            const bool arrowUp = WasPressed(VK_UP, ArrowUpWasDown);
+            const bool arrowDown = WasPressed(VK_DOWN, ArrowDownWasDown);
+            const bool hasAdjustment = decreaseFOV || increaseFOV
+                || decreaseDistance || increaseDistance
+                || decreaseHorizontal || increaseHorizontal
+                || decreaseVertical || increaseVertical
+                || arrowLeft || arrowRight || arrowUp || arrowDown;
+
+            if (!reset && !hasAdjustment)
+                return false;
+
+            const bool controlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+            const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+
+            // The Shift-based profiles take their position offsets from the
+            // arrow keys: Windows suppresses Shift+Numpad through the legacy
+            // NumLock translation, so that combination cannot be polled reliably.
+            const bool shiftProfileModifier = shiftDown && !altDown;
+            const bool effDecreaseHorizontal = decreaseHorizontal || (shiftProfileModifier && arrowLeft);
+            const bool effIncreaseHorizontal = increaseHorizontal || (shiftProfileModifier && arrowRight);
+            const bool effDecreaseVertical = decreaseVertical || (shiftProfileModifier && arrowDown);
+            const bool effIncreaseVertical = increaseVertical || (shiftProfileModifier && arrowUp);
+            const bool hasEffectiveAdjustment = decreaseFOV || increaseFOV
+                || decreaseDistance || increaseDistance
+                || effDecreaseHorizontal || effIncreaseHorizontal
+                || effDecreaseVertical || effIncreaseVertical;
+
+            // Bail before any profile mutation or warning: a bare arrow key
+            // (or an arrow with the wrong modifier, e.g. Shift held while
+            // navigating a menu) must stay a silent no-op.
+            if (!reset && !hasEffectiveAdjustment)
+                return false;
+
+            if (shiftDown && altDown) {
+                LOG_WARN("Camera Adjustments: Shift cannot be combined with Alt; hotkey ignored.");
+                return false;
+            }
+
+            Settings* settings = &RuntimeSettings;
+            const Settings* initialSettings = &InitialSettings;
+            bool* useGameplayValues = nullptr;
+            const bool* initialUseGameplayValues = nullptr;
+            std::string_view profile = "Gameplay";
+
+            // The warning is reserved for deliberate F-key presses; arrows stay
+            // silent because they are plausible menu input.
+            const bool deliberateKey = reset || decreaseFOV || increaseFOV
+                || decreaseDistance || increaseDistance;
+
+            if (shiftDown && controlDown) {
+                if (!Config::AdjustObstructedCamera) {
+                    if (deliberateKey)
+                        LOG_WARN("Obstructed Camera Adjustments: Disabled in the INI; hotkey ignored.");
+                    return false;
+                }
+                settings = &ObstructedSettings;
+                initialSettings = &InitialObstructedSettings;
+                useGameplayValues = &ObstructedUseGameplayValues;
+                initialUseGameplayValues = &InitialObstructedUseGameplayValues;
+                profile = "Obstructed";
+            }
+            else if (shiftDown) {
+                if (!Config::AdjustVehicleCamera) {
+                    if (deliberateKey)
+                        LOG_WARN("Vehicle Camera Adjustments: Disabled in the INI; hotkey ignored.");
+                    return false;
+                }
+                settings = &VehicleSettings;
+                initialSettings = &InitialVehicleSettings;
+                useGameplayValues = &VehicleUseGameplayValues;
+                initialUseGameplayValues = &InitialVehicleUseGameplayValues;
+                profile = "Vehicle";
+            }
+            // Ctrl+Alt is also what AltGr reports on many layouts, which makes
+            // the combat profile reachable with a single modifier key.
+            else if (controlDown && altDown) {
+                if (!Config::AdjustCombatCamera) {
+                    LOG_WARN("Combat Camera Adjustments: Disabled in the INI; hotkey ignored.");
+                    return false;
+                }
+                settings = &CombatSettings;
+                initialSettings = &InitialCombatSettings;
+                useGameplayValues = &CombatUseGameplayValues;
+                initialUseGameplayValues = &InitialCombatUseGameplayValues;
+                profile = "Combat";
+            }
+            else if (controlDown) {
+                settings = &KuAttackSettings;
+                initialSettings = &InitialKuAttackSettings;
+                useGameplayValues = &KuAttackUseGameplayValues;
+                initialUseGameplayValues = &InitialKuAttackUseGameplayValues;
+                profile = "Ku Attack";
+            }
+            else if (altDown) {
+                settings = &FinisherSettings;
+                initialSettings = &InitialFinisherSettings;
+                useGameplayValues = &FinisherUseGameplayValues;
+                initialUseGameplayValues = &InitialFinisherUseGameplayValues;
+                profile = "Finisher";
+            }
+
+            const Settings previousSettings = *settings;
+            const bool previousUseGameplayValues = useGameplayValues && *useGameplayValues;
+
+            if (reset) {
+                *settings = *initialSettings;
+                if (useGameplayValues)
+                    *useGameplayValues = *initialUseGameplayValues;
+            }
+            else {
+                if (useGameplayValues && *useGameplayValues) {
+                    // Seed from what is currently rendered so the first edit
+                    // does not pop (during a fight that is the combat profile).
+                    *settings = *ActiveGameplaySettings();
+                    *useGameplayValues = false;
+                }
+
+                if (decreaseFOV)
+                    settings->FOVOffset = std::clamp(settings->FOVOffset - Config::CameraFOVStep.Get(), -60.0f, 60.0f);
+                if (increaseFOV)
+                    settings->FOVOffset = std::clamp(settings->FOVOffset + Config::CameraFOVStep.Get(), -60.0f, 60.0f);
+                if (decreaseDistance)
+                    settings->DistanceOffset = std::clamp(settings->DistanceOffset - Config::CameraDistanceStep.Get(), -500.0f, 2000.0f);
+                if (increaseDistance)
+                    settings->DistanceOffset = std::clamp(settings->DistanceOffset + Config::CameraDistanceStep.Get(), -500.0f, 2000.0f);
+                if (effDecreaseHorizontal)
+                    settings->HorizontalOffset = std::clamp(settings->HorizontalOffset - Config::CameraPositionStep.Get(), MinPositionOffset, MaxPositionOffset);
+                if (effIncreaseHorizontal)
+                    settings->HorizontalOffset = std::clamp(settings->HorizontalOffset + Config::CameraPositionStep.Get(), MinPositionOffset, MaxPositionOffset);
+                if (effDecreaseVertical)
+                    settings->VerticalOffset = std::clamp(settings->VerticalOffset - Config::CameraPositionStep.Get(), MinPositionOffset, MaxPositionOffset);
+                if (effIncreaseVertical)
+                    settings->VerticalOffset = std::clamp(settings->VerticalOffset + Config::CameraPositionStep.Get(), MinPositionOffset, MaxPositionOffset);
+            }
+
+            const bool changed = SettingsDiffer(*settings, previousSettings)
+                || (useGameplayValues && *useGameplayValues != previousUseGameplayValues);
+            if (changed) {
+                // Hotkey edits must read as instant; only the automatic
+                // profile transitions are eased.
+                if (profile == "Gameplay" || profile == "Combat" || profile == "Obstructed")
+                    BlendInitialized = false;
+
+                if (profile == "Gameplay")
+                    LogSettings(reset ? "F10 reset" : "hotkey");
+                else
+                    LogProfileSettings(profile, *settings, *useGameplayValues, reset ? "F10 reset" : "hotkey");
+
+                if (profile == "Gameplay" && LastCameraProfile == CameraProfile::Combat)
+                    LOG_INFO("Camera Adjustments: The combat profile is on screen; hold Ctrl+Alt (AltGr) to adjust it.");
+                else if (profile == "Gameplay" && LastCameraProfile == CameraProfile::Vehicle && !VehicleUseGameplayValues)
+                    LOG_INFO("Camera Adjustments: The vehicle profile is on screen; hold Shift to adjust it.");
+                else if (profile == "Gameplay" && LastCameraProfile == CameraProfile::Obstructed)
+                    LOG_INFO("Camera Adjustments: The obstructed profile is on screen; hold Ctrl+Shift to adjust it.");
+            }
+            return changed;
+        }
+
+        // The vehicle interior keeps the player as the view target and only
+        // blends the camera, so the profile trigger is the game's own
+        // "is in vehicle" flag, polled through its Lua command interface.
+        ULONGLONG LastVehicleInteriorPoll = 0;
+
+        void UpdateVehicleInteriorState()
+        {
+            if (!Config::AdjustVehicleCamera || VehicleUseGameplayValues || !IsUsableActivePlayer()) {
+                PlayerInVehicleInterior = false;
+                return;
+            }
+
+            // The poll is a ProcessEvent dispatch through the game's Lua
+            // command interface; entering or leaving the interior is not a
+            // sub-200 ms event, so it does not need the full input-poll rate.
+            const ULONGLONG now = GetTickCount64();
+            if (LastVehicleInteriorPoll != 0 && now - LastVehicleInteriorPoll < 200)
+                return;
+            LastVehicleInteriorPoll = now;
+
+            auto* commandDefault = SDK::UAibouLuaObjectVehicleCommand::GetDefaultObj();
+            if (!commandDefault || !commandDefault->Class)
+                return;
+
+            static SDK::UFunction* function = nullptr;
+            if (!function)
+                function = commandDefault->Class->GetFunction("AibouLuaObjectVehicleCommand", "GetIsInVehicle");
+            if (!function)
+                return;
+
+            struct Params
+            {
+                bool ReturnValue = false;
+            };
+            static_assert(sizeof(Params) == 0x1);
+
+            Params params{};
+            const auto flags = function->FunctionFlags;
+            function->FunctionFlags |= 0x400;
+            commandDefault->ProcessEvent(function, &params);
+            function->FunctionFlags = flags;
+            PlayerInVehicleInterior = params.ReturnValue;
+        }
+
+        // The engine's global mouse smoothing lives on the UInputSettings CDO;
+        // PlayerInput re-reads the flag every input tick, so flipping the CDO
+        // bit applies immediately. The original value is kept for the F5
+        // toggle back to false.
+        SDK::UInputSettings* MouseSmoothingSettings = nullptr;
+        int MouseSmoothingSettingsIndex = -1;
+        bool OriginalMouseSmoothing = false;
+        bool MouseSmoothingOverridden = false;
+
+        void UpdateMouseSmoothingOverride()
+        {
+            const bool settingsUsable = MouseSmoothingOverridden
+                && IsUsableObjectOfClass(
+                    MouseSmoothingSettings,
+                    MouseSmoothingSettingsIndex,
+                    CachedClass<&SDK::UInputSettings::StaticClass>()
+                );
+
+            if (!Config::DisableMouseSmoothing) {
+                if (settingsUsable) {
+                    MouseSmoothingSettings->bEnableMouseSmoothing = OriginalMouseSmoothing;
+                    LOG_INFO("Camera Smoothing: Restored the game's mouse smoothing setting.");
+                }
+                MouseSmoothingOverridden = false;
+                MouseSmoothingSettings = nullptr;
+                MouseSmoothingSettingsIndex = -1;
+                return;
+            }
+
+            if (settingsUsable) {
+                // Reassert every poll in case the game rewrites its settings.
+                MouseSmoothingSettings->bEnableMouseSmoothing = false;
+                return;
+            }
+
+            auto* settings = SDK::UInputSettings::GetDefaultObj();
+            if (!settings)
+                return;
+
+            MouseSmoothingSettings = settings;
+            MouseSmoothingSettingsIndex = settings->Index;
+            OriginalMouseSmoothing = settings->bEnableMouseSmoothing != 0;
+            MouseSmoothingOverridden = true;
+            LOG_INFO(
+                "Camera Smoothing: Disabled the engine's mouse smoothing (was {}).",
+                OriginalMouseSmoothing
+            );
+            settings->bEnableMouseSmoothing = false;
+        }
+
+        // Spring arms whose lag flags are overridden, with the game's original
+        // flag values so an F5 toggle back to false restores them exactly.
+        struct LagOverrideEntry
+        {
+            SDK::USpringArmComponent* Arm = nullptr;
+            int Index = -1;
+            bool OriginalCameraLag = false;
+            bool OriginalRotationLag = false;
+        };
+        LagOverrideEntry LagOverrides[4]{};
+        int LagOverrideCount = 0;
+
+        void OverrideSpringArmLag(SDK::USpringArmComponent* arm)
+        {
+            if (!arm)
+                return;
+
+            for (int i = 0; i < LagOverrideCount; ++i) {
+                if (LagOverrides[i].Arm == arm && LagOverrides[i].Index == arm->Index) {
+                    // Reassert every poll: the game re-enables lag on its own
+                    // (e.g. after lift rides via SetPlayerCameraLagEnabled).
+                    arm->bEnableCameraLag = false;
+                    arm->bEnableCameraRotationLag = false;
+                    return;
+                }
+            }
+
+            // Compact on every add so a recycled object slot cannot restore
+            // flags captured from a previous arm.
+            int alive = 0;
+            for (int i = 0; i < LagOverrideCount; ++i) {
+                if (IsUsableObject(LagOverrides[i].Arm, LagOverrides[i].Index))
+                    LagOverrides[alive++] = LagOverrides[i];
+            }
+            LagOverrideCount = alive;
+            if (LagOverrideCount >= static_cast<int>(std::size(LagOverrides)))
+                return;
+
+            LagOverrides[LagOverrideCount++] = {
+                arm,
+                arm->Index,
+                arm->bEnableCameraLag != 0,
+                arm->bEnableCameraRotationLag != 0,
+            };
+            LOG_INFO(
+                "Camera Smoothing: Disabled camera lag on {} (position lag was {}, rotation lag was {}).",
+                arm->GetName(),
+                arm->bEnableCameraLag != 0,
+                arm->bEnableCameraRotationLag != 0
+            );
+            arm->bEnableCameraLag = false;
+            arm->bEnableCameraRotationLag = false;
+        }
+
+        void RestoreSpringArmLag()
+        {
+            if (LagOverrideCount == 0)
+                return;
+
+            for (int i = 0; i < LagOverrideCount; ++i) {
+                if (!IsUsableObject(LagOverrides[i].Arm, LagOverrides[i].Index))
+                    continue;
+                LagOverrides[i].Arm->bEnableCameraLag = LagOverrides[i].OriginalCameraLag;
+                LagOverrides[i].Arm->bEnableCameraRotationLag = LagOverrides[i].OriginalRotationLag;
+            }
+            LagOverrideCount = 0;
+            LOG_INFO("Camera Smoothing: Restored the game's camera lag settings.");
+        }
+
+        // Clears the spring-arm lag flags so the camera follows input 1:1
+        // instead of easing behind it (the "sway" that is most noticeable
+        // with mouse input). Runs from the input poll on the game thread.
+        void UpdateCameraLagOverride()
+        {
+            if (!Config::DisableCameraLag) {
+                RestoreSpringArmLag();
+                return;
+            }
+
+            if (IsUsablePlayerCamera() && PlayerCamera->CameraBoom)
+                OverrideSpringArmLag(PlayerCamera->CameraBoom);
+
+            if (!IsUsableCameraManager())
+                return;
+
+            // The buddy and vehicle cameras render through their own booms
+            // while they hold the view target.
+            auto* target = PlayerCameraManager->ViewTarget.Target;
+            if (!target)
+                return;
+            if (const auto* buddyClass = CachedClass<&SDK::AAibouAIBuddy::StaticClass>();
+                buddyClass && target->IsA(buddyClass)) {
+                const auto* buddy = static_cast<const SDK::AAibouAIBuddy*>(target);
+                if (buddy->BuddyCamera)
+                    OverrideSpringArmLag(buddy->BuddyCamera->CameraBoom);
+            }
+            else if (const auto* vehicleClass = CachedClass<&SDK::AAibouVehicle::StaticClass>();
+                vehicleClass && target->IsA(vehicleClass)) {
+                const auto* vehicle = static_cast<const SDK::AAibouVehicle*>(target);
+                if (vehicle->VehicleCamera)
+                    OverrideSpringArmLag(vehicle->VehicleCamera->CameraBoom);
+            }
+        }
+
+        void FindActiveGameplayCamera()
+        {
+            const ULONGLONG now = GetTickCount64();
+            if (now - LastCameraSearch < CameraSearchIntervalMs)
+                return;
+            LastCameraSearch = now;
+
+            auto* world = SDK::UWorld::GetWorld();
+            if (!world)
+                return;
+
+            if (Config::AdjustCamera && Config::AdjustCombatCamera)
+                ResolveBattleStateSubsystem(world);
+
+            auto* character = SDK::UGameplayStatics::GetPlayerCharacter(world, 0);
+            const auto* playerClass = CachedClass<&SDK::AAibouPlayer::StaticClass>();
+            if (!character || !playerClass)
+                return;
+
+            // While driving, the possessed pawn is the vehicle; the player pawn
+            // survives on board. Redirect so the camera caches stay fresh and
+            // the modifier can be recreated mid-ride.
+            if (const auto* vehicleClass = CachedClass<&SDK::AAibouVehicle::StaticClass>();
+                vehicleClass && character->IsA(vehicleClass)) {
+                auto* playerPawn = static_cast<SDK::AAibouVehicle*>(character)->PlayerPawn;
+                if (!playerPawn)
+                    return;
+                character = playerPawn;
+            }
+
+            if (!character->IsA(playerClass))
+                return;
+
+            auto* player = static_cast<SDK::AAibouPlayer*>(character);
+            auto* camera = player->PlayerCamera;
+            const auto* cameraClass = CachedClass<&SDK::UAibouPlayerCameraComponent::StaticClass>();
+            if (!camera || !cameraClass || !camera->IsA(cameraClass))
+                return;
+
+            auto* manager = SDK::UGameplayStatics::GetPlayerCameraManager(world, 0);
+            const auto* managerClass = CachedClass<&SDK::APlayerCameraManager::StaticClass>();
+            if (!manager || !managerClass || !manager->IsA(managerClass))
+                return;
+
+            if (player == ActivePlayer && camera == PlayerCamera && manager == PlayerCameraManager)
+            {
+                if (Config::AdjustCamera)
+                    EnsureCameraModifier();
+                return;
+            }
+
+            if (manager != PlayerCameraManager) {
+                CameraModifier = nullptr;
+                CameraModifierIndex = -1;
+                ModifierEventSeen = false;
+                ModifierCreationFailed = false;
+            }
+
+            ActivePlayer = player;
+            PlayerCamera = camera;
+            PlayerCameraManager = manager;
+            ActivePlayerIndex = player->Index;
+            PlayerCameraIndex = camera->Index;
+            PlayerCameraManagerIndex = manager->Index;
+
+            LOG_INFO(
+                "Camera Adjustments: Found active local player {}, camera {}, and camera manager {}.",
+                ActivePlayerIndex,
+                PlayerCameraIndex,
+                PlayerCameraManagerIndex
+            );
+            if (Config::AdjustCamera)
+                EnsureCameraModifier();
+        }
+
+    }
+
+    void Init()
+    {
+        LoadSettingsFromConfig("config");
+        Initialized = true;
+    }
+
+    namespace
+    {
+        Settings* OverlayProfileSettings(OverlayProfile profile)
+        {
+            switch (profile) {
+            case OverlayProfile::Gameplay:   return &RuntimeSettings;
+            case OverlayProfile::Combat:     return &CombatSettings;
+            case OverlayProfile::Vehicle:    return &VehicleSettings;
+            case OverlayProfile::Obstructed: return &ObstructedSettings;
+            case OverlayProfile::KuAttack:   return &KuAttackSettings;
+            case OverlayProfile::Finisher:   return &FinisherSettings;
+            default:                         return nullptr;
+            }
+        }
+
+        bool* OverlayUseGameplayFlag(OverlayProfile profile)
+        {
+            switch (profile) {
+            case OverlayProfile::Combat:     return &CombatUseGameplayValues;
+            case OverlayProfile::Vehicle:    return &VehicleUseGameplayValues;
+            case OverlayProfile::Obstructed: return &ObstructedUseGameplayValues;
+            case OverlayProfile::KuAttack:   return &KuAttackUseGameplayValues;
+            case OverlayProfile::Finisher:   return &FinisherUseGameplayValues;
+            default:                         return nullptr;
+            }
+        }
+    }
+
+    OverlayProfileValues GetProfileValues(OverlayProfile profile)
+    {
+        const Settings* settings = OverlayProfileSettings(profile);
+        if (!settings)
+            return {};
+        return {
+            settings->FOVOffset,
+            settings->DistanceOffset,
+            settings->HorizontalOffset,
+            settings->VerticalOffset,
+        };
+    }
+
+    void SetProfileValues(OverlayProfile profile, const OverlayProfileValues& values)
+    {
+        Settings* settings = OverlayProfileSettings(profile);
+        if (!settings)
+            return;
+        settings->FOVOffset = std::clamp(values.FOVOffset, -60.0f, 60.0f);
+        settings->DistanceOffset = std::clamp(values.DistanceOffset, -500.0f, 2000.0f);
+        settings->HorizontalOffset = std::clamp(values.HorizontalOffset, MinPositionOffset, MaxPositionOffset);
+        settings->VerticalOffset = std::clamp(values.VerticalOffset, MinPositionOffset, MaxPositionOffset);
+
+        // Overlay edits must read as instant, exactly like the hotkeys; only
+        // the automatic profile transitions are eased.
+        if (profile == OverlayProfile::Gameplay
+            || profile == OverlayProfile::Combat
+            || profile == OverlayProfile::Obstructed)
+            BlendInitialized = false;
+    }
+
+    bool GetUseGameplayValues(OverlayProfile profile)
+    {
+        const bool* flag = OverlayUseGameplayFlag(profile);
+        return flag && *flag;
+    }
+
+    void SetUseGameplayValues(OverlayProfile profile, bool value)
+    {
+        bool* flag = OverlayUseGameplayFlag(profile);
+        if (!flag || *flag == value)
+            return;
+
+        if (!value) {
+            // Seed from what is currently rendered so the first edit does not
+            // pop - the hotkey path does the same. Deliberately no engine
+            // calls here (this runs on the render thread): the combat check is
+            // the last profile the game thread reported.
+            const Settings* seed = LastCameraProfile == CameraProfile::Combat
+                ? &CombatSettings
+                : &RuntimeSettings;
+            if (Settings* settings = OverlayProfileSettings(profile); settings && settings != seed)
+                *settings = *seed;
+        }
+        *flag = value;
+        BlendInitialized = false;
+    }
+
+    int GetActiveProfile()
+    {
+        if (!Config::AdjustCamera)
+            return -1;
+        switch (LastCameraProfile) {
+        case CameraProfile::Gameplay:   return static_cast<int>(OverlayProfile::Gameplay);
+        case CameraProfile::Combat:     return static_cast<int>(OverlayProfile::Combat);
+        case CameraProfile::Vehicle:    return static_cast<int>(OverlayProfile::Vehicle);
+        case CameraProfile::Obstructed: return static_cast<int>(OverlayProfile::Obstructed);
+        case CameraProfile::KuAttack:   return static_cast<int>(OverlayProfile::KuAttack);
+        case CameraProfile::Finisher:   return static_cast<int>(OverlayProfile::Finisher);
+        default:                        return -1;
+        }
+    }
+
+    bool IsTimeFreezeActive()
+    {
+        return TimeFreezeActive;
+    }
+
+    void RequestConfigSave()
+    {
+        OverlaySaveRequested.store(true);
+    }
+
+    void RequestConfigReload()
+    {
+        OverlayReloadRequested.store(true);
+    }
+
+    void Tick()
+    {
+        if (!Initialized)
+            Init();
+
+        if (Config::DisableKuAttackRadialBlur || Config::DisableFinisherConcentrationBlur
+            || Config::FixEnemyGauge || Config::SubtitleScale.Get() != 1.0f) {
+            EnsureProcessEventHook();
+            ResolveCameraEffectNames();
+        }
+
+        // The mid-hook driving Tick can fire more than once per frame. Input and
+        // window-focus polling never needs to run faster than the frame rate.
+        const ULONGLONG now = GetTickCount64();
+        if (now - LastInputPoll < InputPollIntervalMs)
+            return;
+        LastInputPoll = now;
+
+        const bool gameWindowForeground = IsGameWindowForeground();
+        LogInputDiagnostics();
+        HandleConfigHotkeys(gameWindowForeground);
+        SyncOverlayRequests();
+        UpdateVehicleInteriorState();
+        UpdateGaugePredictions();
+        UpdateMouseSmoothingOverride();
+
+        if (!Config::AdjustCamera) {
+            ClearHotkeyState();
+            // The finisher suppression's ability check and the lag override
+            // need the active player even while camera adjustments are disabled.
+            if (Config::DisableFinisherConcentrationBlur || Config::DisableCameraLag)
+                FindActiveGameplayCamera();
+            UpdateCameraLagOverride();
+            return;
+        }
+
+        HandleHotkeys(gameWindowForeground);
+        FindActiveGameplayCamera();
+        UpdateCameraLagOverride();
+    }
+}
