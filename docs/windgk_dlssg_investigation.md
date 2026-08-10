@@ -1727,3 +1727,66 @@ Sekunden-Flushs — startet, damit die Messung sich nicht selbst in die gap-Seri
   auswertet, ist aus den Headern nicht belegbar (M5 misst es).
 - NGX-Descriptor-Heap-Wraparound (3× im FG-Fenster, je ~10–18 s Abstand, in der Referenz
   nie) bleibt als Hitch-Verdächtiger notiert, erklärt aber keine Dauerrate.
+
+## Addendum 23: Der Täter ist der Reflex-FPS-Limiter — [FG-time]-Befund aus dem ersten instrumentierten Feldlauf (2026-08-10, 15:36)
+
+Eine einzige Session mit dem 44cd289-Build (INI-Start mit `ReflexFpsLimit = 0`,
+Limiter/Boost/FG/Qualität live über das Overlay variiert) beantwortet die Kernfrage.
+Log: Session 15:36, 901 [FG-time]-Zeilen.
+
+### 23.1 Mit Limit 0 ist nichts kaputt: GPU-gebunden, FG skaliert
+
+Performance-Mode, FG an, Limit 0: gap p50 ≈ 9–11 ms (Spiel produziert), present p50
+≈ 0,1–2,8 ms (SL-Composition/Pacing), submit p95 ≈ 30–60 µs, GPU 90–98 %. 75–80 fps
+ohne FG → 117 presented mit FG (+50 %); der Base-Rate-Preis (−25 %) ist echte
+GPU-Composition-Arbeit, keine Serialisierung. **Kandidat 5 (Mod-Eigenanteil) ist damit
+abgehakt**: tags ≈ 15 µs, const ≈ 3 µs, setopt ≈ 1 µs, token ≈ 1 µs pro Frame.
+Der Post-Present-Sleep von 4–12 ms bei Limit 0 + eLowLatency(+Boost) ist Reflex'
+Just-in-time-Pacing im GPU-Bound — gewollt, kostet keinen Durchsatz.
+
+### 23.2 Mit JEDEM Limit > 0 blockiert der Frame-Start-Sleep 13–16,6 ms — egal welcher Cap
+
+| Fenster | Cap (effektiv erlaubte Presents/s) | sleep p50 | gerendert |
+|---|---|---|---|
+| +195–208 s | 111 (222) | 11,3 → 15,2 ms (kriecht hoch) | 44–47 |
+| +209–219 s | **240 (480!)** | 16,3–16,7 ms | 41–42 |
+| +270–274 s | 240 (480) | 14,4 → 15,7 ms (kriecht) | 41–45 |
+
+Der Treiber-Limiter paced unter FG auf ein ~15–16,6-ms-Band **unabhängig vom Cap-Wert**
+(240er-Cap dürfte 480 Presents/s zulassen und paced trotzdem auf ~83). Das langsame
+Hochkriechen über Sekunden sieht nach einem aufintegrierenden Regler aus. GPU fällt
+dabei auf 70–85 %. **Damit ist das Ursprungssymptom der Untersuchung exakt reproduziert
+und erklärt**: die Feldmessung „~80 presented, GPU 75–85 %" (und das 62-fps-Plateau des
+13:49-Logs) liefen alle mit `ReflexFpsLimit = 115` aus der INI. Der 6476cfd-Fix
+(Intervall ÷ Presents) war notwendig, reicht aber nicht: der Sleep selbst paced falsch.
+Warum der Treiber so paced (2 dlfg-Presents pro Sleep? Marker-Geometrie?), ist offen —
+für den Fix unerheblich. Die alte „mit Limit 0 gegengetestet"-Entwarnung war ein
+Fehlschluss der Vor-Instrumentierungs-Ära.
+
+Fix-Richtung (noch nicht gebaut): bei aktivem FG kein `frameLimitUs` an sl.reflex
+geben, sondern selbst am Frame-Start pacen (Waitable Timer, Intervall ÷ (gen+1)) —
+oder OptiScalers Weg (NvAPI `SetSleepMode.minimumIntervalUs` statt ReflexOptions,
+Reflex_Hooks.cpp:683–701), der auf diesem Spiel nachweislich lief.
+
+### 23.3 UltraPerformance: das Spiel ruft DLSS gar nicht mehr — FG hat nichts zu interpolieren
+
+Nach `quality override set to UltraPerformance` (+318 s, +413 s, +489 s): **eval = 0**,
+alle Presents marker-only (`[FG-hb] presents 93–106, with frame 0, marker-only 93–106`,
+evaluate gap zählt 2000 → 4000 ms hoch), setopt/tags/const = 0. Es wird auch nie ein
+DLSS-Feature für UP erzeugt (Erzeugungen #4–#10 nur für Performance/Quality/Balanced;
+bei 33 % wäre es 1690×475). „FG bringt bei UP nichts" ist also präzise: **DLSS SR
+selbst läuft im UP-Override nicht**, presented = rendered, FG säuft still ab (Status
+bleibt 0x0 — konsistent mit dem No-Interpolating-Bit-Befund aus 20.3). Eigenes
+Arbeitspaket für das Upscaler-Modul, kein FG-Problem.
+
+### 23.4 Neubewertung der Rangliste aus 22.3
+
+1. ~~Kandidat 4 (Reflex-Limiter)~~ → **BESTÄTIGTE URSACHE** des Ursprungssymptoms.
+2. Kandidat 1 (Present-Block) → quantifiziert: p50 0,1–2,8 ms unter Last — real, aber
+   sekundär; erklärt einen Teil des −25-%-Base-Preises.
+3. Kandidat 2 (2er-Ring / `SlApplicationId`, M3) → weiter offen, jetzt als Optimierung
+   des Base-Preises statt als Mystery-Löser.
+4. Kandidat 3 (HUDLess, M2) → weiter offen, gleiche Einordnung.
+5. Kandidat 5 (Mod-Eigenanteil) → **abgehakt** (< 100 µs, siehe 23.1).
+6. Kandidat 7 (versteckter Kern) → kein Befund; thread busy 91–97 % trat nur im
+   UP-Fenster ohne DLSS auf (Renderthread nahe Sättigung bei 97 fps, plausibel).
