@@ -2985,12 +2985,13 @@ namespace Camera
         //   * It triggers the plugin's FEATURE RE-CREATION. Our CreateFeature hook writes the
         //     render preset AND the quality hint onto the parameters of that very creation,
         //     so a PRESET change is live, within the nudge plus the restore delay below.
-        //   * A QUALITY change is a different RENDER RESOLUTION. Only the engine can change
-        //     that, and only where it asks NGX for its optimal settings again. Whether a
-        //     preset-triggered rebuild also re-queries those settings is build-specific, so
-        //     the quality change is still advertised as "next resolution/mode change". The
-        //     one-shot delta log after the first nudge (see below) records which of the two
-        //     this build does, without anyone having to guess.
+        //   * A QUALITY change is a different RENDER RESOLUTION, and the nudge alone does NOT
+        //     deliver one: the delta log below measured that this build re-creates the feature
+        //     without re-querying the optimal settings, i.e. it never asks our wrapper what
+        //     resolution the new mode wants. That is what the r.ScreenPercentage driver above
+        //     is for - it changes the resolution the engine renders at, and the nudge then only
+        //     makes sure a feature is built to match. Hence the call order in
+        //     UpdateDlssFeatureRebuild: percentage first, nudge second.
         //
         // Everything here is defensive. A build without the variable, a build that refuses
         // the write (a shipping build rejects cheat-flagged variables outright), or an
@@ -3106,6 +3107,296 @@ namespace Camera
             SDK::UKismetSystemLibrary::ExecuteConsoleCommand(world, SDK::FString(command.c_str()), nullptr);
         }
 
+        // Float twin of the above, for r.ScreenPercentage. {:g} keeps 66.666 as "66.666" and
+        // -1 as "-1", so a restore writes back the exact value that was read - including
+        // Unreal's "let scalability decide" sentinels 0 and -1.
+        void SetConsoleVariable(SDK::UObject* world, const wchar_t* name, float value)
+        {
+            const std::wstring command = std::format(L"{} {:g}", name, value);
+            SDK::UKismetSystemLibrary::ExecuteConsoleCommand(world, SDK::FString(command.c_str()), nullptr);
+        }
+
+        // ---- [Upscaler] QualityMode -> r.ScreenPercentage --------------------------------
+        //
+        // THE MEASUREMENT THIS EXISTS FOR. The quality override writes NGX's PerfQualityValue
+        // on every feature creation and wraps NGX's optimal-settings callback, and the preset
+        // override provably lands live (the log shows a rebuilt feature running preset L right
+        // after a nudge). The quality mode did not land: this build renders at a FIXED 50% of
+        // the display resolution - 2560x720 out of 5120x1440 - no matter which quality enum
+        // NGX is handed, and the delta log below reported "the feature was rebuilt but the
+        // engine did not re-query the optimal settings". The engine asks our wrapper a handful
+        // of times during start-up and never again, i.e. it does not derive its render
+        // resolution from the NGX optimal settings at all. A quality hint with no resolution
+        // behind it is visually nothing.
+        //
+        // What this engine does derive the render resolution from is its own screen
+        // percentage. So the quality mode is mapped to a percentage
+        // (DlssUpgrade::QualityScreenPercentage: DLAA 100, Quality 66.666, Balanced 58,
+        // Performance 50, Ultra Performance 33) and written to r.ScreenPercentage from the
+        // game thread - the same route the sharpness slider takes to r.Tonemapper.Sharpen.
+        // DLSS then upscales from whatever the engine renders, and the "DLSS feature created"
+        // line reports the render WxH that came out of it. That line is the verdict; nothing
+        // here claims success on its own.
+        //
+        // Fail-safe the same three ways the rebuild nudge is:
+        //   * the value the game had is captured before the first write and restored verbatim
+        //     when QualityMode goes back to "Off" - including 0 or -1, which is Unreal's "let
+        //     the scalability settings decide" and must not be normalised to a number;
+        //   * the first write is read back, and a variable that does not take it turns the
+        //     whole thing off with one log line (the override stays an NGX hint, and the
+        //     overlay says so instead of promising a resolution change);
+        //   * a value that later drifts away from ours - the graphics menu, the DLSS plugin or
+        //     dynamic resolution writing it too - is re-asserted a few times and then conceded,
+        //     again with one line. Fighting an engine that always wins would be a console
+        //     command per second for the rest of the session.
+        constexpr const wchar_t* ScreenPercentageVariable = L"r.ScreenPercentage";
+
+        // The value travels out as a decimal string and comes back as a float, and Unreal may
+        // round or clamp on the way, so the readback is compared with a tolerance.
+        constexpr float ScreenPercentageEpsilon = 0.05f;
+
+        // How long the FIRST write is left on its own before the rebuild nudge is allowed to
+        // follow. Unreal normally re-creates an upscaler feature by itself when the view size
+        // changes, in which case the nudge is redundant for a quality change - and the only
+        // way to find that out is to give the percentage change a window of its own. Costs
+        // this one delay once per session; every later change nudges in the same tick.
+        constexpr ULONGLONG ScreenPercentageProbeMs = 600;
+
+        // The drift watch: interval, and how many times a lost variable is taken back before
+        // the mod concedes it.
+        constexpr ULONGLONG ScreenPercentageWatchMs = 1000;
+        constexpr int       ScreenPercentageReassertBudget = 3;
+
+        bool      ScreenPercentageProbed = false;         // a write was attempted and read back
+        bool      ScreenPercentageUsable = false;         // ...and it took
+        bool      ScreenPercentageOriginalKnown = false;
+        float     ScreenPercentageOriginal = 0.0f;
+        float     ScreenPercentageWanted = 0.0f;          // 0 = not driving the variable
+        float     ScreenPercentageEffective = 0.0f;       // last readback
+        int       ScreenPercentageQuality = -2;           // -2 = nothing applied yet, ever
+        int       ScreenPercentageReasserts = 0;
+        bool      ScreenPercentageDriftLogged = false;
+        ULONGLONG LastScreenPercentageWatch = 0;
+
+        bool      ScreenPercentageProbePending = false;
+        bool      ScreenPercentageProbeTaken = false;
+        ULONGLONG ScreenPercentageProbeTime = 0;
+        uint64_t  ScreenPercentageProbeFeatures = 0;
+        uint64_t  ScreenPercentageProbeCallbacks = 0;
+        uint32_t  ScreenPercentageProbeRenderWidth = 0;
+        uint32_t  ScreenPercentageProbeRenderHeight = 0;
+
+        bool NearlyEqual(float a, float b)
+        {
+            return ((a > b) ? (a - b) : (b - a)) <= ScreenPercentageEpsilon;
+        }
+
+        // Dumper-7's wrappers null-dereference a function that is not in this build, so the
+        // float getter is resolved by hand too. The sharpness path uses the same function and
+        // works, but "works there" is not a guarantee that belongs in a fail-safe path.
+        bool KismetFloatConsoleFunctionsResolved()
+        {
+            static bool resolved = false;
+            if (resolved)
+                return true;
+
+            auto* kismet = SDK::UKismetSystemLibrary::StaticClass();
+            resolved = kismet != nullptr
+                && kismet->GetFunction("KismetSystemLibrary", "GetConsoleVariableFloatValue") != nullptr
+                && kismet->GetFunction("KismetSystemLibrary", "ExecuteConsoleCommand") != nullptr;
+            return resolved;
+        }
+
+        float ReadScreenPercentage()
+        {
+            return SDK::UKismetSystemLibrary::GetConsoleVariableFloatValue(SDK::FString(ScreenPercentageVariable));
+        }
+
+        void PublishScreenPercentageState()
+        {
+            DlssUpgrade::ScreenPercentage state;
+            state.probed   = ScreenPercentageProbed;
+            state.writable = ScreenPercentageProbed && ScreenPercentageUsable;
+            state.driven   = ScreenPercentageWanted > 0.0f;
+            state.wanted   = ScreenPercentageWanted;
+            state.value    = ScreenPercentageEffective;
+            DlssUpgrade::PublishScreenPercentage(state);
+        }
+
+        // Returns true while the one-shot probe after the first write is running, i.e. while
+        // the caller should hold the rebuild nudge back so the measurement stays readable.
+        // The pending rebuild request is not consumed in that window, so nothing is lost.
+        bool UpdateScreenPercentage(SDK::UObject* world, ULONGLONG now)
+        {
+            if (!KismetFloatConsoleFunctionsResolved()) {
+                // Without the float getter there is no readback, and without a readback
+                // nothing here would be provable. One line, then never again.
+                if (!ScreenPercentageProbed) {
+                    ScreenPercentageProbed = true;
+                    ScreenPercentageUsable = false;
+                    PublishScreenPercentageState();
+                    LOG_INFO("Upscaler: UKismetSystemLibrary has no GetConsoleVariableFloatValue on this build - "
+                             "r.ScreenPercentage is left alone and the quality mode stays an NGX hint.");
+                }
+                return false;
+            }
+
+            // Verdict of the one-shot probe: did the resolution change alone make the engine
+            // re-create the DLSS feature, and did it re-create it at the NEW render
+            // resolution? Answered from the same counters the nudge's delta log uses, plus
+            // the sizes the last creation was handed.
+            if (ScreenPercentageProbePending && now - ScreenPercentageProbeTime >= ScreenPercentageProbeMs) {
+                ScreenPercentageProbePending = false;
+
+                const DlssUpgrade::Status after = DlssUpgrade::GetStatus();
+                const uint64_t featureDelta  = after.featuresCreated - ScreenPercentageProbeFeatures;
+                const uint64_t callbackDelta = after.callbackCalls - ScreenPercentageProbeCallbacks;
+                const bool resolutionMoved = after.createRenderWidth != ScreenPercentageProbeRenderWidth
+                    || after.createRenderHeight != ScreenPercentageProbeRenderHeight;
+
+                LOG_INFO("Upscaler: {} ms after the first r.ScreenPercentage write ({:g}): {} DLSS feature(s) created, "
+                         "{} optimal-settings callback(s), render {}x{} -> {}x{} - {}",
+                         ScreenPercentageProbeMs, ScreenPercentageWanted, featureDelta, callbackDelta,
+                         ScreenPercentageProbeRenderWidth, ScreenPercentageProbeRenderHeight,
+                         after.createRenderWidth, after.createRenderHeight,
+                         resolutionMoved
+                             ? "the engine re-created the feature at the new render resolution on its own, so the "
+                               "rebuild nudge is redundant for a quality change."
+                         : featureDelta > 0
+                             ? "the feature was re-created but at the SAME render resolution - the screen percentage "
+                               "did not reach the renderer, so the quality mode stays an NGX hint on this build."
+                             : "nothing was re-created in that window; the rebuild nudge follows now and the next "
+                               "\"DLSS feature created\" line carries the answer.");
+            }
+
+            const int   quality = DlssUpgrade::GetQualityOverride();
+            const float wanted  = DlssUpgrade::QualityScreenPercentage(quality);
+
+            if (quality != ScreenPercentageQuality) {
+                ScreenPercentageQuality = quality;
+
+                // "Off" while nothing was ever written: nothing to restore and nothing to set.
+                // An unused quality override must cost zero engine calls, exactly like an
+                // untouched sharpness slider.
+                if (wanted == 0.0f && !ScreenPercentageOriginalKnown) {
+                    ScreenPercentageWanted = 0.0f;
+                    return false;
+                }
+
+                // A "not writable" verdict is final - nothing about this build changes while
+                // it runs - so a later change only updates what the overlay shows.
+                if (ScreenPercentageProbed && !ScreenPercentageUsable) {
+                    ScreenPercentageWanted = wanted;
+                    PublishScreenPercentageState();
+                    return false;
+                }
+
+                // Captured on the first write, never later: after that the variable holds OUR
+                // value and reading it back would make the mod's own setting the "original".
+                if (!ScreenPercentageOriginalKnown) {
+                    ScreenPercentageOriginal = ReadScreenPercentage();
+                    ScreenPercentageOriginalKnown = true;
+                }
+
+                // 0 means "do not drive it". Returning to it restores whatever the game had,
+                // so "Off" is a real undo and not a forced 100.
+                const float applied = (wanted == 0.0f) ? ScreenPercentageOriginal : wanted;
+                ScreenPercentageWanted = wanted;
+
+                // Baseline BEFORE the write - the engine may react to the new view size
+                // within the same console command.
+                const bool firstWrite = !ScreenPercentageProbeTaken;
+                if (firstWrite) {
+                    const DlssUpgrade::Status before = DlssUpgrade::GetStatus();
+                    ScreenPercentageProbeFeatures     = before.featuresCreated;
+                    ScreenPercentageProbeCallbacks    = before.callbackCalls;
+                    ScreenPercentageProbeRenderWidth  = before.createRenderWidth;
+                    ScreenPercentageProbeRenderHeight = before.createRenderHeight;
+                }
+
+                SetConsoleVariable(world, ScreenPercentageVariable, applied);
+
+                // Proof, not hope - the same rule the nudge follows. A console write loses
+                // against a variable someone set at a higher priority, and it loses silently.
+                const float readback = ReadScreenPercentage();
+                const bool  took     = NearlyEqual(readback, applied);
+
+                ScreenPercentageEffective = readback;
+                LastScreenPercentageWatch = now;
+                ScreenPercentageReasserts = 0;
+
+                if (!ScreenPercentageProbed) {
+                    ScreenPercentageProbed = true;
+                    ScreenPercentageUsable = took;
+
+                    if (took)
+                        LOG_INFO("Upscaler: r.ScreenPercentage accepted {:g} (read back {:g}); a quality change now "
+                                 "drives the engine's real render resolution. The game's own value was {:g} and is "
+                                 "restored when QualityMode goes back to Off.",
+                                 applied, readback, ScreenPercentageOriginal);
+                    else
+                        LOG_INFO("Upscaler: r.ScreenPercentage did not accept a write (wrote {:g}, read back {:g}). The "
+                                 "quality mode stays an NGX hint; this build renders at a fixed percentage of its own, "
+                                 "so expect no visible change from it.",
+                                 applied, readback);
+                }
+                else {
+                    LOG_INFO("Upscaler: r.ScreenPercentage set to {:g} for quality {} (read back {:g}){}.",
+                             applied, DlssUpgrade::QualityName(quality), readback,
+                             wanted == 0.0f ? " - the game's own value, restored" : "");
+                }
+
+                if (firstWrite && took) {
+                    ScreenPercentageProbeTaken   = true;
+                    ScreenPercentageProbePending = true;
+                    ScreenPercentageProbeTime    = now;
+                }
+
+                PublishScreenPercentageState();
+                return ScreenPercentageProbePending;
+            }
+
+            // No change to apply. While the override drives the variable, check now and then
+            // that it is still ours: the graphics menu, the DLSS plugin and dynamic resolution
+            // all write this variable, and losing it silently would make the overlay lie.
+            if (ScreenPercentageWanted <= 0.0f || !ScreenPercentageProbed || !ScreenPercentageUsable)
+                return ScreenPercentageProbePending;
+
+            if (now - LastScreenPercentageWatch < ScreenPercentageWatchMs)
+                return ScreenPercentageProbePending;
+            LastScreenPercentageWatch = now;
+
+            const float current = ReadScreenPercentage();
+            ScreenPercentageEffective = current;
+            PublishScreenPercentageState();
+
+            if (NearlyEqual(current, ScreenPercentageWanted)) {
+                ScreenPercentageReasserts = 0;   // the budget counts one drift episode
+                return ScreenPercentageProbePending;
+            }
+
+            if (ScreenPercentageReasserts >= ScreenPercentageReassertBudget) {
+                if (!ScreenPercentageDriftLogged) {
+                    ScreenPercentageDriftLogged = true;
+                    LOG_INFO("Upscaler: something else keeps writing r.ScreenPercentage (ours {:g}, now {:g}) and won "
+                             "{} times in a row - the override stops taking it back. The render resolution belongs to "
+                             "the game (graphics menu or dynamic resolution) and the quality mode is an NGX hint again.",
+                             ScreenPercentageWanted, current, ScreenPercentageReasserts);
+                }
+                return ScreenPercentageProbePending;
+            }
+
+            ++ScreenPercentageReasserts;
+            SetConsoleVariable(world, ScreenPercentageVariable, ScreenPercentageWanted);
+            ScreenPercentageEffective = ReadScreenPercentage();
+            PublishScreenPercentageState();
+
+            if (!ScreenPercentageDriftLogged)
+                LOG_INFO("Upscaler: r.ScreenPercentage had moved to {:g}; re-asserted {:g} (attempt {} of {}).",
+                         current, ScreenPercentageWanted, ScreenPercentageReasserts, ScreenPercentageReassertBudget);
+            return ScreenPercentageProbePending;
+        }
+
         void SurveyNgxConsoleVariables()
         {
             NgxSurveyDone = true;
@@ -3163,7 +3454,8 @@ namespace Camera
                 LOG_INFO("Upscaler: {} is registered - nudging it makes the DLSS plugin re-create its feature, and our "
                          "CreateFeature/OptimalSettings hooks inject preset and quality hint into that creation. A "
                          "render-preset change therefore applies live; a quality-mode change is a different render "
-                         "resolution and additionally needs the engine to re-query the optimal settings.",
+                         "resolution, which this build takes from r.ScreenPercentage rather than from the NGX optimal "
+                         "settings - so that variable is driven from the quality mode as well.",
                          NarrowAscii(DlssRebuildVariable));
             }
             else {
@@ -3213,7 +3505,8 @@ namespace Camera
                         ? "the plugin did NOT rebuild - neither preset nor quality applies live on this build."
                     : callbackDelta == 0
                         ? "the feature was rebuilt but the engine did not re-query the optimal settings: a PRESET "
-                          "change applies live, a QUALITY change still needs a resolution or DLSS-mode change."
+                          "change applies live, and a QUALITY change only does because r.ScreenPercentage is driven "
+                          "alongside it (see the r.ScreenPercentage lines)."
                         : "the engine re-queried the optimal settings AND the feature was rebuilt: preset and "
                           "quality both apply live on this build.";
 
@@ -3234,6 +3527,14 @@ namespace Camera
                 DlssUpgrade::NotifyRebuildPerformed();
                 return;
             }
+
+            // The render resolution FIRST, the rebuild second. A feature that is re-created
+            // after the new screen percentage is in place is created at the new resolution; the
+            // other order would build one at the old size and need a second rebuild. The
+            // return only happens for the one-shot probe after the very first write, and the
+            // rebuild request is untouched by it - the nudge follows one window later.
+            if (UpdateScreenPercentage(world, now))
+                return;
 
             if (!DlssUpgrade::ConsumeRebuildRequest())
                 return;

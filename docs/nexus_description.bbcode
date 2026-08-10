@@ -1,0 +1,266 @@
+[b]DLSS Frame Generation, Camera & QoL Tweaks[/b] brings native NVIDIA DLSS Frame Generation to [i]Beast of Reincarnation[/i] - which ships without it - together with a fully configurable camera system, ultrawide support and a collection of quality-of-life fixes. [url=https://github.com/sKuhLight/BeastOfReincarnation-CameraTweaks]GitHub Source[/url]
+
+[list]
+[*]Native DLSS Frame Generation (2x, RTX 40/50 series)[/*]
+[*]DLSS upgrade to the latest runtime (310.x transformer model) - update-proof, no game files replaced[/*]
+[*]DLSS quality, render preset and sharpness control past the in-game menu[/*]
+[*]NVIDIA Reflex with optional Boost and FPS limiter[/*]
+[*]In-game configuration overlay (F12) for every feature[/*]
+[*]Ultrawide aspect ratio and HUD fixes[/*]
+[*]Healthbar fixes above 2560x1440[/*]
+[*]Six independent camera profiles (FoV, distance, position)[/*]
+[*]VSync / tearing control[/*]
+[*]ReShade compatibility (loaded and ordered by the mod)[/*]
+[*]Disable mouse smoothing, adjustable subtitle size, Alt-Tab behaviour, DLSS startup fix[/*]
+[/list]
+
+The mod allows you to increase or decrease the field of view, adjust the camera distance and reposition the player character on screen. Every setting can be changed through the in-game overlay (F12), the configuration file, or real-time hotkeys, reloaded while the game is running (F5) and saved back to the configuration file (F11).
+
+Separate camera profiles are available for regular exploration, combat, the Cleanse Walker interior, obstructed camera situations, Ku attacks and finishing-move killcams. Each profile can be adjusted independently while playing, and the exploration, combat and obstructed profiles blend smoothly into each other with configurable transition times.
+
+The game's automatic camera-distance correction remains active. The configured distance offset is applied on top of the distance selected by the game instead of replacing its dynamic camera behavior.
+
+This mod is based on the excellent [url=https://codeberg.org/Lyall/BeastOfReincarnationFix]BeastOfReincarnationFix by Lyall[/url].
+
+[size=4][b]Installation instructions[/b][/size]
+[list=1]
+[*]Download the latest release archive.[/*]
+[*]Extract the contents of the release ZIP into the game's binaries folder.[/*]
+[/list]
+
+[b]Steam:[/b]
+[code]\Binaries\Win64[/code]
+
+[b]Microsoft Store / Game Pass:[/b]
+[code]\Content\BeastOfReincarnation\Binaries\WinGDK[/code]
+
+[b]Using ReShade?[/b] Rename ReShade's [code]dxgi.dll[/code] to [code]ReShade64.dll[/code] and deploy this mod's DLL as [code]dxgi.dll[/code] instead - the mod then loads ReShade itself and controls the hook order. This eliminates the stutter that ReShade otherwise causes in combination with frame generation. Details in the readme.
+
+The mod configuration file can be edited with any text editor.
+Press [b]F5[/b] in-game to reload the configuration, [b]F12[/b] to open the in-game overlay.
+
+[size=4][b]DLSS Frame Generation[/b][/size]
+The game does not offer frame generation. This mod adds the real thing - NVIDIA DLSS Frame Generation via Streamline, fed with the game's own depth, motion vectors and camera data at the native DLSS integration boundary. Not a generic interpolation shader.
+
+[b]Requirements:[/b] an NVIDIA GeForce RTX 40 or 50 series GPU, and [b]NVIDIA DLSS selected as the upscaler in the game's graphics settings[/b] (other upscalers do not produce the data frame generation needs).
+
+Enable it with [b]Enable = true[/b] in the [b][DLSSG][/b] section, then control everything live from the F12 overlay:
+[list]
+[*]Frame generation on/off and the frame multiplier[/*]
+[*]NVIDIA Reflex (required by DLSS-G, driven automatically) with optional Boost[/*]
+[*]FPS limiter - caps the rendered rate; with 2x generation the presented rate is double. On a G-Sync/FreeSync display, set it so double the value stays below your refresh rate[/*]
+[*]Fullscreen menu detection and experimental UI recomposition against HUD ghosting[/*]
+[*]Per-present VSync override for tearing control[/*]
+[/list]
+
+[size=4][b]DLSS upgrade, quality and presets[/b][/size]
+The game ships with DLSS 3.7. The mod loads the latest DLSS runtime (310.x, transformer model) at runtime instead - no game file is touched or replaced, so a game update can neither undo nor break it ([b]UpgradeDLSS[/b], on by default).
+
+On top of that the mod takes DLSS control past the in-game menu:
+[list]
+[*][b]Quality mode[/b] (DLAA, Quality, Balanced, Performance, Ultra Performance) - changes the actual render resolution, applied live[/*]
+[*][b]Render preset[/b] - pick the AI model, including the transformer presets J and K; applied live through an engine-side rebuild[/*]
+[*][b]Sharpness[/b] - modern DLSS has no built-in sharpener any more, so this drives the engine's own tonemapper sharpen[/*]
+[/list]
+The overlay always shows which DLSS runtime is actually resident and at which resolution DLSS is really rendering - no guessing.
+
+[size=4][b]Main features[/b][/size]
+[list]
+[*][b]In-game overlay (F12)[/b]
+Every feature of the mod in one window: checkboxes with their settings folded underneath, the camera profile currently driving the camera highlighted in green, live status of DLSS and frame generation. Opening the overlay freezes game time (configurable) while rendering and camera controls stay active.[/*]
+[*][b]Aspect-ratio correction[/b]
+Corrects the aspect ratio and field of view on ultrawide and narrower displays.[/*]
+[*][b]HUD fixes[/b]
+Fixes various HUD positioning and scaling issues caused by non-standard aspect ratios.[/*]
+[*][b]Enemy status bar fix[/b]
+Repairs the enemy, boss and stagger bars, which the game renders black or without their fill at resolutions above 2560x1440 (a bug in the game's own bar shader). The bars are rebuilt on a resolution-safe material, recolored to match the originals, and the damage preview shown while aiming with the bow is restored as a bright full-height segment.[/*]
+[*][b]DLSS startup fix[/b]
+Stops the game from coming up on FSR 1 after every restart, no matter what was selected before. Ported from the upstream fix by Lyall.[/*]
+[*][b]No pause or mute when you alt-tab[/b]
+Optionally keeps the game running and audible while another window has focus, so tabbing out to type a message no longer hard-pauses the run. Disabled by default.[/*]
+[*][b]Gameplay FOV adjustment[/b]
+Adds a configurable horizontal FOV offset to the original FOV of each gameplay camera.[/*]
+[*][b]Camera distance adjustment[/b]
+Moves the gameplay camera closer to or farther away from the player character.[/*]
+[*][b]Preserved automatic camera-distance correction[/b]
+Keeps the game's dynamic camera-distance behavior intact. The configured offset is added to the current distance calculated by the game.[/*]
+[*][b]Camera composition adjustment[/b]
+Changes the horizontal and vertical position of the player character on screen.[/*]
+[*][b]Combat camera profile[/b]
+Automatically switches to separate camera values while the player is in battle, using the same battle state that drives the game's combat music and HUD. Exploration and combat values blend smoothly with a configurable transition time.[/*]
+[*][b]Cleanse Walker profile[/b]
+Separate camera values while walking around inside the Cleanse Walker.[/*]
+[*][b]Obstructed camera profile[/b]
+When camera collision pushes the camera closer - for example against a wall or a pillar - the camera eases into separate values (typically a smaller distance offset) instead of fighting the obstacle, and eases back once the path is clear. Uses its own transition time.[/*]
+[*][b]Real-time camera hotkeys[/b]
+Adjust the FOV, camera distance and character position while playing without restarting the game.[/*]
+[*][b]Independent profiles for Ku and Finishers[/b]
+Provides independent camera settings for Ku attacks and finishing-move killcams.[/*]
+[*][b]Configuration hot reload[/b]
+Reloads the configuration file in-game by pressing F5, including the DLSS and frame-generation settings. This remains available even when the other camera hotkeys are disabled.[/*]
+[*][b]Runtime configuration saving[/b]
+F11 (or the overlay button) saves [i]every[/i] current setting back to the configuration file - camera profiles, DLSS, frame generation, all of it. Configuration files from older versions are upgraded automatically, and the save keeps the file's identity intact so mod-manager hardlinks survive.[/*]
+[*][b]Near-freeze mode[/b]
+Opening the overlay (F12) adds a removable near-freeze while keeping rendering and camera controls active - useful for inspecting angles, tuning profiles or preparing screenshots. Configurable; can be turned off to keep game time running with the overlay open.[/*]
+[*][b]Optional developer console[/b]
+Allows the Unreal Engine developer console to be enabled through the configuration file.[/*]
+[*][b]Performance-focused implementation[/b]
+No object scans or file I/O on the game thread during gameplay - fixes earlier stutter reports.[/*]
+[*][b]Disable Mouse Smoothing[/b]
+Disables the forced smoothing/lag the camera's SpringArm forces by default.[/*]
+[*][b]Change Subtitle Size[/b]
+Adjust the size of the subtitles between 1.0 and 3.0. Subtitles automatically position correctly when increased in size.[/*]
+[*][b]ReShade integration[/b]
+Deployed as dxgi.dll, the mod loads ReShade itself (as ReShade64.dll) and controls the hook order deterministically - which removes the periodic stutter ReShade otherwise causes next to frame generation. One switch ([b]LoadReShade[/b]) takes ReShade in or out of the chain without moving a single file.[/*]
+[/list]
+
+[size=4][b]Camera profiles[/b][/size]
+The mod provides six independently adjustable camera profiles:
+[list]
+[*][b]Gameplay profile[/b]
+Used by regular player-controlled gameplay camera modes while exploring.[/*]
+[*][b]Combat profile[/b]
+Used automatically while the player is in battle. Blends smoothly with the gameplay profile ([b]TransitionTime[/b], default 0.75 s).[/*]
+[*][b]Cleanse Walker[/b]
+Used while the player is inside the Cleanse Walker.[/*]
+[*][b]Obstructed profile[/b]
+Used while camera collision is pushing the camera closer (walls, pillars). Blends in and out with its own [b]TransitionTime[/b] (default 0.5 s).[/*]
+[*][b]Ku Attack profile[/b]
+Used when Ku takes control of the camera during one of his attacks.[/*]
+[*][b]Finisher profile[/b]
+Used during finishing-move killcams.[/*]
+[/list]
+
+Every profile except the gameplay profile can either follow the current gameplay values or use its own separately configured offsets.
+
+When [b]UseGameplayValues[/b] is enabled for a profile, it follows the current gameplay camera values, including changes made through the runtime hotkeys, and the profile stays inactive.
+
+When [b]UseGameplayValues[/b] is disabled, the profile uses its own FOV, distance and composition offsets.
+
+[size=4][b]Default hotkeys[/b][/size]
+[list]
+[*][b]F5:[/b] Reload the configuration file[/*]
+[*][b]F6 / F7:[/b] Decrease or increase FOV[/*]
+[*][b]F8 / F9:[/b] Decrease or increase camera distance[/*]
+[*][b]Numpad 4 / Numpad 6:[/b] Move the character left or right[/*]
+[*][b]Numpad 2 / Numpad 8:[/b] Move the character down or up[/*]
+[*][b]F10:[/b] Reset camera values to the configured defaults[/*]
+[*][b]F11:[/b] Save all current settings to the configuration file[/*]
+[*][b]F12:[/b] Open or close the in-game overlay (freezes game time while open, configurable)[/*]
+[*][b]Tilde (~):[/b] Open the developer console when enabled[/*]
+[/list]
+
+[size=4][b]Profile hotkeys[/b][/size]
+The camera adjustment hotkeys modify different profiles depending on the held modifier key:
+
+[list]
+[*][b]No modifier:[/b] Adjust the regular gameplay profile[/*]
+[*][b]Hold Ctrl:[/b] Adjust the Ku Attack profile[/*]
+[*][b]Hold left ALT:[/b] Adjust the Finisher profile[/*]
+[*][b]Hold Ctrl+ALT (AltGr):[/b] Adjust the Combat profile[/*]
+[*][b]Hold Shift:[/b] Adjust the Cleanse Walker profile[/*]
+[*][b]Hold Ctrl+Shift:[/b] Adjust the Obstructed profile[/*]
+[/list]
+
+The Shift-based profiles (Cleanse Walker and Obstructed) use the [b]arrow keys[/b] instead of the numpad for the position offsets, because Windows suppresses Shift+Numpad combinations.
+
+For example:
+[list]
+[*][b]F7:[/b] Increase gameplay FOV[/*]
+[*][b]Ctrl + F7:[/b] Increase Ku Attack FOV[/*]
+[*][b]ALT + F7:[/b] Increase Finisher FOV[/*]
+[*][b]Ctrl + ALT + F7:[/b] Increase Combat FOV[/*]
+[*][b]Shift + F7:[/b] Increase Cleanse Walker FOV[/*]
+[*][b]Ctrl + Shift + F7:[/b] Increase Obstructed FOV[/*]
+[/list]
+
+Camera adjustment hotkeys and their step sizes can be enabled, disabled or changed in the configuration file.
+
+The default adjustment steps are:
+
+[list]
+[*][b]FOV:[/b] 1 degree[/*]
+[*][b]Camera distance:[/b] 10 Unreal Units[/*]
+[*][b]Character position:[/b] 0.01[/*]
+[/list]
+
+[size=4][b]Configuration[/b][/size]
+The following options can be configured (all of them also live in the F12 overlay):
+
+[list]
+[*]DLSS Frame Generation (multiplier, Reflex, Boost, FPS limiter, menu detection, UI recomposition, VSync override)[/*]
+[*]DLSS upgrade, quality mode, render preset and sharpness[/*]
+[*]Developer console[/*]
+[*]Aspect-ratio correction[/*]
+[*]HUD fixes[/*]
+[*]Enemy status bar fix (including fill fit tuning for the enemy, boss and stagger bars)[/*]
+[*]Subtitle size[/*]
+[*]DLSS startup fix[/*]
+[*]Background behavior when the window loses focus[/*]
+[*]Gameplay camera adjustments (FOV, distance, horizontal and vertical position offsets)[/*]
+[*]Combat camera adjustments and transition time[/*]
+[*]Cleanse Walker camera adjustments[/*]
+[*]Obstructed camera adjustments and transition time[/*]
+[*]Ku Attack camera adjustments[/*]
+[*]Finisher camera adjustments[/*]
+[*]Camera adjustment hotkeys and step sizes[/*]
+[*]ReShade chainloading[/*]
+[/list]
+
+Changes made to the configuration file can be applied while the game is running by pressing [b]F5[/b].
+Press [b]F11[/b] (or the overlay button) to write all current settings back to the configuration file.
+
+[size=4][b]Camera behavior[/b][/size]
+The camera offsets are additive. They are applied on top of the game's original values rather than replacing them.
+
+This means the game's automatic camera-distance correction continues to function normally when the camera dynamically moves closer to or farther away from the player.
+
+The mod adjusts:
+
+[list]
+[*]Regular gameplay cameras (exploration and combat)[/*]
+[*]The camera inside the Cleanse Walker[/*]
+[*]Obstructed camera situations[/*]
+[*]Ku Attack cameras[/*]
+[*]Finishing-move killcams[/*]
+[/list]
+
+The mod does not adjust:
+
+[list]
+[*]Story cutscenes[/*]
+[*]Full event cutscenes[/*]
+[*]CineCamera sequences[/*]
+[*]Other non-player cameras[/*]
+[/list]
+
+[size=4][b]Enemy status bar fix[/b][/size]
+At resolutions above 2560x1440 the game renders the enemy health bar, the boss health bar and the yellow stagger bar without their fill - the frame stays visible while the bar itself appears black or empty. This is a bug in the game's own bar shader, which maps its fill through view coordinates.
+
+The mod rebuilds these bars on the resolution-safe material used by Ku's health gauge, recolors them to match the originals (red health fill, yellow stagger fill) and restores the damage preview: while aiming with the bow, the health a target would lose is shown as a bright full-height segment.
+
+At 2560x1440 and below the original bars work correctly and remain untouched. The fill fit can be fine-tuned per bar type in the configuration file and applies live after pressing F5.
+
+[size=4][b]DLSS startup fix[/b][/size]
+The game comes up on FSR 1 after every restart, no matter which upscaler was selected before. During startup it asks the DLSS plugin whether DLSS may be used, and that check runs before the plugin has finished initializing - so the answer is no. The game then falls back to FSR 1 and saves that as your choice, which is why the setting is gone for good and has to be picked again on every launch.
+
+The mod answers that one startup check with yes, so your selection survives. This fix comes from the original BeastOfReincarnationFix by Lyall and is included here so both mods are not needed side by side. It is enabled by default and can be turned off with [b]FixDLSSStartup[/b] in the configuration file.
+
+[size=4][b]Alt-Tab behavior[/b][/size]
+By default the game hard-pauses and mutes itself the moment its window loses focus, so tabbing out to answer a message stops the run dead.
+
+Set [b]KeepRunningWhenUnfocused[/b] to true in the configuration file to keep the game running and audible in the background. The game hangs its pause on its window being deactivated, so the window is simply never told that it lost focus.
+
+Input is not affected. Windows only delivers keyboard and mouse input to the focused window, and the mouse cursor is released and kept free for as long as another window is really in front, so you can type and click elsewhere normally.
+
+A minimized window is deliberately left alone and pauses as before. Alt-Tab out of exclusive fullscreen minimizes the game, so use borderless or windowed mode for this option to have an effect.
+
+This option is disabled by default and can be toggled while the game is running with [b]F5[/b].
+
+No separate installation of BeastOfReincarnationFix is required for the features included in this mod.
+
+[size=4][b]Antivirus note[/b][/size]
+Windows Defender may flag the mod DLL with a generic machine-learning verdict. This is a false positive - the plugin is an unsigned DLL that hooks game functions, behavior that heuristic scanners commonly misclassify. The full source code is available on GitHub and every release can be built from it.
+
+[size=4][b]Shout outs[/b][/size]
+Special thanks to [url=https://codeberg.org/Lyall/BeastOfReincarnationFix]Lyall[/url] for creating the original BeastOfReincarnationFix, which was used as the foundation for this mod, and for the DLSS startup fix included here. The DLSS Frame Generation integration was reverse-engineered against NVIDIA Streamline; NVIDIA's DLSS runtime is official and signed, the integration is unofficial.

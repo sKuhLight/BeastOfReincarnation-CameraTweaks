@@ -62,6 +62,8 @@ namespace DlssUpgrade
         // cache does; the flags next to it are on the hot path of neither.
         std::mutex   engineMutex;
         EngineBridge engineBridge;
+        // Same owner, same lock: the game thread writes it, the overlay reads it.
+        ScreenPercentage screenPercentage;
         std::atomic<bool>     rebuildRequested{ false };
         std::atomic<uint64_t> rebuildsRequested{ 0 };
         std::atomic<uint64_t> rebuildsPerformed{ 0 };
@@ -253,6 +255,14 @@ namespace DlssUpgrade
         std::atomic<uint32_t> lastRenderHeight{ 0 };
         std::atomic<uint32_t> lastDisplayWidth{ 0 };
         std::atomic<uint32_t> lastDisplayHeight{ 0 };
+
+        // What the last feature CREATION was handed, which on this build is a different thing
+        // entirely: the engine stops asking the callback after start-up, so the four values
+        // above go stale while these keep telling the truth about the render resolution.
+        std::atomic<uint32_t> createRenderWidth{ 0 };
+        std::atomic<uint32_t> createRenderHeight{ 0 };
+        std::atomic<uint32_t> createDisplayWidth{ 0 };
+        std::atomic<uint32_t> createDisplayHeight{ 0 };
 
         using PFN_OptimalSettingsCallback = NVSDK_NGX_Result (NVSDK_CONV*)(NVSDK_NGX_Parameter*);
 
@@ -488,6 +498,24 @@ namespace DlssUpgrade
         }
     }
 
+    float QualityScreenPercentage(int quality)
+    {
+        switch (quality) {
+        case NVSDK_NGX_PerfQuality_Value_DLAA:             return 100.0f;
+        // 1/1.5 = 66.666...; written out rather than rounded to 67 so the render resolution
+        // matches the one a properly asking game would pick to the pixel.
+        case NVSDK_NGX_PerfQuality_Value_MaxQuality:       return 66.666f;
+        case NVSDK_NGX_PerfQuality_Value_Balanced:         return 58.0f;
+        case NVSDK_NGX_PerfQuality_Value_MaxPerf:          return 50.0f;
+        case NVSDK_NGX_PerfQuality_Value_UltraPerformance: return 33.0f;
+        // UltraQuality is unimplemented in every shipped DLSS runtime and has no published
+        // ratio, so there is nothing honest to drive the resolution with. It is offered
+        // neither by the INI nor by the overlay; 0 keeps r.ScreenPercentage untouched if it
+        // ever turns up anyway.
+        default:                                           return 0.0f;
+        }
+    }
+
     const char* PresetName(int preset)
     {
         switch (preset) {
@@ -554,8 +582,11 @@ namespace DlssUpgrade
         const int quality = settings.quality;
         const int preset  = settings.preset;
         if (quality >= 0)
-            Log(std::format("quality override: {} - the optimal-settings callback answers every mode with it, so the "
-                            "engine renders at that resolution regardless of the graphics menu.", QualityName(quality)));
+            Log(std::format("quality override: {} - the optimal-settings callback answers every mode with it and every "
+                            "feature creation is given the same mode. Because this build never re-queries those optimal "
+                            "settings and renders at a fixed percentage of its own, the game thread additionally drives "
+                            "r.ScreenPercentage to {:g} so the ENGINE really renders at that resolution.",
+                            QualityName(quality), QualityScreenPercentage(quality)));
         if (preset != 0) {
             Log(std::format("render preset override: {} - written before every feature creation. A preset is only read "
                             "when the DLSS feature is BUILT; the game thread asks the DLSS plugin for such a rebuild "
@@ -699,13 +730,31 @@ namespace DlssUpgrade
             if (quality >= 0)
                 WriteQualityGuarded(ngx, quality, &previousQuality);
 
-            // The first few creations describe themselves; after that the numbers stop
-            // changing and only the overlay still cares.
-            if (index < 8) {
-                unsigned int width = 0, height = 0, outWidth = 0, outHeight = 0;
-                ReadCreateSizeGuarded(ngx, &width, &height, &outWidth, &outHeight);
-                Log(std::format("DLSS feature #{} created: render {}x{} -> display {}x{}, quality {}{}, preset {}.",
+            // Read on every creation now, not only for the log: these are the sizes the
+            // ENGINE chose, so they are the only proof that a quality change reached the
+            // render resolution instead of staying an NGX hint. The overlay and the
+            // r.ScreenPercentage verdict in camera.cpp both read them back out of the status.
+            unsigned int width = 0, height = 0, outWidth = 0, outHeight = 0;
+            ReadCreateSizeGuarded(ngx, &width, &height, &outWidth, &outHeight);
+
+            const bool sizeChanged = width != createRenderWidth.load(std::memory_order_relaxed)
+                || height != createRenderHeight.load(std::memory_order_relaxed)
+                || outWidth != createDisplayWidth.load(std::memory_order_relaxed)
+                || outHeight != createDisplayHeight.load(std::memory_order_relaxed);
+
+            createRenderWidth.store(width, std::memory_order_relaxed);
+            createRenderHeight.store(height, std::memory_order_relaxed);
+            createDisplayWidth.store(outWidth, std::memory_order_relaxed);
+            createDisplayHeight.store(outHeight, std::memory_order_relaxed);
+
+            // The first few creations describe themselves; after that only a creation whose
+            // resolution MOVED is worth a line - which is exactly the event a quality change
+            // is supposed to cause, so it must not be swallowed by the index cap.
+            if (index < 8 || sizeChanged) {
+                Log(std::format("DLSS feature #{} created: render {}x{} -> display {}x{} ({:.1f}% of it), quality {}{}, "
+                                "preset {}.",
                     index + 1, width, height, outWidth, outHeight,
+                    outWidth > 0 ? 100.0 * static_cast<double>(width) / static_cast<double>(outWidth) : 0.0,
                     QualityName(quality >= 0 ? quality : previousQuality),
                     (quality >= 0 && previousQuality != quality)
                         ? std::format(" (game asked for {})", QualityName(previousQuality)) : std::string(),
@@ -750,6 +799,11 @@ namespace DlssUpgrade
         status.lastDisplayWidth = lastDisplayWidth.load(std::memory_order_relaxed);
         status.lastDisplayHeight= lastDisplayHeight.load(std::memory_order_relaxed);
 
+        status.createRenderWidth   = createRenderWidth.load(std::memory_order_relaxed);
+        status.createRenderHeight  = createRenderHeight.load(std::memory_order_relaxed);
+        status.createDisplayWidth  = createDisplayWidth.load(std::memory_order_relaxed);
+        status.createDisplayHeight = createDisplayHeight.load(std::memory_order_relaxed);
+
         status.rebuildsRequested = rebuildsRequested.load(std::memory_order_relaxed);
         status.rebuildsPerformed = rebuildsPerformed.load(std::memory_order_relaxed);
         {
@@ -758,6 +812,12 @@ namespace DlssUpgrade
             status.rebuildAvailable = engineBridge.available;
             status.rebuildVariable  = engineBridge.variable;
             status.engineVariables  = engineBridge.found;
+
+            status.screenPercentageProbed   = screenPercentage.probed;
+            status.screenPercentageWritable = screenPercentage.writable;
+            status.screenPercentageDriven   = screenPercentage.driven;
+            status.screenPercentageWanted   = screenPercentage.wanted;
+            status.screenPercentageValue    = screenPercentage.value;
         }
 
         // Cheap unless the module handle changed since the last frame.
@@ -781,15 +841,27 @@ namespace DlssUpgrade
         RequestRebuild();
 
         try {
-            // Careful with the promise: a quality mode is a render RESOLUTION, and the
-            // rebuild only carries it if the engine re-queries the optimal settings during
-            // that rebuild. camera.cpp logs after its first nudge whether this build does.
-            Log(std::format("quality override set to {}. A DLSS rebuild was requested; it applies as soon as the engine "
-                            "asks NGX for its optimal settings again, i.e. at the latest on the next resolution or "
-                            "in-game DLSS-mode change.", QualityName(quality)));
+            // A quality mode is a render RESOLUTION, and this build takes its resolution from
+            // its own screen percentage rather than from the NGX optimal settings (see the
+            // measurement at the top of dlssupgrade.h). So the honest promise depends on
+            // r.ScreenPercentage, which the game thread drives from this very value and which
+            // reports back through PublishScreenPercentage.
+            const float percentage = QualityScreenPercentage(quality);
+            Log(std::format("quality override set to {}. The game thread will {} and ask the DLSS plugin for a rebuild; "
+                            "the \"DLSS feature created\" line that follows shows the render resolution that came out "
+                            "of it.",
+                            QualityName(quality),
+                            percentage > 0.0f
+                                ? std::format("drive r.ScreenPercentage to {:g}", percentage)
+                                : std::string("restore r.ScreenPercentage to the game's own value")));
         }
         catch (...) {
         }
+    }
+
+    int GetQualityOverride() noexcept
+    {
+        return qualityOverride.load(std::memory_order_relaxed);
     }
 
     void SetPreset(int preset) noexcept
@@ -827,6 +899,12 @@ namespace DlssUpgrade
     {
         std::lock_guard<std::mutex> lock(engineMutex);
         return engineBridge;
+    }
+
+    void PublishScreenPercentage(const ScreenPercentage& state)
+    {
+        std::lock_guard<std::mutex> lock(engineMutex);
+        screenPercentage = state;
     }
 
     void RequestRebuild() noexcept

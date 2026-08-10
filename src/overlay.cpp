@@ -619,10 +619,15 @@ namespace Overlay
             // Everything in here acts on the game's OWN DLSS, not on frame generation. The
             // two checkboxes are read once during start-up and therefore say so; the two
             // combos and the slider are live, with the one caveat that DLSS only reads a
-            // quality mode and a preset while it BUILDS its feature - which is why the
-            // preset applies within a fifth of a second once the engine bridge exists, while
-            // the quality mode (a different render resolution) waits for a reconfiguration
-            // in which the engine asks NGX for its optimal settings again.
+            // quality mode and a preset while it BUILDS its feature - which is why the preset
+            // applies within a fifth of a second once the engine bridge exists.
+            //
+            // The quality mode needs a second lever: this build never re-queries the NGX
+            // optimal settings and renders at a fixed percentage of its own, so the quality
+            // hint alone changes nothing visible. The game thread therefore drives
+            // r.ScreenPercentage from the selected mode, and the status lines below report
+            // whether that write took AND what the engine really renders - the two questions
+            // the user actually has.
             {
                 const DlssUpgrade::Status up = DlssUpgrade::GetStatus();
 
@@ -678,15 +683,15 @@ namespace Overlay
                     ImGui::SetNextItemWidth(200.0f);
                     if (ImGui::Combo("Quality", &index, qualityLabels, static_cast<int>(std::size(qualityLabels))))
                         DlssUpgrade::SetQuality(DlssUpgrade::ParseQuality(qualityValues[index]));
-                    // Deliberately NOT "applies immediately" even with the bridge available: a
-                    // quality change is a different RENDER RESOLUTION, and the engine only
-                    // picks one up where it asks NGX for its optimal settings again. The
-                    // console-variable nudge makes the DLSS plugin rebuild its feature, which
-                    // carries our preset and quality HINTS - whether the same rebuild also
-                    // re-queries the optimal settings is build-specific, so the honest hint is
-                    // the pessimistic one. The log line after the first nudge says which of
-                    // the two this build does.
-                    Hint("applies on the next resolution/mode change");
+                    // Three states, because there are genuinely three. Before the first change
+                    // nothing has been written yet, so nothing is proven; afterwards the
+                    // readback of r.ScreenPercentage decides between a real resolution change
+                    // and an NGX hint with nothing behind it. Promising "live" up front would
+                    // be the same overclaim the previous "next resolution change" was, only in
+                    // the other direction.
+                    Hint(!up.screenPercentageProbed  ? "drives r.ScreenPercentage on change"
+                         : up.screenPercentageWritable ? "applies live (r.ScreenPercentage)"
+                                                       : "NGX hint only - see below");
 
                     if (up.quality >= 0 && !up.callbackHooked) {
                         ImGui::TextColored(HintGray,
@@ -696,6 +701,33 @@ namespace Overlay
                         ImGui::TextColored(HintGray, "Last answer: render %ux%u for display %ux%u (%llu queries).",
                             up.lastRenderWidth, up.lastRenderHeight, up.lastDisplayWidth, up.lastDisplayHeight,
                             static_cast<unsigned long long>(up.callbackCalls));
+                    }
+
+                    // The line above is what the wrapper OFFERED. This one is what the engine
+                    // built its last DLSS feature with, which on this build is a different
+                    // thing: it stops asking after start-up. This is the number that says
+                    // whether a quality change did anything.
+                    if (up.createDisplayWidth > 0) {
+                        ImGui::TextColored(HintGray, "Rendering %ux%u of %ux%u (%.1f%%).",
+                            up.createRenderWidth, up.createRenderHeight,
+                            up.createDisplayWidth, up.createDisplayHeight,
+                            100.0f * static_cast<float>(up.createRenderWidth)
+                                   / static_cast<float>(up.createDisplayWidth));
+                    }
+
+                    if (up.screenPercentageProbed && up.screenPercentageWritable) {
+                        ImGui::TextColored(ActiveGreen,
+                            up.screenPercentageDriven
+                                ? "r.ScreenPercentage %g (asked for %g) - the quality mode drives the real render "
+                                  "resolution."
+                                : "r.ScreenPercentage %g - the game's own value, restored.",
+                            up.screenPercentageValue, up.screenPercentageWanted);
+                    }
+                    else if (up.screenPercentageProbed) {
+                        ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.45f, 1.0f),
+                            "r.ScreenPercentage refused the write (reads %g) - the quality mode stays an NGX hint and "
+                            "this build renders at a fixed percentage, so it will not change the image.",
+                            up.screenPercentageValue);
                     }
                 }
 
@@ -762,14 +794,18 @@ namespace Overlay
                     ImGui::TextWrapped(
                         "Moving that variable and putting it back makes the DLSS plugin re-create its feature; our "
                         "hooks inject the preset AND the quality hint into that creation, so a PRESET change lands "
-                        "live. A QUALITY change is a different render resolution and additionally needs the engine to "
-                        "re-query the optimal settings - the diag log records after the first nudge whether this build "
-                        "does that too.");
+                        "live. A QUALITY change is a different render resolution, and this build does not take that "
+                        "from NGX - it was measured rendering at a fixed 50%% in every mode - so r.ScreenPercentage is "
+                        "written first and the rebuild then follows at the new resolution.");
                 }
                 else {
+                    // The percentage driver is independent of this bridge: it is a plain engine
+                    // console variable, so a build without a usable r.NGX.* variable still
+                    // gets the quality mode's resolution - it only loses the forced rebuild.
                     ImGui::TextColored(HintGray,
-                        "Engine bridge: no usable r.NGX.* console variable on this build - quality and preset apply on "
-                        "the next resolution or DLSS-mode change. Found: %s",
+                        "Engine bridge: no usable r.NGX.* console variable on this build - a PRESET change waits for the "
+                        "next resolution or DLSS-mode change. A quality change still goes through r.ScreenPercentage, "
+                        "which does not need this bridge. Found: %s",
                         up.engineVariables.empty() ? "none" : up.engineVariables.c_str());
                 }
 

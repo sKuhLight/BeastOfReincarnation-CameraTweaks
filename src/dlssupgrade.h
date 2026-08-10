@@ -17,10 +17,21 @@
 //                       NativeDLSSG_Streamline.
 //   2. Quality picker - NGX stores a "DLSSOptimalSettingsCallback" function pointer in every
 //                       capability parameter object; the engine calls it to ask "what render
-//                       resolution does quality mode X want?". Replacing that pointer with a
-//                       wrapper that substitutes the quality mode BEFORE the original runs
-//                       means Unreal itself renders at the overridden resolution and creates
-//                       the DLSS feature to match. No resampling, no second guess.
+//                       resolution does quality mode X want?". That pointer is replaced with a
+//                       wrapper that substitutes the quality mode BEFORE the original runs,
+//                       and the same mode is written onto the parameters of every feature
+//                       creation.
+//                       MEASURED ON THIS BUILD, and the reason the wrapper is not the whole
+//                       story: the engine asks that question a handful of times during
+//                       start-up and then NEVER AGAIN (the delta log after the first rebuild
+//                       nudge says "the feature was rebuilt but the engine did not re-query
+//                       the optimal settings"), and it renders at a fixed 50% of the display
+//                       resolution - 2560x720 out of 5120x1440 - whichever quality enum NGX
+//                       is handed. So this game does not derive its render resolution from
+//                       the NGX optimal settings, and a quality hint on its own is visually
+//                       inert. The render resolution is therefore additionally driven through
+//                       the engine's own r.ScreenPercentage, from the game thread in
+//                       camera.cpp - see QualityScreenPercentage below.
 //   3. Preset picker  - the NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_* parameters, forced
 //                       on the parameter object before the feature is created.
 //
@@ -69,6 +80,21 @@ namespace DlssUpgrade
     // Human readable inverse of the two above, for the log and the overlay.
     const char* QualityName(int quality);
     const char* PresetName(int preset);
+
+    // Quality mode -> the percentage of the display resolution the ENGINE should render at,
+    // i.e. the value for r.ScreenPercentage. 0 means "do not drive it" and covers both "Off"
+    // and every mode without a published ratio.
+    //
+    // This table exists because of the measurement quoted at the top of this file: the game
+    // ignores the NGX optimal settings and renders at a fixed percentage, so the only way a
+    // quality mode can become a real render resolution here is the engine's own screen
+    // percentage. The numbers are NVIDIA's published ratios - DLAA 1:1, Quality 1/1.5,
+    // Balanced 1/1.7, Performance 1/2, Ultra Performance 1/3 - so the resolution the engine
+    // renders at matches what the same mode would produce in a game that asks NGX properly.
+    //
+    // Lives here rather than in camera.cpp so the NVSDK_NGX_PerfQuality_Value numbering stays
+    // in the one file that includes the NGX headers.
+    float QualityScreenPercentage(int quality);
 
     // Must run before the loader detours are installed: the game resolves the NGX entry
     // points about eleven seconds in, but _nvngx.dll can be loaded at any time and the DLL
@@ -135,9 +161,26 @@ namespace DlssUpgrade
         uint32_t lastDisplayWidth = 0;
         uint32_t lastDisplayHeight = 0;
 
+        // What the last feature creation was really handed. Unlike the four values above -
+        // which are the wrapper's ANSWERS, and this build stops asking after start-up - these
+        // are the sizes the engine put on the creation parameters, i.e. the render resolution
+        // that is actually being upscaled. This is the number that settles whether a quality
+        // change did anything.
+        uint32_t createRenderWidth = 0;
+        uint32_t createRenderHeight = 0;
+        uint32_t createDisplayWidth = 0;
+        uint32_t createDisplayHeight = 0;
+
         // The preset picker.
         int      preset = 0;               // 0 = NGX default
         uint64_t featuresCreated = 0;      // DLSS features built since the game started
+
+        // r.ScreenPercentage, driven from the quality mode by camera.cpp.
+        bool  screenPercentageProbed = false;     // a write was attempted and read back
+        bool  screenPercentageWritable = false;   // ...and the value took
+        bool  screenPercentageDriven = false;     // the override currently owns the variable
+        float screenPercentageWanted = 0.0f;      // what the selected quality mode asks for
+        float screenPercentageValue = 0.0f;       // last readback, i.e. what is in effect
 
         // The engine bridge - see below. Folded into the status so the overlay needs a
         // single call per frame instead of two.
@@ -154,6 +197,11 @@ namespace DlssUpgrade
     // up on whatever thread it happens to run on. Safe to call from the present thread.
     void SetQuality(int quality) noexcept;   // -1 = off, otherwise NVSDK_NGX_PerfQuality_Value
     void SetPreset(int preset) noexcept;     // 0 = NGX default
+
+    // The quality override on its own, without the locks and the resident-module refresh
+    // GetStatus does. The game thread polls this every tick to notice a change, so it has to
+    // be a single relaxed load and nothing else.
+    int GetQualityOverride() noexcept;
 
     // ---- engine bridge ----------------------------------------------------------------
     //
@@ -183,6 +231,22 @@ namespace DlssUpgrade
 
     // Any thread.
     EngineBridge GetEngineBridge();
+
+    // The r.ScreenPercentage half of the bridge - the part that turns a quality mode into a
+    // real render resolution on a game that ignores the NGX optimal settings. Owned by the
+    // game thread, published so the overlay can be honest about which of the two the user is
+    // getting: a live resolution change, or an NGX hint with nothing behind it.
+    struct ScreenPercentage
+    {
+        bool  probed = false;      // a write was attempted and read back at least once
+        bool  writable = false;    // ...and the value took
+        bool  driven = false;      // a quality mode is currently driving the variable
+        float wanted = 0.0f;       // what that mode asks for, 0 when the override is off
+        float value = 0.0f;        // last readback
+    };
+
+    // Game thread.
+    void PublishScreenPercentage(const ScreenPercentage& state);
 
     // A flag, not a queue: one rebuild satisfies any number of changes made before it runs.
     // SetQuality and SetPreset raise it themselves, so the overlay combos and an F5 reload
