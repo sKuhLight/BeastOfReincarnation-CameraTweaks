@@ -155,6 +155,11 @@ namespace DlssG
         // [DLSSG] ReflexFpsLimit -> ReflexOptions::frameLimitUs (0 = off). Limits the
         // RENDERED rate; with 2x frame generation the presented rate is twice this.
         // sl_reflex.h documents the limiter as independent of the Reflex mode.
+        //
+        // It also decides WHERE the frame's single slReflexSleep is made: the limiter
+        // waits inside that call, and waiting after the Present lets the render thread
+        // run an evaluate ahead until sl.dlss_g rejects the present markers as stale. A
+        // non-zero limit therefore moves the sleep to the start of the frame.
         int reflexFpsLimit = 0;
 
         // [DLSSG] SkipReset. Forces Constants::reset to eFalse even when the game's NGX
@@ -292,8 +297,9 @@ namespace DlssG
     void OnPresent() noexcept;
 
     // Called from the same detour immediately AFTER the original Present returned, on the
-    // same thread. With [DLSSG] PresentMarkers this sends ePresentEnd and slReflexSleep for
-    // the token OnPresent stashed; without a stashed token (no new NGX frame, markers off)
-    // it is a no-op. Never throws.
+    // same thread. With [DLSSG] PresentMarkers this sends ePresentEnd for the token OnPresent
+    // stashed; without a stashed token (no new NGX frame, markers off) it is a no-op. The
+    // frame's single slReflexSleep follows here only when [DLSSG] ReflexFpsLimit is 0 - with
+    // a limit the sleep blocks, and the frame already took it at its start. Never throws.
     void OnPresentCompleted() noexcept;
 }

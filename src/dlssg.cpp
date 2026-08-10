@@ -124,6 +124,10 @@ namespace DlssG
         // [DLSSG] EnableReflex / ReflexBoost / ReflexFpsLimit. All three are runtime
         // tunable from the overlay; the per-frame path re-sends slReflexSetOptions when
         // the resulting (mode, frameLimitUs) pair changes.
+        //
+        // reflexFrameLimitUs also decides WHERE the frame's single slReflexSleep is made:
+        // a non-zero limit turns the sleep into a real block, and a real block must not sit
+        // behind the Present - see the note above ReflexBeginFrame.
         std::atomic<bool> reflexRequested{ true };
         std::atomic<bool> reflexBoostRequested{ false };
         std::atomic<uint32_t> reflexFrameLimitUs{ 0 };
@@ -751,6 +755,15 @@ namespace DlssG
         // object that stays valid for its frame, so holding the pointer across the original
         // Present is exactly its intended use.
         std::atomic<sl::FrameToken*> pendingPresentToken{ nullptr };
+
+        // Whether OnPresentCompleted still owes THIS frame its slReflexSleep. Written by
+        // ReflexBeginFrame (present thread, before the forward) from the limiter state it
+        // just read, consumed after the forward.
+        //
+        // It exists so the overlay changing [DLSSG] ReflexFpsLimit mid-frame cannot make a
+        // frame sleep twice or not at all: the placement is decided ONCE, at the start of
+        // the frame, and carried across the Present instead of being read a second time.
+        std::atomic<bool> presentSleepOwed{ false };
 
         // How many slDLSSGSetOptions went out since the last periodic NGX line - with
         // OptionsEveryFrame this must track the tagged-frame counter, and the log line is
@@ -1417,7 +1430,11 @@ namespace DlssG
                 LogDlssg("      The DLSS-G guide requires this pair with frame indices matching the common constants, and");
                 LogDlssg("      sl.dlss_g reads sl.param.latency.markerPresentFrame (Addendum 20).");
                 LogDlssg("    slReflexSleep(frameToken)  - immediately AFTER the original Present, where OptiScaler's");
-                LogDlssg("      working backend calls it.");
+                LogDlssg("      working backend calls it, BUT only while [DLSSG] ReflexFpsLimit is 0. A limit makes the");
+                LogDlssg("      sleep block instead of return, and a block behind the Present lets the render thread run");
+                LogDlssg("      an evaluate ahead until the present markers name a frame sl.dlss_g is no longer on. With");
+                LogDlssg("      a limit the sleep therefore moves to the start of the frame; the exact placement in use");
+                LogDlssg("      is logged whenever it changes.");
             }
             else {
                 LogDlssg("    slReflexSleep(frameToken)  - called once per submission, BEFORE our own work. The correct");
@@ -1435,6 +1452,43 @@ namespace DlssG
             LogDlssg("      without them.)");
             LogDlssg("    eInputSample / eTriggerFlash / eDeltaTCalculation - no source for any of them.");
             LogDlssg("  Set [DLSSG] EnableReflex = false to take this whole block out and compare.");
+        }
+
+        // Where the frame's single slReflexSleep last went: -1 nothing logged yet,
+        // 0 after the Present, 1 at the start of the frame. Only ever touched from the
+        // per-frame path, like reflexGapsLogged.
+        int loggedSleepPlacement = -1;
+
+        void LogSleepPlacement(bool atFrameStart, uint32_t limitUs)
+        {
+            const int placement = atFrameStart ? 1 : 0;
+            if (placement == loggedSleepPlacement) return;
+            loggedSleepPlacement = placement;
+
+            if (!atFrameStart) {
+                LogDlssg("slReflexSleep placement: AFTER the original Present (OnPresentCompleted), where OptiScaler's "
+                         "working backend calls it. Without a frame limit the sleep returns immediately, so there it is "
+                         "a pure companion of the present markers - and that is the placement the first working frame "
+                         "generation was verified with.");
+                return;
+            }
+
+            if (limitUs == 0) {
+                LogDlssg("slReflexSleep placement: at the START of the frame (ReflexBeginFrame, before our own "
+                         "submission) - [DLSSG] PresentMarkers is off, so there is no post-Present site to call it "
+                         "from at all.");
+                return;
+            }
+
+            LogDlssg(std::format("slReflexSleep placement: moved to the START of the frame (ReflexBeginFrame, before "
+                                 "our own submission) because the Reflex FPS limiter is on ({} us, ~{} fps rendered). "
+                                 "With a limit the sleep really BLOCKS, and blocking behind the Present stalls the "
+                                 "present thread while the render thread runs one evaluate ahead - the PCL present "
+                                 "markers then carry a frame id one behind the frame sl.dlss_g is presenting, it "
+                                 "answers \"sl.reflex must be enabled and active <n> != <n+1>\" and stops "
+                                 "interpolating for seconds at a time. NVIDIA's Reflex guide puts the sleep at the "
+                                 "frame start (simulation start) for exactly this reason. OnPresentCompleted keeps "
+                                 "sending ePresentEnd but makes no second sleep.", limitUs, 1000000u / limitUs));
         }
 
         // Called with the ONE frame token of this EvaluateFeature. Returns silently when
@@ -1456,10 +1510,32 @@ namespace DlssG
 
             LogReflexGaps();
 
-            // With [DLSSG] PresentMarkers the sleep moves to AFTER the original Present
-            // (OnPresentCompleted), which is where OptiScaler calls it. Without them this
-            // stays the old placement so the A/B comparison is clean.
-            if (!presentMarkersRequested.load(std::memory_order_relaxed))
+            // EXACTLY ONE slReflexSleep per frame - here or after the Present, never both.
+            //
+            //   markers off            - here, the old placement, so the A/B comparison stays
+            //                            clean (there is no post-Present site then).
+            //   markers on, no limit   - after the Present (OnPresentCompleted), where
+            //                            OptiScaler calls it. The sleep returns immediately,
+            //                            and that placement is verified working.
+            //   markers on, limit set  - here. frameLimitUs > 0 makes the sleep BLOCK, and a
+            //                            block behind the Present desynchronises the PCL
+            //                            present markers from the frame sl.dlss_g presents
+            //                            ("sl.reflex must be enabled and active <n> != <n+1>",
+            //                            frame generation off for as long as it lasts). The
+            //                            Reflex guide's own placement is the frame start.
+            const bool     markers   = presentMarkersRequested.load(std::memory_order_relaxed);
+            const uint32_t limitUs   = reflexFrameLimitUs.load(std::memory_order_relaxed);
+            const bool     sleepHere = !markers || limitUs > 0;
+
+            LogSleepPlacement(sleepHere, limitUs);
+
+            // Handed over as a flag rather than re-read after the Present: the overlay may
+            // change the limit in between, and a second read could double the sleep or drop
+            // it. One frame around a live toggle may still land on the "other" placement -
+            // that is a single frame, not a lasting state.
+            presentSleepOwed.store(!sleepHere, std::memory_order_release);
+
+            if (sleepHere)
                 if (Sl.ReflexSleep) Sl.ReflexSleep(token);
             if (Sl.PclSetMarker) Sl.PclSetMarker(sl::PCLMarker::eRenderSubmitStart, token);
         }
@@ -2530,9 +2606,11 @@ namespace DlssG
                   "Expected result: no frame is ever generated, without any error."));
         LogDlssg(std::format("[DLSSG] PresentMarkers = {}. {}", settings.presentMarkers ? "true" : "false",
             settings.presentMarkers
-                ? "ePresentStart goes out immediately before the original Present, ePresentEnd immediately after, "
-                  "then slReflexSleep - all with the frame's own token. The DLSS-G guide requires the pair with frame "
-                  "indices matching the common constants; sl.dlss_g reads sl.param.latency.markerPresentFrame."
+                ? "ePresentStart goes out immediately before the original Present and ePresentEnd immediately after, "
+                  "with the frame's own token. The DLSS-G guide requires the pair with frame indices matching the "
+                  "common constants; sl.dlss_g reads sl.param.latency.markerPresentFrame. slReflexSleep follows "
+                  "ePresentEnd only while ReflexFpsLimit is 0 - with a limit it blocks and would push the markers a "
+                  "frame behind, so it runs at the start of the frame instead."
                 : "No present markers - the pre-Addendum-20 behaviour, kept for the A/B test."));
         LogDlssg(std::format("[DLSSG] RequestVramEstimate = {}. {}", settings.requestVramEstimate ? "true" : "false",
             settings.requestVramEstimate
@@ -2544,14 +2622,18 @@ namespace DlssG
             settings.enableReflex
                 ? "Reflex options are applied once and slReflexSleep + the PCL markers run per frame, INDEPENDENT of "
                   "the frame-generation switch (changed in Addendum 21: the old coupling meant the overlay's FG-off "
-                  "toggle silently took Reflex down with it). The exact placement and the deliberate gaps are logged "
-                  "on the first frame."
+                  "toggle silently took Reflex down with it). There is exactly ONE slReflexSleep per frame; whether it "
+                  "runs after the Present (no FPS limit) or at the start of the frame (FPS limit on) is logged whenever "
+                  "it changes, together with the deliberate gaps on the first frame."
                 : "No slReflexSetOptions / slReflexSleep / slPCLSetMarker call is made at all. DLSS-G may then report "
                   "eFailReflexNotDetectedAtRuntime."));
         LogDlssg(std::format("[DLSSG] ReflexBoost = {}, ReflexFpsLimit = {}. Boost = eLowLatencyWithBoost instead of "
                              "eLowLatency; the FPS limit caps the RENDERED rate via ReflexOptions::frameLimitUs "
-                             "(0 = off) and works independent of the Reflex mode. Both are runtime-tunable from the "
-                             "overlay.", settings.reflexBoost ? "true" : "false", settings.reflexFpsLimit));
+                             "(0 = off) and works independent of the Reflex mode. A non-zero limit also moves the "
+                             "frame's slReflexSleep to the START of the frame, because that is the sleep that does "
+                             "the waiting and waiting behind the Present desynchronises the present markers. Both "
+                             "are runtime-tunable from the overlay.",
+            settings.reflexBoost ? "true" : "false", settings.reflexFpsLimit));
         LogDlssg(std::format("[DLSSG] FramesToGenerate = {} ({}x requested). The applied value is clamped to the "
                              "numFramesToGenerateMax the driver reports (unknown until the first slDLSSGGetState; "
                              "1, i.e. 2x, until then). FullscreenMenuDetection = {}, ShowOnlyInterpolatedFrame = {}, "
@@ -2684,10 +2766,14 @@ namespace DlssG
 
         try {
             if (Sl.PclSetMarker) Sl.PclSetMarker(sl::PCLMarker::ePresentEnd, *token);
-            // The sleep sits AFTER the present, where OptiScaler's working backend calls
-            // it. ReflexBeginFrame skips its old pre-submission sleep while the present
-            // markers are on, so there is exactly one slReflexSleep per frame either way.
-            if (Sl.ReflexSleep)  Sl.ReflexSleep(*token);
+            // The sleep only belongs here while the Reflex frame limiter is OFF - then it
+            // returns immediately and is where OptiScaler's working backend calls it. With a
+            // limit set it would really block on the present thread and push the PCL markers
+            // a frame behind sl.dlss_g's presents, so ReflexBeginFrame already took this
+            // frame's sleep at the frame start and left the flag clear. Either way it is
+            // exactly one slReflexSleep per frame.
+            if (presentSleepOwed.exchange(false, std::memory_order_acq_rel))
+                if (Sl.ReflexSleep) Sl.ReflexSleep(*token);
         }
         catch (...) {
             DisableSl("the post-present marker/sleep raised a C++ exception");
@@ -2783,9 +2869,13 @@ namespace DlssG
         const uint32_t previous = reflexFrameLimitUs.exchange(limitUs, std::memory_order_relaxed);
         if (previous == limitUs) return;
         LogDlssg(limitUs == 0
-            ? std::string("the overlay removed the Reflex FPS limit.")
+            ? std::string("the overlay removed the Reflex FPS limit. The next frame hands slReflexSleep back to the "
+                          "post-Present site, where it returns immediately.")
             : std::format("the overlay set the Reflex FPS limit to {} fps ({} us) - this caps the RENDERED rate; "
-                          "with 2x frame generation the presented rate is twice this.", fps, limitUs));
+                          "with 2x frame generation the presented rate is twice this. The limiter does its waiting "
+                          "inside slReflexSleep, so from the next frame on that sleep runs at the START of the frame "
+                          "instead of after the Present (a blocking sleep behind the Present makes sl.dlss_g reject "
+                          "the present markers as one frame stale).", fps, limitUs));
     }
 
     void SetFramesToGenerate(int frames) noexcept
