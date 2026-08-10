@@ -895,6 +895,25 @@ namespace DlssG
         // DLSS-G was complaining?", and the per-present path must not block.
         std::atomic<uint32_t> statusBitsSeen{ 0 };
 
+        // The last numFramesActuallyPresented the state poller got out of slDLSSGGetState,
+        // mirrored lock-free for exactly the same reason as statusBitsSeen. This is the ONE
+        // number that answers what "presents" cannot: "presents" is counted on the proxy
+        // swapchain and is therefore one per RENDERED frame whether or not DLSS-G interpolated
+        // anything, while this value is 2 while generation is running and 1 while it is not.
+        //
+        // NoPresentedSample keeps the pre-first-poll state distinguishable from a real 0
+        // ("nothing presented at all"), so the very first second cannot report a bogus 0->2
+        // transition.
+        constexpr uint32_t NoPresentedSample = 0xFFFFFFFFu;
+
+        std::atomic<uint32_t> lastPresentedSample{ NoPresentedSample };
+
+        // min/max of lastPresentedSample over the current second, sampled once per present.
+        // Reset with the rest of the window in HeartbeatFlush; min > max means "no poll result
+        // was visible in this second at all".
+        uint32_t hbPresentedMin = NoPresentedSample;
+        uint32_t hbPresentedMax = 0;
+
         void HeartbeatFlush(uint64_t now)
         {
             // Consume the render thread's maximum, and fold in a drought that is still going
@@ -905,20 +924,31 @@ namespace DlssG
             if (lastEval != 0 && now > lastEval && (now - lastEval) > evalGapMs)
                 evalGapMs = static_cast<uint32_t>(now - lastEval);
 
+            // A state change of DLSS-G itself is conspicuous on its own: min < max means the
+            // poller saw both "generating" and "not generating" inside this one second, and
+            // that 2x->1x transition is precisely the glitch we are counting. It needs no gap
+            // above the threshold to be worth a line.
+            const bool havePresented = hbPresentedMin <= hbPresentedMax;
+            const bool fgStateChange = havePresented && hbPresentedMin < hbPresentedMax;
+
             const bool conspicuous = hbMarkerOnly > 0
                                   || hbMaxPresentGapMs > HeartbeatGapMs
-                                  || evalGapMs         > HeartbeatGapMs;
+                                  || evalGapMs         > HeartbeatGapMs
+                                  || fgStateChange;
 
             if (conspicuous && hbLines < MaxHeartbeatLines) {
                 ++hbLines;
                 const uint32_t status = statusBitsSeen.load(std::memory_order_relaxed);
+                const std::string presented = havePresented
+                    ? std::format("min {} max {}", hbPresentedMin, hbPresentedMax)
+                    : std::string("min n/a max n/a (no poll result yet)");
                 LogDlssg(std::format(
                     "[FG-hb] presents {} (with frame {}, marker-only {}) | max present gap {} ms | max evaluate "
-                    "gap {} ms | token real {} marker {} | DLSSG status 0x{:08x}{}{}",
+                    "gap {} ms | token real {} marker {} | DLSSG status 0x{:08x}{} | dlssg presented/sample {}{}",
                     hbPresents, hbWithFrame, hbMarkerOnly, hbMaxPresentGapMs, evalGapMs,
                     lastRealTokenIndex.load(std::memory_order_relaxed),
                     lastMarkerTokenIndex.load(std::memory_order_relaxed),
-                    status, status == 0 ? " (no failure bit)" : " FAILURE BIT SET",
+                    status, status == 0 ? " (no failure bit)" : " FAILURE BIT SET", presented,
                     hbLines == MaxHeartbeatLines ? " [last heartbeat line - the budget is used up]" : ""));
             }
 
@@ -926,6 +956,8 @@ namespace DlssG
             hbWithFrame       = 0;
             hbMarkerOnly      = 0;
             hbMaxPresentGapMs = 0;
+            hbPresentedMin    = NoPresentedSample;
+            hbPresentedMax    = 0;
             hbWindowStart     = now;
         }
 
@@ -942,6 +974,17 @@ namespace DlssG
                 if (gap > hbMaxPresentGapMs) hbMaxPresentGapMs = gap;
             }
             hbLastPresentTick = now;
+
+            // One relaxed load per present. The value only changes at the poller's cadence, so
+            // this reads the same number many times over - min/max is what makes that cheap
+            // repetition harmless and still catches the one poll that differed.
+            const uint32_t presented = lastPresentedSample.load(std::memory_order_relaxed);
+            if (presented != NoPresentedSample) {
+                // NoPresentedSample is the largest uint32 there is, so the empty window loses
+                // the first comparison on its own - no separate "have I seen one yet?" flag.
+                if (presented < hbPresentedMin) hbPresentedMin = presented;
+                if (presented > hbPresentedMax) hbPresentedMax = presented;
+            }
 
             ++hbPresents;
             if (haveFrame) ++hbWithFrame;
@@ -1947,6 +1990,10 @@ namespace DlssG
             // not take the state lock in the per-present path.
             statusBitsSeen.store(static_cast<uint32_t>(state.status), std::memory_order_relaxed);
             sharedState.presentedLast    = state.numFramesActuallyPresented;
+            // Second lock-free mirror for the FG heartbeat: the per-present path aggregates
+            // min/max of this over its second and can therefore say whether DLSS-G actually
+            // stopped generating in that second, which the present count alone cannot.
+            lastPresentedSample.store(state.numFramesActuallyPresented, std::memory_order_relaxed);
             sharedState.presentedSum    += state.numFramesActuallyPresented;
             if (state.numFramesActuallyPresented > sharedState.presentedPeak)
                 sharedState.presentedPeak = state.numFramesActuallyPresented;
@@ -3070,10 +3117,27 @@ namespace DlssG
                  "chain resumed after <k> marker-only presents\" line after every drought. A resume delta of 0 "
                  "means the numbering survived the gap; a negative delta is the backwards jump sl.dlss_g rejects.");
         LogDlssg(std::format("  Per-second FG heartbeat: a \"[FG-hb]\" line is written for every second that had at "
-                             "least one marker-only present, a present gap above {} ms or an evaluate gap above {} "
-                             "ms. Quiet seconds write nothing, so the number of these lines can be counted against "
-                             "the number of visible frame-generation glitches. Needs SubmitFromPresent = true and "
-                             "stops after {} lines.", HeartbeatGapMs, HeartbeatGapMs, MaxHeartbeatLines));
+                             "least one marker-only present, a present gap above {} ms, an evaluate gap above {} "
+                             "ms, or a change of the frame-generation state (see below). Quiet seconds write "
+                             "nothing, so the number of these lines can be counted against the number of visible "
+                             "frame-generation glitches. Needs SubmitFromPresent = true and stops after {} lines.",
+                             HeartbeatGapMs, HeartbeatGapMs, MaxHeartbeatLines));
+        LogDlssg(std::format("    \"dlssg presented/sample min <a> max <b>\" is the blind spot of \"presents\" being "
+                             "closed. \"presents\" is counted on the proxy swapchain: one per RENDERED frame, whether "
+                             "or not DLSS-G interpolated anything. min/max are instead the smallest and largest "
+                             "numFramesActuallyPresented the {} ms state poll returned during that second - 2 while "
+                             "frame generation runs, 1 while it does not, 0 for nothing at all.",
+                             StateSampleIntervalMs));
+        LogDlssg("    HOW TO READ IT: min 2 = frame generation ran through the whole second, so the glitch the "
+                 "player saw in it was a pure GAME HITCH, not FG dropping out. min 1 with max 2 = FG cut out and "
+                 "came back inside that second, and that 2x->1x->2x transition IS the visible glitch. min 1 and "
+                 "max 1 = FG was off for the whole second. min 0 = DLSS-G presented nothing at all in a sample.");
+        LogDlssg(std::format("    RESOLUTION LIMIT, honestly: the poll runs every {} ms, so ONE second carries about "
+                             "{} samples. A dropout shorter than one poll interval can fall entirely between two "
+                             "polls and leave min = max = 2 - an absent state change is therefore NOT proof that FG "
+                             "kept running, only that no poll caught it stopping. A state change that IS reported "
+                             "happened; a missing one is inconclusive.",
+                             StateSampleIntervalMs, HeartbeatWindowMs / StateSampleIntervalMs));
         LogDlssg(std::format("[DLSSG] RequestVramEstimate = {}. {}", settings.requestVramEstimate ? "true" : "false",
             settings.requestVramEstimate
                 ? "slDLSSGSetOptions carries eRequestVRAMEstimate so the overlay can show the estimate."
