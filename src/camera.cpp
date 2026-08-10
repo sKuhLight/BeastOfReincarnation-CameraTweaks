@@ -17,6 +17,10 @@
 
 #include "SDK/BeastOfReincarnation_classes.hpp"
 #include "SDK/CommonUI_classes.hpp"
+// UDLSSLibrary and EUDLSSMode, for the RestoreDLSS fallback. Only the class declaration is
+// used - every call below goes through ProcessEvent with a hand-resolved UFunction, so no
+// generated DLSSBlueprint translation unit has to be linked in.
+#include "SDK/DLSSBlueprint_classes.hpp"
 #include "SDK/FXC_ACT_Bloom_RingRadialBlur_01_classes.hpp"
 #include "SDK/FXC_ACT_PLY001_InConcentration_01_classes.hpp"
 #include "SDK/UMG_classes.hpp"
@@ -3593,6 +3597,357 @@ namespace Camera
             }
         }
 
+        // ---- [Upscaler] RestoreDLSS - the plugin-API fallback for the start-up reset ------
+        //
+        // upscaler.cpp spoofs the game's own "may I use DLSS?" check so the answer is yes
+        // before the DLSS plugin has finished initialising. Game update 1.0.7 changed the
+        // code around that call site and the byte pattern no longer matches, so on 1.0.7 the
+        // midhook is simply not installed: the game asks too early, gets a no, silently falls
+        // back to FSR 1 and saves that as the player's choice. Without DLSS the mod's own
+        // NGX hooks never see an evaluate either, so frame generation stays dead as well.
+        //
+        // This is the second route to the same result, and it needs no pattern at all. The
+        // game ships NVIDIA's DLSS plugin, whose Blueprint library UDLSSLibrary is part of
+        // the SDK, and that library is the plugin's OWN public API - it survives a game
+        // update as long as the plugin is still there. Once the game has a world:
+        //
+        //   IsDLSSSupported()  says whether this machine could run DLSS at all (driver, GPU,
+        //                      no capture tool). By now the plugin IS initialised, so unlike
+        //                      the start-up check this answer is the true one.
+        //   GetDLSSMode() / IsDLSSEnabled()
+        //                      say whether DLSS is currently off. Supported AND off is the
+        //                      fingerprint of the reset: nobody who can run DLSS ends up
+        //                      with it disabled by accident on a fresh boot.
+        //   EnableDLSS(true) + SetDLSSMode(world, mode)
+        //                      switch it back on.
+        //
+        // WHICH MODE. Not the one the player had: the game persists its graphics settings in
+        // FAibouSettingSaveData_Graphics (UpscalingType / UpscalingQualityType) and the reset
+        // has already overwritten that with AMD_FFSR1 by the time we run - reading it back
+        // would restore FSR 1, which is the bug. UAibouGameSettingsSubsystem::SetUpscalingMethod
+        // would be the game's own route, but it is an instance method on a subsystem that
+        // would have to be found by scanning the object array, and object searches from this
+        // tick path are what froze the game before the logos once already. So: a sensible
+        // default, chosen from what the plugin says it supports, and a log line that says in
+        // plain words that the mode is ours and the menu is one click away.
+        //
+        // ONE ATTEMPT PER SESSION, and no fighting. The write is read back, and a second look
+        // a few seconds later reports whether the game took DLSS off again (its own settings
+        // pass running after ours) - both as a single line. Re-asserting would mean flipping
+        // the upscaler under a player who deliberately chose FSR or TSR.
+        //
+        // Interaction with the rest of [Upscaler]: nothing here touches the render
+        // resolution. If QualityMode is set, the r.ScreenPercentage driver above takes over
+        // from the next tick and overrides whatever screen percentage the mode restored here
+        // implies; if it is "Off", the restored mode's own percentage stands. RenderPreset and
+        // UpgradeDLSS act on the DLSS feature when it is created, which is exactly what
+        // switching DLSS back on causes - so both apply to the restored DLSS without help.
+
+        // How long the first world is left alone before the check runs. The game applies its
+        // saved graphics settings during boot (ApplySettingsByBoot), and a restore that lands
+        // BEFORE that pass would simply be overwritten by it. A single frame would be enough
+        // for the API to be callable; this is about being last, not about being ready.
+        constexpr ULONGLONG DlssRestoreSettleMs = 2000;
+
+        // ...and how long after the restore the result is looked at once more. Purely a log
+        // line: it decides between "restored" and "restored, then taken back", which are
+        // completely different problems for whoever reads the log.
+        constexpr ULONGLONG DlssRestoreVerifyMs = 3000;
+
+        bool             DlssRestoreDone = false;            // the one attempt has happened
+        bool             DlssRestoreVerifyPending = false;
+        ULONGLONG        DlssRestoreFirstWorld = 0;
+        ULONGLONG        DlssRestoreTime = 0;
+        SDK::EUDLSSMode  DlssRestoreMode = SDK::EUDLSSMode::Off;
+
+        const char* DlssModeName(SDK::EUDLSSMode mode)
+        {
+            switch (mode) {
+            case SDK::EUDLSSMode::Off:              return "Off";
+            case SDK::EUDLSSMode::Auto:             return "Auto";
+            case SDK::EUDLSSMode::DLAA:             return "DLAA";
+            case SDK::EUDLSSMode::UltraQuality:     return "Ultra Quality";
+            case SDK::EUDLSSMode::Quality:          return "Quality";
+            case SDK::EUDLSSMode::Balanced:         return "Balanced";
+            case SDK::EUDLSSMode::Performance:      return "Performance";
+            case SDK::EUDLSSMode::UltraPerformance: return "Ultra Performance";
+            default:                                return "unknown";
+            }
+        }
+
+        // Dumper-7's generated UDLSSLibrary wrappers dereference the UFunction they looked up
+        // without checking it, so a function that is not in THIS build's plugin - or a plugin
+        // that is not loaded at all - would be a null dereference rather than a failed call.
+        // Same reason and same shape as KismetConsoleFunctionsResolved above; the difference
+        // is that here every single call is resolved individually, because which of these
+        // functions exists depends on the DLSS plugin version the game shipped.
+        //
+        // Returns false when the call could not be made, so no caller ever mistakes a
+        // zero-initialised parameter block for an answer. The FunctionFlags |= 0x400 dance is
+        // what the generated wrappers do: it forces the native implementation to run.
+        bool CallDlssLibrary(const char* name, void* params)
+        {
+            auto* library = SDK::UDLSSLibrary::StaticClass();
+            if (!library)
+                return false;
+
+            SDK::UFunction* function = library->GetFunction("DLSSLibrary", name);
+            auto* defaultObject = SDK::UDLSSLibrary::GetDefaultObj();
+            if (!function || !defaultObject)
+                return false;
+
+            const auto flags = function->FunctionFlags;
+            function->FunctionFlags |= 0x400;
+            defaultObject->ProcessEvent(function, params);
+            function->FunctionFlags = flags;
+            return true;
+        }
+
+        // The three shapes the library's getters have. std::nullopt means "not on this
+        // build", which is a different answer from false and has to stay distinguishable.
+        std::optional<bool> DlssLibraryBool(const char* name)
+        {
+            struct Params
+            {
+                bool ReturnValue = false;
+            };
+            static_assert(sizeof(Params) == 0x1);
+
+            Params params{};
+            if (!CallDlssLibrary(name, &params))
+                return std::nullopt;
+            return params.ReturnValue;
+        }
+
+        std::optional<SDK::EUDLSSMode> DlssLibraryMode(const char* name)
+        {
+            struct Params
+            {
+                SDK::EUDLSSMode ReturnValue = SDK::EUDLSSMode::Off;
+            };
+            static_assert(sizeof(Params) == 0x1);
+
+            Params params{};
+            if (!CallDlssLibrary(name, &params))
+                return std::nullopt;
+            return params.ReturnValue;
+        }
+
+        std::optional<bool> DlssModeSupported(SDK::EUDLSSMode mode)
+        {
+            struct Params
+            {
+                SDK::EUDLSSMode DLSSMode{};
+                bool            ReturnValue = false;
+            };
+            static_assert(sizeof(Params) == 0x2);
+
+            Params params{ .DLSSMode = mode };
+            if (!CallDlssLibrary("IsDLSSModeSupported", &params))
+                return std::nullopt;
+            return params.ReturnValue;
+        }
+
+        bool EnableDlss(bool enabled)
+        {
+            struct Params
+            {
+                bool bEnabled = false;
+            };
+            static_assert(sizeof(Params) == 0x1);
+
+            Params params{ .bEnabled = enabled };
+            return CallDlssLibrary("EnableDLSS", &params);
+        }
+
+        bool SetDlssMode(SDK::UObject* world, SDK::EUDLSSMode mode)
+        {
+            struct Params
+            {
+                SDK::UObject*   WorldContextObject = nullptr;
+                SDK::EUDLSSMode DLSSMode{};
+                uint8_t         Pad_9[0x7]{};
+            };
+            static_assert(sizeof(Params) == 0x10);
+
+            Params params{ .WorldContextObject = world, .DLSSMode = mode };
+            return CallDlssLibrary("SetDLSSMode", &params);
+        }
+
+        // Quality first because it is the mode a player who enables DLSS at all almost
+        // always wants, and because it is the one every DLSS version supports. Auto lets the
+        // plugin decide from the resolution, which is a fine second choice; the faster modes
+        // follow so that even a machine whose plugin refuses Quality (it can, at very high
+        // resolutions) still gets DLSS instead of a log line. DLAA is last: it is the one
+        // mode that COSTS performance, and picking it for someone by accident would look
+        // like the mod made the game slower.
+        constexpr SDK::EUDLSSMode DlssRestoreCandidates[] = {
+            SDK::EUDLSSMode::Quality,
+            SDK::EUDLSSMode::Auto,
+            SDK::EUDLSSMode::Balanced,
+            SDK::EUDLSSMode::Performance,
+            SDK::EUDLSSMode::UltraPerformance,
+            SDK::EUDLSSMode::DLAA,
+        };
+
+        // What the plugin itself would default to is the better answer where it can be had -
+        // it is what the game's own menu would have offered. Falls through to the list above
+        // when that function is missing, answers Off, or names a mode this machine cannot do.
+        SDK::EUDLSSMode ChooseDlssRestoreMode()
+        {
+            const std::optional<SDK::EUDLSSMode> pluginDefault = DlssLibraryMode("GetDefaultDLSSMode");
+            if (pluginDefault && *pluginDefault != SDK::EUDLSSMode::Off) {
+                const std::optional<bool> supported = DlssModeSupported(*pluginDefault);
+                // No IsDLSSModeSupported on this build means the question cannot be asked,
+                // not that the answer is no - the plugin's own default is trusted then.
+                if (!supported || *supported)
+                    return *pluginDefault;
+            }
+
+            for (const SDK::EUDLSSMode candidate : DlssRestoreCandidates) {
+                const std::optional<bool> supported = DlssModeSupported(candidate);
+                if (!supported)
+                    return SDK::EUDLSSMode::Quality;   // cannot ask; the safe default it is
+                if (*supported)
+                    return candidate;
+            }
+
+            // Every mode reported unsupported although IsDLSSSupported said yes. Contradictory,
+            // so the write is attempted anyway and the readback below decides.
+            return SDK::EUDLSSMode::Quality;
+        }
+
+        void UpdateDlssRestore()
+        {
+            // Checked before the "done" flags so that turning the key off on an F5 reload
+            // also cancels the pending verification - which would otherwise log about a
+            // feature the user has just disabled.
+            if (!Config::RestoreDLSS)
+                return;
+            if (DlssRestoreDone && !DlssRestoreVerifyPending)
+                return;
+
+            auto* world = SDK::UWorld::GetWorld();
+            if (!world)
+                return;   // no world yet - the plugin API needs one, and so does the check
+
+            const ULONGLONG now = GetTickCount64();
+            if (DlssRestoreFirstWorld == 0) {
+                DlssRestoreFirstWorld = now;
+                return;
+            }
+
+            // Second look at what the restore achieved. One line either way, then done.
+            if (DlssRestoreVerifyPending) {
+                if (now - DlssRestoreTime < DlssRestoreVerifyMs)
+                    return;
+                DlssRestoreVerifyPending = false;
+
+                const std::optional<SDK::EUDLSSMode> mode = DlssLibraryMode("GetDLSSMode");
+                if (!mode)
+                    return;   // cannot ask any more; nothing useful to say
+
+                if (*mode != SDK::EUDLSSMode::Off) {
+                    LOG_INFO("Upscaler: DLSS is still on {} seconds after the restore (mode {}) - it held.",
+                             DlssRestoreVerifyMs / 1000, DlssModeName(*mode));
+                }
+                else {
+                    LOG_WARN("Upscaler: the game switched DLSS off again after the restore - its own graphics settings "
+                             "pass ran later and won. Select DLSS once in the graphics menu; nothing is retried here, "
+                             "because a mod that keeps re-enabling DLSS would flip the upscaler under a player who "
+                             "chose FSR or TSR on purpose.");
+                }
+                return;
+            }
+
+            if (DlssRestoreDone)
+                return;
+            if (now - DlssRestoreFirstWorld < DlssRestoreSettleMs)
+                return;
+
+            // Recorded before the work, not after: whatever happens below, this runs once.
+            DlssRestoreDone = true;
+
+            const std::optional<bool> supported = DlssLibraryBool("IsDLSSSupported");
+            if (!supported) {
+                LOG_INFO("Upscaler: RestoreDLSS found no usable UDLSSLibrary on this build (the DLSS plugin's "
+                         "Blueprint library did not answer) - nothing is restored. If the graphics menu offers DLSS, "
+                         "select it there once.");
+                return;
+            }
+            if (!*supported) {
+                LOG_INFO("Upscaler: RestoreDLSS asked the DLSS plugin and it reports DLSS as not supported on this "
+                         "machine (driver, GPU, or an API capture tool is active) - nothing to restore.");
+                return;
+            }
+
+            const std::optional<bool>            enabled = DlssLibraryBool("IsDLSSEnabled");
+            const std::optional<SDK::EUDLSSMode> mode = DlssLibraryMode("GetDLSSMode");
+            if (!enabled && !mode) {
+                LOG_WARN("Upscaler: RestoreDLSS cannot tell whether DLSS is on - neither IsDLSSEnabled nor GetDLSSMode "
+                         "is in this build's DLSS plugin. Nothing is changed; a blind EnableDLSS would risk turning "
+                         "DLSS on for someone who chose FSR or TSR deliberately.");
+                return;
+            }
+
+            // The mode is the stronger signal where both exist: IsDLSSEnabled is a flag the
+            // plugin keeps, the mode is what it will actually run.
+            const bool dlssOff = mode ? (*mode == SDK::EUDLSSMode::Off) : !*enabled;
+            if (!dlssOff) {
+                LOG_INFO("Upscaler: RestoreDLSS - DLSS is already on (mode {}), the start-up reset did not strike. "
+                         "Nothing changed.", mode ? DlssModeName(*mode) : "unknown");
+                return;
+            }
+
+            const SDK::EUDLSSMode wanted = ChooseDlssRestoreMode();
+
+            // EnableDLSS first, SetDLSSMode second: depending on plugin version EnableDLSS
+            // restores whatever mode it remembers, so the explicit mode has to be the last
+            // word. Both are optional - a build with only one of them still gets DLSS back.
+            const bool enableCalled = EnableDlss(true);
+            const bool modeCalled = SetDlssMode(world, wanted);
+            if (!enableCalled && !modeCalled) {
+                LOG_WARN("Upscaler: RestoreDLSS found neither EnableDLSS nor SetDLSSMode in this build's DLSS plugin - "
+                         "DLSS cannot be switched on from here. Select DLSS once in the graphics menu.");
+                return;
+            }
+
+            // Proof, not hope. The plugin can refuse both calls without an error - it does
+            // exactly that while it considers DLSS unavailable - and a claim of success that
+            // the player can see is false would be worse than no line at all.
+            const std::optional<SDK::EUDLSSMode> after = DlssLibraryMode("GetDLSSMode");
+            const std::optional<bool>            enabledAfter = DlssLibraryBool("IsDLSSEnabled");
+            if (!after && !enabledAfter) {
+                // Cannot happen while the check above found one of the two, so this is the
+                // paranoid branch - and it must not claim either outcome.
+                LOG_WARN("Upscaler: RestoreDLSS asked the plugin for DLSS (mode {}), and no getter is left to confirm "
+                         "the result with. Whether it took shows in the overlay's \"DLSS runtime in use\" line.",
+                         DlssModeName(wanted));
+                return;
+            }
+
+            const bool onNow = after ? (*after != SDK::EUDLSSMode::Off) : *enabledAfter;
+            if (!onNow) {
+                LOG_WARN("Upscaler: RestoreDLSS asked the plugin for DLSS (mode {}) and it stayed off (readback {}). "
+                         "Select DLSS once in the graphics menu - the mod does not try again.",
+                         DlssModeName(wanted), after ? DlssModeName(*after) : "unknown");
+                return;
+            }
+
+            DlssRestoreMode = after ? *after : wanted;
+            DlssRestoreTime = now;
+            DlssRestoreVerifyPending = true;
+
+            LOG_INFO("Upscaler: restored DLSS (mode {}) - pick your preferred mode once in the graphics menu; the game "
+                     "forgot it because of its own start-up bug. That mode is the mod's pick, not yours: the game had "
+                     "already saved the FSR 1 fallback over your choice, so there was nothing left to read back.",
+                     DlssModeName(DlssRestoreMode));
+            if (DlssUpgrade::Armed() && DlssUpgrade::GetStatus().quality >= 0)
+                LOG_INFO("Upscaler: [Upscaler] QualityMode is set, so the render resolution is taken over by the "
+                         "r.ScreenPercentage driver from here on and the restored mode only decides what DLSS calls "
+                         "itself.");
+        }
+
         // ---- [Engine] CVars - survey and generic console-variable injector ---------------
         //
         // Two halves that share one mechanism (the game-thread console bridge above) and one
@@ -4641,6 +4996,11 @@ namespace Camera
         SyncOverlayRequests();
         UpdateTonemapperSharpen();
         UpdateDlssFeatureRebuild();
+        // After UpdateDlssFeatureRebuild on purpose: the NGX survey and the first
+        // r.ScreenPercentage write happen in there, and a DLSS that is switched back on
+        // afterwards is built once, at the resolution the quality override already wants,
+        // instead of being built and then rebuilt.
+        UpdateDlssRestore();
         UpdateEngineCVars();
         UpdateVehicleInteriorState();
         UpdateGaugePredictions();

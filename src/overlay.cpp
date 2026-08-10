@@ -632,7 +632,10 @@ namespace Overlay
                 const DlssUpgrade::Status up = DlssUpgrade::GetStatus();
 
                 FeatureCheckbox("Fix DLSS Startup", Config::FixDLSSStartup);
-                Hint("(next game start)");
+                // The midhook behind this checkbox has no pattern to attach to since game
+                // update 1.0.7; [Upscaler] RestoreDLSS is what actually undoes the FSR 1
+                // reset there, and the hint says so rather than promising a dead fix.
+                Hint("(next game start; 1.0.7 needs RestoreDLSS - see the log)");
                 FeatureCheckbox("Upgrade DLSS DLL", Config::UpgradeDLSS);
                 Hint("(next game start)");
 

@@ -163,7 +163,19 @@ namespace Config
     inline Item<bool>  OverlayEnabled           { "Overlay", "Enabled", true };
     inline Item<bool>  OverlayFreeze            { "Overlay", "FreezeOnF12", true };
 
+    // Spoofs the one start-up check that makes the game fall back to FSR 1. Dead since game
+    // update 1.0.7 - the byte pattern it needs is gone - which is what RestoreDLSS below is
+    // for. Kept because the pattern may well come back, and because a build that still has
+    // it is fixed BEFORE the reset instead of after it.
     inline Item<bool>  FixDLSSStartup           { "Upscaler", "FixDLSSStartup", true };
+    // The fallback for the same bug, through the DLSS plugin's own Blueprint API instead of
+    // a byte pattern: once the game has a world, UDLSSLibrary is asked whether DLSS is
+    // supported and switched off, and if both are true the start-up reset has struck and
+    // DLSS is switched back on. Once per session, never retried - see UpdateDlssRestore in
+    // camera.cpp. The mode cannot be the one that was selected before (the game has already
+    // overwritten its saved graphics settings with the FSR 1 fallback), so a sensible
+    // default is used and the log says so.
+    inline Item<bool>  RestoreDLSS              { "Upscaler", "RestoreDLSS", true };
     // Loads the nvngx_dlss.dll shipped in NativeDLSSG_Streamline (310.7) instead of the
     // 3.7.20 the game's DLSS plugin carries. The swap happens at load time - no file in
     // the game folder is touched - so a game update cannot undo it and cannot break it.
