@@ -128,6 +128,10 @@ namespace DlssG
         // reflexFrameLimitUs also decides WHERE the frame's single slReflexSleep is made:
         // a non-zero limit turns the sleep into a real block, and a real block must not sit
         // behind the Present - see the note above ReflexBeginFrame.
+        //
+        // It holds the interval of the RENDER rate the user asked for. What sl.reflex gets is
+        // that interval divided by the presents per rendered frame, because the limiter paces
+        // presents - see EffectiveReflexLimitUs.
         std::atomic<bool> reflexRequested{ true };
         std::atomic<bool> reflexBoostRequested{ false };
         std::atomic<uint32_t> reflexFrameLimitUs{ 0 };
@@ -556,6 +560,17 @@ namespace DlssG
         uint32_t appliedGenerate     = 0;
         uint32_t appliedFlags        = 0;
         bool     appliedRecomposition = false;
+        // The three formats the last options call was made with. They are NOT part of the
+        // change comparison (nothing is sent to DLSS-G from them - they only appear in the
+        // "for the record, what we would have claimed" log line); they are cached so a mode
+        // change that has no new frame behind it can reuse the whole argument list. See
+        // ApplyModeChangeWithoutFrame.
+        uint32_t appliedColorFormat  = 0;
+        uint32_t appliedMvecFormat   = 0;
+        uint32_t appliedDepthFormat  = 0;
+        // One-shot marker for the "mode change applied from a no-frame present" line. Plain
+        // bool, like optionsApplied above: both belong to the thread that owns ApplyOptions.
+        bool     noFrameModeChangeLogged = false;
         // Tick of the first successful slDLSSGSetOptions(eOn); 0 while DLSS-G has never
         // been switched on. The verdict below is timed from this, not from process start.
         uint64_t dlssgOnTick         = 0;
@@ -1232,6 +1247,9 @@ namespace DlssG
                 appliedGenerate = wantGenerate;
                 appliedFlags    = wantFlags;
                 appliedRecomposition = wantRecomposition;
+                appliedColorFormat = colorFormat;
+                appliedMvecFormat  = mvecFormat;
+                appliedDepthFormat = depthFormat;
                 return;
             }
 
@@ -1316,6 +1334,9 @@ namespace DlssG
             appliedGenerate = wantGenerate;
             appliedFlags    = wantFlags;
             appliedRecomposition = wantRecomposition;
+            appliedColorFormat = colorFormat;
+            appliedMvecFormat  = mvecFormat;
+            appliedDepthFormat = depthFormat;
         }
 
         //
@@ -1601,6 +1622,48 @@ namespace DlssG
                  : sl::ReflexMode::eLowLatency;
         }
 
+        //
+        // ---------------------------------------- the frame limiter counts PRESENTS, not frames
+        //
+        // Measured: with ReflexFpsLimit set so that frameLimitUs came out at 8771 us (~114
+        // fps), the independently counted evaluate rate - the REALLY RENDERED frames, our own
+        // number, nothing Streamline reports - sat at a rock steady 49.0-49.7 per second with
+        // 2x frame generation on. That is ~114/2 minus the usual overhead. With the limit back
+        // at 0 the same session rendered 53-67 per second, freely fluctuating. So sl.reflex
+        // paces every PRESENT, and sl.dlss_g presents (numFramesToGenerate + 1) times per
+        // rendered frame: the interval the user asked for has to be divided by exactly that
+        // count before it goes to sl.reflex. OptiScaler's DLSS-G backend does the same thing
+        // (it divides its limit interval by numFramesToGenerate + 1).
+        //
+        // reflexFrameLimitUs itself is left alone: the INI value, the overlay slider and
+        // GetStatus() all keep meaning the RENDER rate, which is the rate a user cares about.
+        //
+
+        // How many presents one rendered frame turns into.
+        //
+        // Gated on frameGenerationRequested rather than on dlssgOnAccepted on purpose: the
+        // request flips the instant the overlay is used, while "accepted" only catches up on
+        // the next options call. Being early here makes the effective interval SHORTER than
+        // the presents need, i.e. the cap goes soft for a frame or two; being late would pace
+        // renders at half the requested rate - the very defect this fixes.
+        uint32_t ReflexPresentsPerFrame()
+        {
+            if (!frameGenerationRequested.load(std::memory_order_relaxed)) return 1u;
+            return DesiredGenerateCount() + 1u;
+        }
+
+        // The frameLimitUs that actually goes into ReflexOptions.
+        uint32_t EffectiveReflexLimitUs(uint32_t userLimitUs)
+        {
+            if (userLimitUs == 0) return 0;                 // no limit stays no limit
+            const uint32_t presents = ReflexPresentsPerFrame();
+            if (presents <= 1) return userLimitUs;
+            // The floor matters: a 0 would read as "limiter off" and silently drop the cap
+            // the user set. 500 fps x 6 presents is still 333 us, so this is a guard against
+            // a future clamp change, not against today's values.
+            return std::max(1u, userLimitUs / presents);
+        }
+
         void ApplyReflexOptions()
         {
             if (!Sl.ReflexSetOptions) return;
@@ -1608,10 +1671,16 @@ namespace DlssG
             const sl::ReflexMode mode  = DesiredReflexMode();
             // The limiter is documented as independent of the mode (sl_reflex.h: "can even
             // be used with mode == ReflexMode::eOff"), so it survives a Reflex-off toggle.
-            const uint32_t limitUs = reflexFrameLimitUs.load(std::memory_order_relaxed);
+            const uint32_t userLimitUs = reflexFrameLimitUs.load(std::memory_order_relaxed);
+            const uint32_t presents    = ReflexPresentsPerFrame();
+            const uint32_t limitUs     = EffectiveReflexLimitUs(userLimitUs);
 
             // Nothing wanted and nothing ever sent: stay away from the plugin entirely.
             if (appliedReflexMode < 0 && mode == sl::ReflexMode::eOff && limitUs == 0) return;
+            // Compared against the EFFECTIVE value, never against the user's: an FG toggle or
+            // a FramesToGenerate change leaves reflexFrameLimitUs untouched and changes only
+            // the number of presents it is divided by. Comparing the user value would swallow
+            // exactly that re-send, and the limiter would stay paced for the old multiplier.
             if (appliedReflexMode == static_cast<int>(mode) && appliedReflexLimitUs == limitUs) return;
 
             sl::ReflexOptions options{};
@@ -1623,10 +1692,21 @@ namespace DlssG
             options.frameLimitUs         = limitUs;
             options.idThread             = 0;
 
+            // Both numbers are named in the line, because they differ under frame generation
+            // and a log that showed only one of them is what hid the halved render rate.
+            std::string capNote;
+            if (userLimitUs != 0) {
+                const uint32_t userFps = 1000000u / userLimitUs;
+                capNote = presents <= 1
+                    ? std::format(" (~{} fps cap on the RENDERED rate)", userFps)
+                    : std::format(" (user cap {} rendered -> frameLimitUs for {} presents while {}x FG is active; "
+                                  "sl.reflex paces presents, so the user interval {} us is divided by {})",
+                                  userFps, userFps * presents, presents, userLimitUs, presents);
+            }
+
             const sl::Result result = Sl.ReflexSetOptions(options);
             LogDlssg(std::format("slReflexSetOptions(mode {}, useMarkersToOptimize false, virtualKey 0, "
-                                 "frameLimitUs {}{}) = {} ({})", ReflexModeName(mode), limitUs,
-                limitUs == 0 ? "" : std::format(" (~{} fps cap on the RENDERED rate)", 1000000u / limitUs),
+                                 "frameLimitUs {}{}) = {} ({})", ReflexModeName(mode), limitUs, capNote,
                 static_cast<int>(result), ResultName(result)));
 
             if (result == sl::Result::eOk) {
@@ -2749,6 +2829,78 @@ namespace DlssG
         }
 
         //
+        // ------------------------------------- a mode change with no new frame behind it
+        //
+        // What this fixes, measured: the overlay logged "switched frame generation OFF" at
+        // +248859 ms and the matching slDLSSGSetOptions(eOff) only left at +265281 ms - 16.4
+        // seconds later. ApplyOptions ran exclusively from a present that carried a NEW
+        // stashed frame, and the game had stopped evaluating (a menu; the same shape appears
+        // on every multi-hundred-millisecond streaming hitch), so frame generation kept
+        // running for the whole drought and the toggle looked broken.
+        //
+        // A present without a new frame can still change the MODE: eOn/eOff needs no camera,
+        // no depth and no motion vector - only the extent DLSS-G was configured with, and
+        // that is exactly what the applied* cache holds from the last real options call. So
+        // the mode change goes out here with the CACHED sizes and formats, and nothing else
+        // about this present changes: still no tags, no constants, no replayed payload. That
+        // restriction is the same one the marker-only path documents above.
+        //
+        // Threading: ApplyOptions and the whole applied* set belong to ONE thread. On the
+        // present path that thread is the present thread, the one running this; the legacy
+        // NGX path (SubmitFromPresent = false) applies its options from the evaluate thread
+        // and never gets here, because OnPresent returns early for it. The submitFromPresent
+        // check states that dependency locally instead of trusting the caller for it.
+        //
+        void ApplyModeChangeWithoutFrame()
+        {
+            if (!submitFromPresent.load(std::memory_order_relaxed)) return;
+            if (slDisabled.load(std::memory_order_relaxed)) return;
+
+            // Nothing ever applied: there is no mode to change away from and no cached extent
+            // to change it with. The FIRST options call stays the business of a real frame.
+            if (!optionsApplied) return;
+
+            const bool wantOn = frameGenerationRequested.load(std::memory_order_relaxed);
+            const bool isOn   = appliedMode == static_cast<uint32_t>(sl::DLSSGMode::eOn);
+            if (wantOn == isOn) return;
+
+            // The same extent sanity check ApplyOptions makes before an eOn. A cached 0 x 0
+            // would only reproduce SL's "Invalid backbuffer resource extent" warning, so the
+            // fast path stands down and the next real frame does the switch.
+            if (appliedColorW < MinDimension || appliedColorW > MaxDimension
+                || appliedColorH < MinDimension || appliedColorH > MaxDimension) return;
+
+            // Copied out before the call: ApplyOptions writes the applied* set at the end.
+            const uint32_t renderW     = appliedRenderW;
+            const uint32_t renderH     = appliedRenderH;
+            const uint32_t colorW      = appliedColorW;
+            const uint32_t colorH      = appliedColorH;
+            const uint32_t colorFormat = appliedColorFormat;
+            const uint32_t mvecFormat  = appliedMvecFormat;
+            const uint32_t depthFormat = appliedDepthFormat;
+
+            if (!noFrameModeChangeLogged) {
+                noFrameModeChangeLogged = true;
+                LogDlssg(std::format("mode change applied from a no-frame present (cached sizes {}x{} render, "
+                                     "{}x{} color): frame generation was switched {} while the game was not "
+                                     "evaluating. Waiting for the next evaluate cost 16.4 s in the measured case "
+                                     "(toggle at +248859 ms, eOff at +265281 ms). Only the mode goes out on this "
+                                     "path - no tags, no constants, no replayed frame.",
+                    renderW, renderH, colorW, colorH, wantOn ? "ON" : "OFF"));
+            }
+
+            ApplyOptions(renderW, renderH, colorW, colorH, colorFormat, mvecFormat, depthFormat);
+
+            // The present multiplier changed with the mode, so the Reflex frame limiter has to
+            // be recomputed in the same breath (see EffectiveReflexLimitUs) - otherwise an
+            // FG toggle in a menu would leave the halved present interval in place until the
+            // next real frame, and the render rate with it. Returns immediately unless the
+            // (mode, effective limit) pair really moved, and it runs on the same thread
+            // ReflexBeginFrame calls it from.
+            ApplyReflexOptions();
+        }
+
+        //
         // The whole Streamline submission for one frame, out of the Present detour.
         //
         // This is the order OptiScaler's working DLSS-G backend uses: its Present() ends with
@@ -2784,6 +2936,11 @@ namespace DlssG
             // Outside the lock - the marker-only path calls into Streamline.
             if (!haveFrame) {
                 presentsWithoutFrame.fetch_add(1, std::memory_order_relaxed);
+                // BEFORE the heartbeat, and deliberately not inside it: a pending eOn/eOff
+                // must not sit behind the marker-only path's own gates ([DLSSG]
+                // PresentMarkers, EnableReflex, MarkerOnly*), which have nothing to do with
+                // whether frame generation is supposed to be running.
+                ApplyModeChangeWithoutFrame();
                 SubmitPresentMarkersOnly();
                 return;
             }
@@ -3155,7 +3312,10 @@ namespace DlssG
                   "eFailReflexNotDetectedAtRuntime."));
         LogDlssg(std::format("[DLSSG] ReflexBoost = {}, ReflexFpsLimit = {}. Boost = eLowLatencyWithBoost instead of "
                              "eLowLatency; the FPS limit caps the RENDERED rate via ReflexOptions::frameLimitUs "
-                             "(0 = off) and works independent of the Reflex mode. A non-zero limit also moves the "
+                             "(0 = off) and works independent of the Reflex mode. sl.reflex paces PRESENTS, so with "
+                             "frame generation on the interval sent is the user interval divided by "
+                             "numFramesToGenerate + 1 - without that division a 114 fps limit measurably rendered at "
+                             "49 fps. A non-zero limit also moves the "
                              "frame's slReflexSleep to the START of the frame, because that is the sleep that does "
                              "the waiting and waiting behind the Present desynchronises the present markers. Both "
                              "are runtime-tunable from the overlay.",
@@ -3356,11 +3516,16 @@ namespace DlssG
         if (previous == enabled)
             return;
 
-        // Nothing is called into Streamline from here. The per-frame options path runs on the
-        // render thread inside the NGX detour, notices that the mode no longer matches what it
-        // last applied, and sends eOn or eOff there - on the thread that owns that call.
-        LogDlssg(std::format("the overlay switched frame generation {}. The next NGX evaluate call applies it.",
-            enabled ? "ON" : "OFF"));
+        // Nothing is called into Streamline from here. The options path runs on the thread that
+        // owns the call, notices that the mode no longer matches what it last applied, and
+        // sends eOn or eOff there. On the present path that is the NEXT PRESENT, with or
+        // without a new frame behind it (ApplyModeChangeWithoutFrame): a toggle used in a menu
+        // used to wait for the next NGX evaluate, which was measured 16.4 s later.
+        LogDlssg(std::format("the overlay switched frame generation {}. The next present applies it{}.",
+            enabled ? "ON" : "OFF",
+            submitFromPresent.load(std::memory_order_relaxed)
+                ? " - a present without a new frame is enough, the cached extent is used"
+                : " (SubmitFromPresent = false: the next NGX evaluate call applies it)"));
     }
 
     // The remaining overlay knobs. Same contract as SetFrameGeneration: only an atomic is
@@ -3398,7 +3563,8 @@ namespace DlssG
             ? std::string("the overlay removed the Reflex FPS limit. The next frame hands slReflexSleep back to the "
                           "post-Present site, where it returns immediately.")
             : std::format("the overlay set the Reflex FPS limit to {} fps ({} us) - this caps the RENDERED rate; "
-                          "with 2x frame generation the presented rate is twice this. The limiter does its waiting "
+                          "with 2x frame generation the presented rate is twice this, and the interval handed to "
+                          "sl.reflex is halved because the limiter paces presents. The limiter does its waiting "
                           "inside slReflexSleep, so from the next frame on that sleep runs at the START of the frame "
                           "instead of after the Present (a blocking sleep behind the Present makes sl.dlss_g reject "
                           "the present markers as one frame stale).", fps, limitUs));
@@ -3411,7 +3577,8 @@ namespace DlssG
         const uint32_t previous = framesToGenerateRequested.exchange(wanted, std::memory_order_relaxed);
         if (previous == wanted) return;
         LogDlssg(std::format("the overlay set FramesToGenerate to {} ({}x). Applied clamped to the driver's "
-                             "numFramesToGenerateMax ({}) on the next options call.",
+                             "numFramesToGenerateMax ({}) on the next options call, which also re-divides the "
+                             "Reflex frame limiter for the new number of presents per rendered frame.",
             wanted, wanted + 1, generateMaxSeen.load(std::memory_order_relaxed)));
     }
 
