@@ -1,6 +1,9 @@
 #include "stdafx.h"
 #include "globals.h"
 #include "swapchain.h"
+// Only for the two INI round-trip functions at the bottom; the Present path reads the
+// atomic, never an INI item.
+#include "config.h"
 #include "dlssg.h"
 #include "streamline.h"
 #include "viewstate.h"
@@ -684,6 +687,24 @@ namespace SwapChainFix
         Log(std::format("the overlay set ForceVsync = {} ({}). The next Present applies it.",
                         clamped,
                         clamped < 0 ? "game decides" : clamped == 1 ? "force vsync on" : "force vsync off"));
+    }
+
+    void WriteBackToConfig()
+    {
+        if (!Armed())
+            return;
+
+        Config::DlssgForceVsync = ForceVsyncMode.load(std::memory_order_relaxed);
+    }
+
+    void ApplyConfigSnapshot()
+    {
+        if (!Armed())
+            return;
+
+        // Through the setter, so the change is clamped and logged exactly like an overlay
+        // edit and the one-shot present log re-arms itself.
+        SetForceVsync(Config::DlssgForceVsync.Get());
     }
 
     void OnFactoryCreated(void* factory) noexcept

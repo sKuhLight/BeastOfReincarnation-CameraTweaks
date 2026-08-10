@@ -55,15 +55,45 @@ namespace Config
                 lineStart = newline + 1;
             }
 
-            LOG_ERROR("Config Save: Could not find [{}]: {}.", section, key);
+            // No log here: a missing key is a normal case for the generic save (an INI
+            // deployed by an older version simply has no line for a key added since), and
+            // the caller appends it. Only the caller knows whether that is worth a message.
             return false;
         }
 
-        bool IniSectionExists(const std::string& contents, std::string_view section)
+        // "\r\n" as soon as the file uses it anywhere, so an appended line does not become
+        // the one lone-\n line in a CRLF file (and vice versa).
+        std::string_view DetectEol(const std::string& contents)
         {
-            std::size_t lineStart = 0;
+            return contents.find("\r\n") != std::string::npos ? "\r\n" : "\n";
+        }
 
-            while (lineStart < contents.size()) {
+        // Adds "<key> = <value>" to `section`, at the end of that section's body so the
+        // ordering of everything already in the file is untouched. If the section does not
+        // exist at all it is created at the end of the file. `sectionCreated` reports which
+        // of the two happened, purely so the save can summarise itself.
+        //
+        // Case-sensitive on the section name for the same reason ReplaceIniValue is: a
+        // hand-edited header in the wrong case gets a correctly-cased section appended, and
+        // mINI merges duplicates on read - whereas matching loosely would write the value
+        // into a section the reader then treats as a different one.
+        void AppendIniValue(
+            std::string& contents,
+            std::string_view section,
+            std::string_view key,
+            std::string_view value,
+            bool& sectionCreated
+        )
+        {
+            const std::string_view eol = DetectEol(contents);
+            const std::string entry = std::format("{} = {}", key, value);
+
+            bool inTargetSection = false;
+            bool found = false;
+            std::size_t insertAt = 0;
+
+            std::size_t lineStart = 0;
+            while (lineStart <= contents.size()) {
                 const std::size_t newline = contents.find('\n', lineStart);
                 std::size_t lineEnd = newline == std::string::npos ? contents.size() : newline;
                 if (lineEnd > lineStart && contents[lineEnd - 1] == '\r')
@@ -76,28 +106,159 @@ namespace Config
                     ? std::string_view{}
                     : line.substr(first, last - first + 1);
 
-                // Deliberately case-sensitive like ReplaceIniValue: a hand-edited
-                // header in the wrong case gets a correctly-cased section
-                // appended (mINI merges duplicates on read), whereas skipping the
-                // append would make every ReplaceIniValue call fail.
-                if (trimmed.size() >= 2 && trimmed.front() == '[' && trimmed.back() == ']'
-                    && trimmed.substr(1, trimmed.size() - 2) == section)
-                    return true;
+                const bool isHeader = trimmed.size() >= 2 && trimmed.front() == '[' && trimmed.back() == ']';
+                if (isHeader) {
+                    if (inTargetSection)
+                        break;   // the next section starts here; insert before it
+                    inTargetSection = trimmed.substr(1, trimmed.size() - 2) == section;
+                    if (inTargetSection) {
+                        found = true;
+                        insertAt = lineEnd;
+                    }
+                }
+                else if (inTargetSection && !trimmed.empty() && trimmed.front() != ';' && trimmed.front() != '#'
+                         && line.find('=') != std::string_view::npos) {
+                    // Only key lines move the insertion point. INIs written by hand end a
+                    // section with the comment block that introduces the NEXT one, and
+                    // appending below that would put the new key under a heading it has
+                    // nothing to do with - correct for the parser, misleading for the reader.
+                    insertAt = lineEnd;
+                }
 
                 if (newline == std::string::npos)
                     break;
                 lineStart = newline + 1;
             }
 
-            return false;
+            if (found) {
+                contents.insert(insertAt, std::string(eol).append(entry));
+                sectionCreated = false;
+                return;
+            }
+
+            if (!contents.empty() && contents.back() != '\n')
+                contents.append(eol);
+            contents.append(eol);
+            contents.append("[").append(section).append("]").append(eol);
+            contents.append(entry).append(eol);
+            sectionCreated = true;
         }
 
-        bool WriteCameraValues(std::string& contents, std::string_view section, const CameraValues& values)
+        bool ReadIniContents(const std::filesystem::path& configPath, std::string& contents)
         {
-            return ReplaceIniValue(contents, section, "FOVOffset", std::format("{:.3f}", values.FOVOffset))
-                && ReplaceIniValue(contents, section, "CameraDistanceOffset", std::format("{:.3f}", values.DistanceOffset))
-                && ReplaceIniValue(contents, section, "HorizontalPositionOffset", std::format("{:.3f}", values.HorizontalOffset))
-                && ReplaceIniValue(contents, section, "VerticalPositionOffset", std::format("{:.3f}", values.VerticalOffset));
+            std::ifstream input(configPath, std::ios::binary | std::ios::ate);
+            if (!input) {
+                LOG_ERROR("Config Save: Could not open {} for reading.", configPath.string());
+                return false;
+            }
+
+            const std::streampos end = input.tellg();
+            if (end < 0) {
+                LOG_ERROR("Config Save: Could not determine the size of {}.", configPath.string());
+                return false;
+            }
+
+            contents.assign(static_cast<std::size_t>(end), '\0');
+            input.seekg(0, std::ios::beg);
+            if (!contents.empty())
+                input.read(contents.data(), static_cast<std::streamsize>(contents.size()));
+            if (!input && !contents.empty()) {
+                LOG_ERROR("Config Save: Could not read {}.", configPath.string());
+                return false;
+            }
+
+            return true;
+        }
+
+        // One pristine copy per session, taken before the first save of that session
+        // overwrites anything. CopyFileW, not a rename: see WriteIniInPlace - the original
+        // has to keep its file identity even while it is being backed up. A backup that
+        // fails is a warning, never a reason to refuse the save.
+        void BackupIniOnce(const std::filesystem::path& configPath)
+        {
+            static bool attempted = false;   // game thread only, like every other save step
+            if (attempted)
+                return;
+            attempted = true;
+
+            std::filesystem::path backup = configPath;
+            backup += ".bak";
+            if (CopyFileW(configPath.c_str(), backup.c_str(), FALSE)) {
+                LOG_INFO("Config Save: Wrote the session backup {}.", backup.string());
+                return;
+            }
+
+            LOG_WARN(
+                "Config Save: Could not write the session backup {}; saving anyway. Reason: {}",
+                backup.string(),
+                std::system_category().message(GetLastError())
+            );
+        }
+
+        // Overwrites the INI THROUGH its existing directory entry.
+        //
+        // The obvious alternative - write a temp file, MoveFileEx it over the original - is
+        // the one thing that must not happen here: replacing the directory entry gives the
+        // path a new NTFS file id and silently detaches every hard link pointing at it, and
+        // this INI is routinely deployed as a hard link out of a mod manager. That the old
+        // code appeared to work was an accident of the packaged WinGDK install, where
+        // MoveFileEx fails on permissions and a CopyFile fallback took over; on a Steam-style
+        // install the rename succeeds and the link is gone after the first save.
+        //
+        // OPEN_EXISTING plus SetEndOfFile is the in-place equivalent of truncate: same inode,
+        // same links, no window in which the file does not exist.
+        bool WriteIniInPlace(const std::filesystem::path& configPath, const std::string& contents)
+        {
+            if (contents.size() > 0xFFFFFFFFull) {
+                LOG_ERROR("Config Save: {} is too large to write in one call.", configPath.string());
+                return false;
+            }
+
+            const HANDLE file = CreateFileW(
+                configPath.c_str(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr
+            );
+            if (file == INVALID_HANDLE_VALUE) {
+                LOG_ERROR(
+                    "Config Save: Could not open {} for writing. Reason: {}",
+                    configPath.string(),
+                    std::system_category().message(GetLastError())
+                );
+                return false;
+            }
+
+            bool ok = true;
+            DWORD written = 0;
+            const DWORD size = static_cast<DWORD>(contents.size());
+            if (!WriteFile(file, contents.data(), size, &written, nullptr) || written != size) {
+                LOG_ERROR(
+                    "Config Save: Could not write {} ({} of {} bytes). Reason: {}",
+                    configPath.string(),
+                    written,
+                    size,
+                    std::system_category().message(GetLastError())
+                );
+                ok = false;
+            }
+            // Only ever shrinks the file; without it a save that produces fewer bytes than
+            // the previous one would leave the tail of the old contents behind.
+            else if (!SetEndOfFile(file)) {
+                LOG_ERROR(
+                    "Config Save: Could not truncate {}. Reason: {}",
+                    configPath.string(),
+                    std::system_category().message(GetLastError())
+                );
+                ok = false;
+            }
+
+            FlushFileBuffers(file);
+            CloseHandle(file);
+            return ok;
         }
 
         bool ReadConfig(bool fatalOnFailure)
@@ -157,150 +318,8 @@ namespace Config
         return reloaded;
     }
 
-    bool SaveCameraSettings(const CameraSaveState& state)
+    void ApplyCameraState(const CameraSaveState& state)
     {
-        const std::filesystem::path configPath = FixPath / (FixName + ".ini");
-        std::ifstream input(configPath, std::ios::binary | std::ios::ate);
-        if (!input) {
-            LOG_ERROR("Config Save: Could not open {} for reading.", configPath.string());
-            return false;
-        }
-
-        const std::streampos end = input.tellg();
-        if (end < 0) {
-            LOG_ERROR("Config Save: Could not determine the size of {}.", configPath.string());
-            return false;
-        }
-
-        std::string contents(static_cast<std::size_t>(end), '\0');
-        input.seekg(0, std::ios::beg);
-        if (!contents.empty())
-            input.read(contents.data(), static_cast<std::streamsize>(contents.size()));
-        if (!input && !contents.empty()) {
-            LOG_ERROR("Config Save: Could not read {}.", configPath.string());
-            return false;
-        }
-
-        // INIs from versions before these profiles lack their sections; append
-        // them with skeleton values so the save below can fill them in.
-        const auto appendMissingSection = [&contents](
-            std::string_view section,
-            std::string_view description,
-            std::initializer_list<std::string_view> extraLines
-        ) {
-            if (IniSectionExists(contents, std::string(section)))
-                return;
-
-            const std::string_view eol = contents.find("\r\n") != std::string::npos ? "\r\n" : "\n";
-            if (!contents.empty() && contents.back() != '\n')
-                contents.append(eol);
-
-            const auto appendLine = [&](std::string_view line) {
-                contents.append(line);
-                contents.append(eol);
-            };
-            appendLine("");
-            contents.append("[").append(section).append("]");
-            contents.append(eol);
-            appendLine(description);
-            appendLine("Enabled = true");
-            appendLine("; When true, this profile uses the current gameplay values.");
-            appendLine("UseGameplayValues = true");
-            appendLine("FOVOffset = 0.0");
-            appendLine("CameraDistanceOffset = 0.0");
-            appendLine("HorizontalPositionOffset = 0.0");
-            appendLine("VerticalPositionOffset = 0.0");
-            for (const std::string_view line : extraLines)
-                appendLine(line);
-            LOG_INFO("Config Save: Added the missing [{}] section.", section);
-        };
-        appendMissingSection(
-            "Combat Camera Adjustments",
-            "; Applies to the gameplay camera while the player is in battle.",
-            {
-                "; Seconds to blend between exploration and combat values (0 = instant).",
-                "TransitionTime = 0.75",
-            }
-        );
-        appendMissingSection(
-            "Vehicle Camera Adjustments",
-            "; Applies while the player is inside the vehicle's interior.",
-            {}
-        );
-        appendMissingSection(
-            "Obstructed Camera Adjustments",
-            "; Applies while camera collision is pushing the camera closer.",
-            {
-                "; Seconds to blend in and out of the obstructed values (0 = instant).",
-                "TransitionTime = 0.5",
-            }
-        );
-
-        const auto writeProfile = [&contents](std::string_view section, const CameraProfileState& profile) {
-            return ReplaceIniValue(contents, section, "UseGameplayValues", profile.UseGameplayValues ? "true" : "false")
-                && WriteCameraValues(contents, section, profile.Values);
-        };
-        if (!WriteCameraValues(contents, "Camera Adjustments", state.Gameplay)
-            || !writeProfile("Combat Camera Adjustments", state.Combat)
-            || !writeProfile("Vehicle Camera Adjustments", state.Vehicle)
-            || !writeProfile("Obstructed Camera Adjustments", state.Obstructed)
-            || !writeProfile("Ku Attack Camera Adjustments", state.KuAttack)
-            || !writeProfile("Finisher Camera Adjustments", state.Finisher)) {
-            LOG_ERROR("Config Save: INI structure is incomplete; the original file was not changed.");
-            return false;
-        }
-
-        std::filesystem::path temporaryPath = configPath;
-        temporaryPath += ".tmp";
-        {
-            std::ofstream output(temporaryPath, std::ios::binary | std::ios::trunc);
-            if (!output) {
-                LOG_ERROR("Config Save: Could not open temporary file {}.", temporaryPath.string());
-                return false;
-            }
-            output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
-            output.flush();
-            if (!output) {
-                LOG_ERROR("Config Save: Could not write temporary file {}.", temporaryPath.string());
-                output.close();
-                std::error_code ignored;
-                std::filesystem::remove(temporaryPath, ignored);
-                return false;
-            }
-        }
-
-        if (!MoveFileExW(
-                temporaryPath.c_str(),
-                configPath.c_str(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
-            )) {
-            const auto replaceError = GetLastError();
-
-            // Packaged MS Store / WinGDK installs can allow writing an existing
-            // INI while denying the delete/rename permission required by
-            // MoveFileEx. CopyFile overwrites the file contents without replacing
-            // the directory entry and therefore works with that ACL model.
-            if (!CopyFileW(temporaryPath.c_str(), configPath.c_str(), FALSE)) {
-                const auto copyError = GetLastError();
-                LOG_ERROR(
-                    "Config Save: Could not replace or overwrite {}. Replace reason: {}. Overwrite reason: {}",
-                    configPath.string(),
-                    std::system_category().message(replaceError),
-                    std::system_category().message(copyError)
-                );
-                std::error_code ignored;
-                std::filesystem::remove(temporaryPath, ignored);
-                return false;
-            }
-
-            LOG_WARN(
-                "Config Save: Atomic replacement was unavailable ({}); saved using the WinGDK overwrite fallback.",
-                std::system_category().message(replaceError)
-            );
-            std::error_code ignored;
-            std::filesystem::remove(temporaryPath, ignored);
-        }
-
         CameraFOVOffset = state.Gameplay.FOVOffset;
         CameraDistanceOffset = state.Gameplay.DistanceOffset;
         CameraHorizontalOffset = state.Gameplay.HorizontalOffset;
@@ -330,8 +349,54 @@ namespace Config
         FinisherDistanceOffset = state.Finisher.Values.DistanceOffset;
         FinisherHorizontalOffset = state.Finisher.Values.HorizontalOffset;
         FinisherVerticalOffset = state.Finisher.Values.VerticalOffset;
+    }
 
-        LOG_INFO("Config Save: Saved current runtime camera settings to {}.", configPath.string());
+    bool SaveAllSettings()
+    {
+        const std::filesystem::path configPath = FixPath / (FixName + ".ini");
+
+        // Rewriting the file line by line - rather than serialising the mINI structure back
+        // out - is what keeps every comment, every blank line and the whole section order of
+        // the shipped template intact. Only the text right of an "=" is ever touched.
+        std::string contents;
+        if (!ReadIniContents(configPath, contents))
+            return false;
+
+        int replaced = 0;
+        int appended = 0;
+        int sectionsCreated = 0;
+        for (auto* item : Registry()) {
+            if (!item)
+                continue;
+
+            const std::string value = item->SerializeValue();
+            if (ReplaceIniValue(contents, item->Section(), item->Key(), value)) {
+                ++replaced;
+                continue;
+            }
+
+            // A key the deployed INI does not have must never abort the save. That was the
+            // old failure mode: one missing line - an INI written by an older version of the
+            // mod - and nothing at all was written, for good, on every subsequent save too.
+            bool sectionCreated = false;
+            AppendIniValue(contents, item->Section(), item->Key(), value, sectionCreated);
+            ++appended;
+            if (sectionCreated)
+                ++sectionsCreated;
+        }
+
+        BackupIniOnce(configPath);
+        if (!WriteIniInPlace(configPath, contents))
+            return false;
+
+        LOG_INFO(
+            "Config Save: Wrote {} settings to {} ({} replaced, {} appended, {} section(s) created).",
+            replaced + appended,
+            configPath.string(),
+            replaced,
+            appended,
+            sectionsCreated
+        );
         return true;
     }
 }

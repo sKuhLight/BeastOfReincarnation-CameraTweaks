@@ -140,4 +140,14 @@ namespace DlssUpgrade
     // up on whatever thread it happens to run on. Safe to call from the present thread.
     void SetQuality(int quality) noexcept;   // -1 = off, otherwise NVSDK_NGX_PerfQuality_Value
     void SetPreset(int preset) noexcept;     // 0 = NGX default
+
+    // The INI round trip for those two. The overlay combos drive the atomics above, not the
+    // items, so without WriteBackToConfig a saved INI would keep the start-up choice; and
+    // without ApplyConfigSnapshot an F5 reload would change the item and leave the runtime
+    // where it was. [Upscaler] Sharpness needs neither - its slider edits the item directly.
+    //
+    // Both do nothing while unarmed: the atomics then never received the configured values.
+    // Game thread only, because the Config items are not atomic.
+    void WriteBackToConfig();
+    void ApplyConfigSnapshot();
 }

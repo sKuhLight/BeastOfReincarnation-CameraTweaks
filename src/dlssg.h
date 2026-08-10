@@ -237,6 +237,23 @@ namespace DlssG
     void SetMotionVectorsDilated(int mode) noexcept;          // -1 auto, 0 off, 1 on
     void SetMotionVectorsJittered(bool enabled) noexcept;
 
+    // The two halves of the INI round trip for exactly the knobs above. Everything else in
+    // Settings is read once at start-up and cannot be changed at runtime, so re-applying it
+    // mid-session would be meaningless at best.
+    //
+    // WriteBackToConfig  - atomics -> Config items, called right before the file is written.
+    //                      Without it the INI would only ever be saved with the values the
+    //                      session STARTED with, because the overlay talks to the atomics.
+    // ApplyConfigSnapshot - Config items -> atomics, called after an F5 reload, without the
+    //                      log wall Configure() writes. Without it a reload changes the
+    //                      items and leaves the runtime on the old values, silently.
+    //
+    // BOTH do nothing unless the module is armed: an unarmed module never received the
+    // configured values, so writing its defaults back would erase the user's INI settings.
+    // Game thread only - they touch the Config items, which are not atomic.
+    void WriteBackToConfig();
+    void ApplyConfigSnapshot();
+
     // Called from the D3D12CreateDevice wrapper the moment slSetD3DDevice has returned eOk,
     // i.e. on the game's own thread and BEFORE the game creates its swapchain. This is the
     // only window in which switching DLSS-G on can still influence how Streamline builds

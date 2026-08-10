@@ -30,6 +30,16 @@ namespace Config
 
     struct IConfigItem {
         virtual void Parse(mINI::INIStructure& ini) = 0;
+
+        // Introspection for the generic save path. SaveAllSettings walks the registry and
+        // therefore has to be able to ask every item where it lives and what its current
+        // value looks like as INI text - without knowing its type. Serialisation is the
+        // exact inverse of Parse ("true"/"false", plain digits, three decimals for floats,
+        // strings verbatim), because anything else would drift on a save/reload round trip.
+        [[nodiscard]] virtual const std::string& Section() const = 0;
+        [[nodiscard]] virtual const std::string& Key() const = 0;
+        [[nodiscard]] virtual std::string SerializeValue() const = 0;
+
         virtual ~IConfigItem() = default;
     };
 
@@ -75,6 +85,24 @@ namespace Config
         Item& operator=(T newValue) {
             Set(newValue);
             return *this;
+        }
+
+        [[nodiscard]] const std::string& Section() const override { return m_section; }
+        [[nodiscard]] const std::string& Key() const override { return m_key; }
+
+        // Three decimals for floats is what every camera write has used since the first
+        // version, so an INI saved by this build stays byte-comparable with the old ones
+        // for the keys they share.
+        [[nodiscard]] std::string SerializeValue() const override
+        {
+            if constexpr (std::is_same_v<T, bool>)
+                return m_value ? "true" : "false";
+            else if constexpr (std::is_same_v<T, float>)
+                return std::format("{:.3f}", m_value);
+            else if constexpr (std::is_same_v<T, std::string>)
+                return m_value;
+            else
+                return std::format("{}", m_value);
         }
 
         void Parse(mINI::INIStructure& ini) override
@@ -379,5 +407,15 @@ namespace Config
 
     void Init();
     [[nodiscard]] bool Reload();
-    [[nodiscard]] bool SaveCameraSettings(const CameraSaveState& state);
+
+    // Pushes the camera module's live values into the matching items. Separate from the
+    // save so the caller can collect every module's runtime state first and write the file
+    // exactly once.
+    void ApplyCameraState(const CameraSaveState& state);
+
+    // Writes EVERY registered item back into the INI: an overlay knob that does not end up
+    // in an item is a knob that does not survive a restart. Keys or sections a deployed INI
+    // is missing are appended instead of aborting the save, and the file is rewritten in
+    // place so a hard-linked INI keeps its identity. Game thread only (file I/O).
+    [[nodiscard]] bool SaveAllSettings();
 }

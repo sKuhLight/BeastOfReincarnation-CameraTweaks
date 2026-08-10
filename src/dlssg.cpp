@@ -1,6 +1,9 @@
 #include "stdafx.h"
 #include "globals.h"
 #include "dlssg.h"
+// Only for WriteBackToConfig / ApplyConfigSnapshot at the very bottom: the per-frame path
+// never reads an INI item, it reads the atomics this module owns.
+#include "config.h"
 #include "streamline.h"
 #include "viewstate.h"
 
@@ -2850,5 +2853,66 @@ namespace DlssG
         if (previous == enabled) return;
         LogDlssg(std::format("the overlay switched motionVectorsJittered {} - the MVs are {} declared to carry "
                              "the TAA jitter.", enabled ? "ON" : "OFF", enabled ? "now" : "no longer"));
+    }
+
+    void WriteBackToConfig()
+    {
+        if (!armed.load(std::memory_order_acquire))
+            return;
+
+        Config::DlssgEnable = frameGenerationRequested.load(std::memory_order_relaxed);
+        Config::DlssgEnableReflex = reflexRequested.load(std::memory_order_relaxed);
+        Config::DlssgReflexBoost = reflexBoostRequested.load(std::memory_order_relaxed);
+
+        // The atomic holds microseconds because that is what ReflexOptions wants; the INI
+        // holds the FPS the user typed. Same inverse GetStatus() already shows in the overlay.
+        const uint32_t limitUs = reflexFrameLimitUs.load(std::memory_order_relaxed);
+        Config::DlssgReflexFpsLimit = limitUs == 0 ? 0 : static_cast<int>(1000000u / limitUs);
+
+        Config::DlssgFramesToGenerate =
+            static_cast<int>(framesToGenerateRequested.load(std::memory_order_relaxed));
+        Config::DlssgFullscreenMenuDetection = menuDetectionRequested.load(std::memory_order_relaxed);
+        Config::DlssgShowOnlyInterpolatedFrame = showOnlyInterpolatedRequested.load(std::memory_order_relaxed);
+        Config::DlssgRetainResourcesWhenOff = retainResourcesRequested.load(std::memory_order_relaxed);
+        Config::DlssgSkipReset = skipResetRequested.load(std::memory_order_relaxed);
+        Config::DlssgUiRecomposition = uiRecompositionRequested.load(std::memory_order_relaxed);
+
+        const int dilated = mvDilatedMode.load(std::memory_order_relaxed);
+        Config::DlssgMotionVectorsDilated = std::string(dilated < 0 ? "auto" : dilated == 1 ? "on" : "off");
+        Config::DlssgMotionVectorsJittered = mvJitteredRequested.load(std::memory_order_relaxed);
+    }
+
+    void ApplyConfigSnapshot()
+    {
+        if (!armed.load(std::memory_order_acquire))
+            return;
+
+        // Deliberately the Set* functions rather than raw stores: they clamp, they skip the
+        // work when nothing changed, and they log the change the same way an overlay edit
+        // would - so a reload that moves a value is visible in the log instead of silent.
+        SetFrameGeneration(Config::DlssgEnable.Get());
+        SetReflex(Config::DlssgEnableReflex.Get());
+        SetReflexBoost(Config::DlssgReflexBoost.Get());
+        SetReflexFpsLimit(Config::DlssgReflexFpsLimit.Get());
+        SetFramesToGenerate(Config::DlssgFramesToGenerate.Get());
+        SetFullscreenMenuDetection(Config::DlssgFullscreenMenuDetection.Get());
+        SetShowOnlyInterpolatedFrame(Config::DlssgShowOnlyInterpolatedFrame.Get());
+        SetSkipReset(Config::DlssgSkipReset.Get());
+        SetUiRecomposition(Config::DlssgUiRecomposition.Get());
+        SetMotionVectorsJittered(Config::DlssgMotionVectorsJittered.Get());
+
+        // RetainResourcesWhenOff has no setter (it is only read when an eOff goes out), so
+        // it is the one value that is stored directly.
+        retainResourcesRequested.store(Config::DlssgRetainResourcesWhenOff.Get(), std::memory_order_relaxed);
+
+        // Same tolerant parse as Configure(); an unrecognised value falls back to auto
+        // rather than guessing.
+        std::string dilated = Config::DlssgMotionVectorsDilated.Get();
+        std::transform(dilated.begin(), dilated.end(), dilated.begin(),
+                       [](unsigned char c) { return static_cast<char>(::tolower(c)); });
+        SetMotionVectorsDilated(
+            (dilated == "on" || dilated == "true" || dilated == "1") ? 1
+            : (dilated == "off" || dilated == "false" || dilated == "0") ? 0
+            : -1);
     }
 }

@@ -125,4 +125,12 @@ namespace SwapChainFix
     // The overlay's vsync override. Only writes an atomic; the next Present applies it.
     // Values as in Settings::forceVsync; anything else is clamped to -1.
     void SetForceVsync(int mode) noexcept;
+
+    // The INI round trip for that one runtime knob. WriteBackToConfig pushes the live mode
+    // into [DLSSG] ForceVsync before the file is written, ApplyConfigSnapshot pulls it back
+    // after an F5 reload. Both do nothing while the module is unarmed - the atomic then
+    // still carries its construction default and would overwrite the user's INI value.
+    // Game thread only: they touch the Config items, which are not atomic.
+    void WriteBackToConfig();
+    void ApplyConfigSnapshot();
 }

@@ -942,12 +942,14 @@ namespace Overlay
 
             ImGui::SeparatorText("Config");
 
-            if (ImGui::Button("Save camera profiles to INI"))
+            if (ImGui::Button("Save all settings to INI"))
                 Camera::RequestConfigSave();
             ImGui::SameLine();
             if (ImGui::Button("Reload INI"))
                 Camera::RequestConfigReload();
-            ImGui::TextColored(HintGray, "Same as F11 / F5; runs on the game thread.");
+            ImGui::TextColored(HintGray,
+                "Same as F11 / F5; runs on the game thread. Save writes every setting on this window - "
+                "camera, upscaler and frame generation - so they survive a restart.");
 
             if (ImGui::CollapsingHeader("Hotkey Reference")) {
                 ImGui::TextUnformatted(
@@ -955,7 +957,7 @@ namespace Overlay
                     "F6/F7   FOV -/+\n"
                     "F8/F9   Camera distance -/+\n"
                     "F10  Reset profile to INI values\n"
-                    "F11  Save camera profiles to INI\n"
+                    "F11  Save all settings to INI\n"
                     "F12  Toggle this overlay\n"
                     "Numpad 4/6, 2/8   Position offsets\n"
                     "Hold Ctrl: Ku profile, Alt: Finisher,\n"
