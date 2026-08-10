@@ -608,16 +608,36 @@ namespace DlssG
         double   minEvaluateGapMs     = -1.0;
         double   maxEvaluateGapMs     = -1.0;
 
+        // The render thread's half of the FG heartbeat (see HeartbeatNotePresent). The
+        // per-second line is written on the PRESENT thread and needs the evaluate gap, which
+        // only this thread can measure - hence two atomics rather than shared state under a
+        // lock in a per-frame path.
+        //
+        //   hbEvalGapMaxMs    - largest gap between two evaluates since the heartbeat last
+        //                       consumed it (exchange(0) on read).
+        //   hbLastEvaluateTick- GetTickCount64 of the last evaluate, so the heartbeat can also
+        //                       see a drought that is still RUNNING when the second ends.
+        std::atomic<uint32_t> hbEvalGapMaxMs{ 0 };
+        std::atomic<uint64_t> hbLastEvaluateTick{ 0 };
+
         // Called first thing in every EvaluateFeature, before any gate can skip the frame -
         // the whole point is to count what the renderer really does.
         void CountEvaluate()
         {
             const auto now = SteadyClock::now();
 
+            hbLastEvaluateTick.store(GetTickCount64(), std::memory_order_relaxed);
+
             if (haveLastEvaluate) {
                 const double gapMs = std::chrono::duration<double, std::milli>(now - lastEvaluateTime).count();
                 if (minEvaluateGapMs < 0.0 || gapMs < minEvaluateGapMs) minEvaluateGapMs = gapMs;
                 if (gapMs > maxEvaluateGapMs) maxEvaluateGapMs = gapMs;
+
+                // std::atomic has no fetch_max; the CAS loop is the standard stand-in and is
+                // uncontended here (one writer, one reader).
+                const uint32_t gap = static_cast<uint32_t>(gapMs < 0.0 ? 0.0 : gapMs);
+                uint32_t seen = hbEvalGapMaxMs.load(std::memory_order_relaxed);
+                while (gap > seen && !hbEvalGapMaxMs.compare_exchange_weak(seen, gap, std::memory_order_relaxed)) {}
             }
             else {
                 rateWindowStart = now;
@@ -751,6 +771,181 @@ namespace DlssG
         std::atomic<uint64_t> markerOnlyPresents{ 0 };
         std::atomic<bool>     markerOnlyDisabled{ false };
         std::atomic<bool>     markerOnlyExplained{ false };
+
+        //
+        // ------------------------------------------------------- frame token instrumentation
+        //
+        // Why the raw token INDEX is worth logging: sl.dlss_g compares the frame its Reflex
+        // chain last saw against the frame it is presenting and refuses to interpolate while
+        // the two drift apart - "eDLSSGStatusFailReflexNotDetectedAtRuntime - sl.reflex must
+        // be enabled and active 7747 != 7748", then "7747 != 8330" for 10.4 s. The left-hand
+        // number is OUR side of that pair. Nothing in the mod's own log could say whether it
+        // moved, so the two numbers below are recorded and printed with the periodic line.
+        //
+        // sl::FrameToken is an opaque SL-owned object with exactly one accessor,
+        // "virtual operator uint32_t() const" (sl_core_types.h), which returns the frame
+        // index the token stands for. That cast is the only thing done with it here.
+        //
+        //   lastRealTokenIndex   - index of the last token taken for a present that carried a
+        //                          real frame (tags + constants).
+        //   lastMarkerTokenIndex - index of the last token taken on the marker-only path.
+        //   markerOnlyRun        - marker-only presents since the last real frame. 0 means the
+        //                          evaluate chain is running; a rising value is a drought.
+        //
+        std::atomic<uint32_t> lastRealTokenIndex{ 0 };
+        std::atomic<uint32_t> lastMarkerTokenIndex{ 0 };
+        std::atomic<bool>     haveRealTokenIndex{ false };
+        std::atomic<bool>     haveMarkerTokenIndex{ false };
+        std::atomic<uint64_t> markerOnlyRun{ 0 };
+
+        // Freeze detector: how often in a row the marker-only path was handed the SAME index.
+        // Reset when a real frame returns, so the counter describes ONE drought episode and
+        // the "frozen" line is written once per episode instead of once per present.
+        std::atomic<uint64_t> frozenTokenRepeats{ 0 };
+        std::atomic<bool>     frozenTokenLogged{ false };
+
+        // Log budgets. Droughts happen hundreds of times per session (875 marker-only presents
+        // in the reference run), so both diagnostic lines are capped and say so on their last
+        // line rather than filling the log.
+        constexpr uint32_t    MaxTokenDiagLines = 12;
+        std::atomic<uint32_t> frozenTokenLines{ 0 };
+        std::atomic<uint32_t> resumeLines{ 0 };
+
+        // [DLSSG] MarkerOnlyAdvance. Declared here rather than in config.h because it is a
+        // switch of this module alone: Config::Item registers itself with Config::Registry()
+        // from its constructor, so it is parsed, hot-reloaded and saved exactly like every
+        // other key without any other translation unit having to know about it.
+        // markerOnlyAdvanceFailed latches the one-time fallback to the old
+        // frameIndex = nullptr behaviour when the explicit call is rejected.
+        Config::Item<bool> markerOnlyAdvanceItem{ "DLSSG", "MarkerOnlyAdvance", false };
+
+        std::atomic<bool> markerOnlyAdvance{ false };
+        std::atomic<bool> markerOnlyAdvanceFailed{ false };
+        std::atomic<bool> markerOnlyAdvanceExplained{ false };
+
+        // Called with every token that belongs to a REAL frame (both submission paths). It
+        // closes a drought episode: it reports how far the marker-only path had carried the
+        // numbering and what Streamline handed back afterwards, which is the one measurement
+        // that shows whether the index jumps BACKWARDS across a drought.
+        void NoteRealFrameToken(uint32_t index)
+        {
+            const uint64_t run = markerOnlyRun.exchange(0, std::memory_order_relaxed);
+
+            if (run > 0 && haveMarkerTokenIndex.load(std::memory_order_relaxed)) {
+                const uint32_t lastMarker = lastMarkerTokenIndex.load(std::memory_order_relaxed);
+                const uint32_t expected   = lastMarker + 1;
+
+                // Only interesting for a real drought, and only while there is log budget.
+                if (run >= 2 && resumeLines.load(std::memory_order_relaxed) < MaxTokenDiagLines) {
+                    const uint32_t line = resumeLines.fetch_add(1, std::memory_order_relaxed) + 1;
+                    LogDlssg(std::format(
+                        "token chain resumed after {} marker-only presents: real token {}, expected {} "
+                        "(delta {}{}). A delta of 0 means the numbering ran through the drought; a NEGATIVE "
+                        "delta is the backwards jump that makes sl.dlss_g answer \"sl.reflex must be enabled "
+                        "and active <ours> != <its present frame>\".{}",
+                        run, index, expected,
+                        index >= expected ? "+" : "-",
+                        index >= expected ? index - expected : expected - index,
+                        line == MaxTokenDiagLines ? " [last of these lines - the rest is folded away]" : ""));
+                }
+            }
+
+            lastRealTokenIndex.store(index, std::memory_order_relaxed);
+            haveRealTokenIndex.store(true, std::memory_order_relaxed);
+            frozenTokenRepeats.store(0, std::memory_order_relaxed);
+            frozenTokenLogged.store(false, std::memory_order_relaxed);
+        }
+
+        //
+        // ------------------------------------------------------------------- the FG heartbeat
+        //
+        // What it is for: the visible glitches (frame generation dropping to 1x for a moment)
+        // are far more frequent than the two Reflex error episodes in the SL log, so most of
+        // them leave no trace at all today. The state poller cannot see them either - it takes
+        // a 500 ms sample every 2 s and averages exactly the sub-second stalls away.
+        //
+        // So the present path aggregates ONE second at a time and writes a single line for a
+        // second that was CONSPICUOUS - at least one marker-only present, or a present gap or
+        // an evaluate gap above 50 ms. A quiet second writes nothing; the point is that the
+        // number of lines can be compared against the number of glitches the player counts.
+        // If those two numbers match, a glitch IS a game hitch starving frame generation, and
+        // the next step is bridging short droughts with data rather than more marker logic.
+        //
+        // Everything below is plain (non-atomic) state on purpose: it is only ever touched
+        // from the present thread - SubmitFromPresent and the marker-only path it calls. The
+        // one value that comes from the render thread arrives through hbEvalGapMaxMs.
+        //
+        // NOTE: with [DLSSG] SubmitFromPresent = false there is no present-side submission at
+        // all and therefore no heartbeat; that A/B mode is unaffected by this.
+        //
+        constexpr uint64_t HeartbeatWindowMs = 1000;   // one line covers one second
+        constexpr uint64_t HeartbeatGapMs    = 50;     // "conspicuous" threshold for both gaps
+        constexpr uint32_t MaxHeartbeatLines = 600;    // ~10 minutes of solid trouble, then quiet
+
+        uint64_t hbWindowStart     = 0;
+        uint64_t hbLastPresentTick = 0;
+        uint32_t hbPresents        = 0;
+        uint32_t hbWithFrame       = 0;
+        uint32_t hbMarkerOnly      = 0;
+        uint64_t hbMaxPresentGapMs = 0;
+        uint32_t hbLines           = 0;
+
+        // The last DLSSGStatus the state poller saw. Read here instead of taking the state
+        // lock: a stale bit field is good enough to answer "did this second happen while
+        // DLSS-G was complaining?", and the per-present path must not block.
+        std::atomic<uint32_t> statusBitsSeen{ 0 };
+
+        void HeartbeatFlush(uint64_t now)
+        {
+            // Consume the render thread's maximum, and fold in a drought that is still going
+            // on right now: a 3 s stall then shows up in each of the three seconds it covers,
+            // growing, instead of only in the second it finally ends in.
+            uint32_t       evalGapMs = hbEvalGapMaxMs.exchange(0, std::memory_order_relaxed);
+            const uint64_t lastEval  = hbLastEvaluateTick.load(std::memory_order_relaxed);
+            if (lastEval != 0 && now > lastEval && (now - lastEval) > evalGapMs)
+                evalGapMs = static_cast<uint32_t>(now - lastEval);
+
+            const bool conspicuous = hbMarkerOnly > 0
+                                  || hbMaxPresentGapMs > HeartbeatGapMs
+                                  || evalGapMs         > HeartbeatGapMs;
+
+            if (conspicuous && hbLines < MaxHeartbeatLines) {
+                ++hbLines;
+                const uint32_t status = statusBitsSeen.load(std::memory_order_relaxed);
+                LogDlssg(std::format(
+                    "[FG-hb] presents {} (with frame {}, marker-only {}) | max present gap {} ms | max evaluate "
+                    "gap {} ms | token real {} marker {} | DLSSG status 0x{:08x}{}{}",
+                    hbPresents, hbWithFrame, hbMarkerOnly, hbMaxPresentGapMs, evalGapMs,
+                    lastRealTokenIndex.load(std::memory_order_relaxed),
+                    lastMarkerTokenIndex.load(std::memory_order_relaxed),
+                    status, status == 0 ? " (no failure bit)" : " FAILURE BIT SET",
+                    hbLines == MaxHeartbeatLines ? " [last heartbeat line - the budget is used up]" : ""));
+            }
+
+            hbPresents        = 0;
+            hbWithFrame       = 0;
+            hbMarkerOnly      = 0;
+            hbMaxPresentGapMs = 0;
+            hbWindowStart     = now;
+        }
+
+        // Called once per present from SubmitFromPresent, before anything else happens.
+        void HeartbeatNotePresent(bool haveFrame)
+        {
+            const uint64_t now = GetTickCount64();
+
+            if (hbWindowStart == 0) hbWindowStart = now;
+            if (now - hbWindowStart >= HeartbeatWindowMs) HeartbeatFlush(now);
+
+            if (hbLastPresentTick != 0) {
+                const uint64_t gap = now - hbLastPresentTick;
+                if (gap > hbMaxPresentGapMs) hbMaxPresentGapMs = gap;
+            }
+            hbLastPresentTick = now;
+
+            ++hbPresents;
+            if (haveFrame) ++hbWithFrame;
+        }
 
         // [DLSSG] OptionsEveryFrame / PresentMarkers / RequestVramEstimate (Addendum 20).
         std::atomic<bool> optionsEveryFrame{ true };
@@ -1748,6 +1943,9 @@ namespace DlssG
             // without taking the state lock.
             generateMaxSeen.store(state.numFramesToGenerateMax, std::memory_order_relaxed);
             sharedState.statusBits       = static_cast<uint32_t>(state.status);
+            // Lock-free mirror for the FG heartbeat, which runs on this same thread but must
+            // not take the state lock in the per-present path.
+            statusBitsSeen.store(static_cast<uint32_t>(state.status), std::memory_order_relaxed);
             sharedState.presentedLast    = state.numFramesActuallyPresented;
             sharedState.presentedSum    += state.numFramesActuallyPresented;
             if (state.numFramesActuallyPresented > sharedState.presentedPeak)
@@ -2007,10 +2205,15 @@ namespace DlssG
                 // chain entirely (marker-only presents deliberately do NOT raise the frame
                 // token counter above, so "evaluates == frame tokens" stays the invariant it
                 // was meant to be).
+                // "token real/marker" are the raw sl::FrameToken indices (operator uint32_t)
+                // of the last real submission and of the last marker-only present. They are
+                // OUR side of sl.dlss_g's "sl.reflex must be enabled and active <a> != <b>":
+                // as long as both climb by roughly the frame rate, the Reflex chain is being
+                // numbered; a value standing still is the chain standing still.
                 LogNgx(std::format("jitter {: .4f}/{: .4f} | mvscale {: .3f}/{: .3f} | subrect {}x{} | depth {}x{} fmt {} | "
                                    "mvec {}x{} fmt {} | reset {} | evaluates since last line {} | frame tokens {} | "
                                    "tagged {} ({} tags/call, hudless {}) constants {} options {} | skipped: view {} prev {} data {} | "
-                                   "no-frame presents {} (marker-only {}{})",
+                                   "no-frame presents {} (marker-only {}{}) | token real {} marker {}",
                     raw.jitterX, raw.jitterY, raw.mvScaleX, raw.mvScaleY, renderW, renderH,
                     depthInfo.width, depthInfo.height, depthInfo.format,
                     mvecInfo.width, mvecInfo.height, mvecInfo.format, raw.reset,
@@ -2018,7 +2221,9 @@ namespace DlssG
                     optionsSinceLine, skippedNoView, skippedNoPrev, skippedBadData,
                     presentsWithoutFrame.load(std::memory_order_relaxed),
                     markerOnlyPresents.load(std::memory_order_relaxed),
-                    markerOnlyDisabled.load(std::memory_order_relaxed) ? ", OFF" : ""));
+                    markerOnlyDisabled.load(std::memory_order_relaxed) ? ", OFF" : "",
+                    lastRealTokenIndex.load(std::memory_order_relaxed),
+                    lastMarkerTokenIndex.load(std::memory_order_relaxed)));
                 callsSinceLine = 0;
                 tokensSinceLine = 0;
                 taggedFrames = 0;
@@ -2130,6 +2335,7 @@ namespace DlssG
                 return;
             }
             ++tokensSinceLine;
+            NoteRealFrameToken(static_cast<uint32_t>(*token));
 
             const sl::ViewportHandle viewport(ViewportId);
 
@@ -2336,12 +2542,59 @@ namespace DlssG
             if (!Streamline::Device()) return;
             if (!EnsureFeatureFunctions() || !Sl.PclSetMarker) return;
 
-            // ALWAYS frameIndex = nullptr, even with [DLSSG] FrameTokenMode = own: our own
-            // counter is bumped by the evaluate path, and this path runs precisely when that
-            // path is not running. Letting Streamline count is the only source that stays
-            // consistent with what sl.dlss_g sees at present time.
-            sl::FrameToken*  token  = nullptr;
-            const sl::Result result = Sl.GetNewFrameToken(token, nullptr);
+            // How many marker-only presents this drought has already produced. Read BEFORE the
+            // token is taken because the synthetic index below is derived from it.
+            const uint64_t priorRun = markerOnlyRun.load(std::memory_order_relaxed);
+
+            //
+            // Token. Two ways to get one, and the difference is the whole point of
+            // [DLSSG] MarkerOnlyAdvance:
+            //
+            //   default        - frameIndex = nullptr, even with [DLSSG] FrameTokenMode = own:
+            //                    our own counter is bumped by the evaluate path, and this path
+            //                    runs precisely when that path is not running. Letting
+            //                    Streamline count is the only source that stays consistent
+            //                    with what sl.dlss_g sees at present time.
+            //   MarkerOnlyAdvance - the index is computed here as
+            //                    lastRealTokenIndex + <marker-only presents in this drought> + 1
+            //                    and passed explicitly, so the numbering keeps walking forward
+            //                    at exactly one step per present even if Streamline's internal
+            //                    counter should turn out to hang on the real frame chain. This
+            //                    is the experiment against "sl.reflex must be enabled and
+            //                    active 7747 != 8330"; see the INI comment for why it is OFF
+            //                    by default (that particular episode was Reflex switched off
+            //                    from the overlay, not a frozen token).
+            //
+            const bool wantAdvance = markerOnlyAdvance.load(std::memory_order_relaxed)
+                                  && !markerOnlyAdvanceFailed.load(std::memory_order_relaxed)
+                                  && haveRealTokenIndex.load(std::memory_order_relaxed);
+
+            sl::FrameToken* token  = nullptr;
+            sl::Result      result = sl::Result::eOk;
+
+            if (wantAdvance) {
+                const uint32_t synthetic = lastRealTokenIndex.load(std::memory_order_relaxed)
+                                         + static_cast<uint32_t>(priorRun) + 1u;
+                result = Sl.GetNewFrameToken(token, &synthetic);
+
+                // Fail-safe: an explicit index Streamline does not accept must not cost us the
+                // heartbeat. Fall back to the old behaviour for the rest of the session and
+                // say so once - a switch that silently does nothing is worse than one that is
+                // known to be off.
+                if (IsFatalResult(result, "slGetNewFrameToken (marker-only present, explicit index)") || !token) {
+                    markerOnlyAdvanceFailed.store(true, std::memory_order_relaxed);
+                    LogDlssg(std::format("[DLSSG] MarkerOnlyAdvance: slGetNewFrameToken(frameIndex = {}) returned "
+                                         "{} ({}). The marker-only path falls back to frameIndex = nullptr for the "
+                                         "rest of the session; the heartbeat itself keeps running.",
+                        synthetic, static_cast<int>(result), ResultName(result)));
+                    token  = nullptr;
+                    result = Sl.GetNewFrameToken(token, nullptr);
+                }
+            }
+            else {
+                result = Sl.GetNewFrameToken(token, nullptr);
+            }
+
             if (IsFatalResult(result, "slGetNewFrameToken (marker-only present)") || !token) {
                 markerOnlyDisabled.store(true, std::memory_order_relaxed);
                 LogDlssg(std::format("slGetNewFrameToken returned {} ({}) on a marker-only present - that path is "
@@ -2351,6 +2604,43 @@ namespace DlssG
                     static_cast<int>(result), ResultName(result)));
                 return;
             }
+
+            //
+            // The freeze detector. It answers one question and nothing else: does the index we
+            // are stamping the markers with actually move while the game's evaluates are gone?
+            // If slGetNewFrameToken(nullptr) hangs on the real frame chain, every present of a
+            // drought carries the SAME number, and sl.dlss_g compares that standing number
+            // against its own present counter - exactly the shape of "7747 != 8330".
+            //
+            const uint32_t index      = static_cast<uint32_t>(*token);
+            const uint32_t lastMarker = lastMarkerTokenIndex.load(std::memory_order_relaxed);
+            const bool     sameAsLast = priorRun > 0
+                                     && haveMarkerTokenIndex.load(std::memory_order_relaxed)
+                                     && index == lastMarker;
+
+            if (sameAsLast) {
+                const uint64_t repeats = frozenTokenRepeats.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (repeats >= 2
+                    && !frozenTokenLogged.exchange(true, std::memory_order_relaxed)
+                    && frozenTokenLines.load(std::memory_order_relaxed) < MaxTokenDiagLines) {
+                    const uint32_t line = frozenTokenLines.fetch_add(1, std::memory_order_relaxed) + 1;
+                    LogDlssg(std::format(
+                        "MARKER-ONLY TOKEN FROZEN at {} for {} presents - slGetNewFrameToken(nullptr) does not "
+                        "advance without the real frame chain. Every present of this drought stamps the Reflex/PCL "
+                        "markers with the same frame index, which is what sl.dlss_g reports as \"sl.reflex must be "
+                        "enabled and active <this number> != <its own present counter>\". [DLSSG] MarkerOnlyAdvance "
+                        "= true numbers the drought itself and is the counter-test.{}",
+                        index, repeats + 1,
+                        line == MaxTokenDiagLines ? " [last of these lines - the rest is folded away]" : ""));
+                }
+            }
+            else {
+                frozenTokenRepeats.store(0, std::memory_order_relaxed);
+            }
+
+            lastMarkerTokenIndex.store(index, std::memory_order_relaxed);
+            haveMarkerTokenIndex.store(true, std::memory_order_relaxed);
+            markerOnlyRun.store(priorRun + 1, std::memory_order_relaxed);
 
             if (!markerOnlyExplained.exchange(true, std::memory_order_relaxed)) {
                 LogDlssg("FIRST MARKER-ONLY PRESENT: this present has no new NGX evaluate behind it, so it carries "
@@ -2369,6 +2659,34 @@ namespace DlssG
             const uint32_t limitUs   = reflexFrameLimitUs.load(std::memory_order_relaxed);
             const bool     sleepHere = limitUs > 0;
 
+            // With MarkerOnlyAdvance the present markers are preceded by a simulation pair on
+            // the SAME token. Rationale: Streamline's internal frame counting is fed from the
+            // frame chain, and eSimulationStart is the marker that opens a frame in NVIDIA's
+            // own Reflex ordering (the guide puts the sleep there). If the internal counter
+            // hangs on that marker rather than on the present, this is what makes it step
+            // forward during a drought, so the evaluate path - which keeps asking for
+            // frameIndex = nullptr - gets a continuous index back afterwards instead of one
+            // that jumps backwards over the whole gap.
+            //
+            // Deliberately NOT sent on the real path: that one opens its frame with
+            // eRenderSubmitStart/End (ReflexBeginFrame/ReflexEndFrame) and has never sent a
+            // simulation pair, and mirroring an untested marker into the working path is not
+            // something a gap filler gets to decide. The asymmetry is the experiment.
+            if (wantAdvance) {
+                Sl.PclSetMarker(sl::PCLMarker::eSimulationStart, *token);
+                Sl.PclSetMarker(sl::PCLMarker::eSimulationEnd,   *token);
+
+                if (!markerOnlyAdvanceExplained.exchange(true, std::memory_order_relaxed)) {
+                    LogDlssg(std::format(
+                        "[DLSSG] MarkerOnlyAdvance is ACTIVE: this marker-only present asked for frame index {} "
+                        "(last real token {} + {} marker-only present(s) + 1) and sends eSimulationStart/End before "
+                        "the present markers. Watch \"token real/marker\" in the periodic [BoR][NGX] line and the "
+                        "\"token chain resumed after ...\" line: with the switch working, marker keeps climbing "
+                        "during a drought and the resume delta is 0.",
+                        index, lastRealTokenIndex.load(std::memory_order_relaxed), priorRun));
+                }
+            }
+
             // Order mirrors the real path, where ePresentStart also precedes the sleep.
             Sl.PclSetMarker(sl::PCLMarker::ePresentStart, *token);
             pendingPresentToken.store(token, std::memory_order_release);
@@ -2380,6 +2698,7 @@ namespace DlssG
             // ePresentEnd and, when it is owed, the sleep follow in OnPresentCompleted - the
             // same consumer the real path uses, which is why nothing else is needed here.
             markerOnlyPresents.fetch_add(1, std::memory_order_relaxed);
+            ++hbMarkerOnly;   // present thread only, same second window as the present above
         }
 
         //
@@ -2406,6 +2725,12 @@ namespace DlssG
                     haveFrame = true;           // evaluate must not replay the last frame
                 }
             }
+
+            // Per-second aggregation for the [FG-hb] line. Deliberately the first thing after
+            // the hand-over and BEFORE any of the gates below: a present that is skipped for a
+            // disabled feature is still a present the swapchain made, and the gap between two
+            // of them is the number the heartbeat exists for.
+            HeartbeatNotePresent(haveFrame);
 
             // No new frame: the payload is NOT replayed, but the Reflex/PCL chain still has
             // to advance or sl.dlss_g declares Reflex missing for every present of the hitch.
@@ -2435,6 +2760,7 @@ namespace DlssG
                 return;
             }
             ++tokensSinceLine;
+            NoteRealFrameToken(static_cast<uint32_t>(*token));
 
             const sl::ViewportHandle viewport(ViewportId);
 
@@ -2641,6 +2967,8 @@ namespace DlssG
         optionsEveryFrame.store(settings.optionsEveryFrame, std::memory_order_release);
         presentMarkersRequested.store(settings.presentMarkers, std::memory_order_release);
         requestVramEstimate.store(settings.requestVramEstimate, std::memory_order_release);
+        // Not part of Settings: this key is owned by this module (see markerOnlyAdvanceItem).
+        markerOnlyAdvance.store(markerOnlyAdvanceItem.Get(), std::memory_order_release);
         statePollWindowMs.store(static_cast<uint64_t>(settings.statePollSeconds < 0 ? 0 : settings.statePollSeconds) * 1000ull,
                                 std::memory_order_release);
 
@@ -2722,6 +3050,30 @@ namespace DlssG
                   "ePresentEnd only while ReflexFpsLimit is 0 - with a limit it blocks and would push the markers a "
                   "frame behind, so it runs at the start of the frame instead."
                 : "No present markers - the pre-Addendum-20 behaviour, kept for the A/B test."));
+
+        LogDlssg(std::format("[DLSSG] MarkerOnlyAdvance = {}. {}", markerOnlyAdvanceItem.Get() ? "true" : "false",
+            markerOnlyAdvanceItem.Get()
+                ? "A marker-only present numbers ITSELF: the frame index is computed as lastRealToken + "
+                  "<marker-only presents in this drought> + 1 and passed explicitly to slGetNewFrameToken, and an "
+                  "eSimulationStart/End pair goes out on that token before the present markers. This is an "
+                  "EXPERIMENT against the hypothesis that Streamline's internal frame counting hangs on the real "
+                  "frame chain and stamps every present of a drought with the same index. If the explicit call is "
+                  "rejected the path falls back to frameIndex = nullptr and says so once."
+                : "The marker-only present takes its token with frameIndex = nullptr, i.e. Streamline keeps owning "
+                  "the numbering (the default). Turn this on only if the log actually shows \"MARKER-ONLY TOKEN "
+                  "FROZEN\": the one episode that motivated it - \"sl.reflex must be enabled and active 7747 != "
+                  "8330\", 31 times over 10.4 s - was Reflex being switched OFF from the overlay for exactly that "
+                  "stretch, with the evaluates running at ~55/s throughout. That is a marker chain that was never "
+                  "sent, not a frozen token."));
+        LogDlssg("  Two numbers settle it in this log: \"token real <n> marker <m>\" in the periodic [BoR][NGX] "
+                 "line (the raw sl::FrameToken indices, sl::FrameToken::operator uint32_t) and the one-off \"token "
+                 "chain resumed after <k> marker-only presents\" line after every drought. A resume delta of 0 "
+                 "means the numbering survived the gap; a negative delta is the backwards jump sl.dlss_g rejects.");
+        LogDlssg(std::format("  Per-second FG heartbeat: a \"[FG-hb]\" line is written for every second that had at "
+                             "least one marker-only present, a present gap above {} ms or an evaluate gap above {} "
+                             "ms. Quiet seconds write nothing, so the number of these lines can be counted against "
+                             "the number of visible frame-generation glitches. Needs SubmitFromPresent = true and "
+                             "stops after {} lines.", HeartbeatGapMs, HeartbeatGapMs, MaxHeartbeatLines));
         LogDlssg(std::format("[DLSSG] RequestVramEstimate = {}. {}", settings.requestVramEstimate ? "true" : "false",
             settings.requestVramEstimate
                 ? "slDLSSGSetOptions carries eRequestVRAMEstimate so the overlay can show the estimate."
@@ -3100,6 +3452,21 @@ namespace DlssG
         SetSkipReset(Config::DlssgSkipReset.Get());
         SetUiRecomposition(Config::DlssgUiRecomposition.Get());
         SetMotionVectorsJittered(Config::DlssgMotionVectorsJittered.Get());
+
+        // Same for MarkerOnlyAdvance: no setter, no overlay entry - a diagnostic switch that
+        // is read on the next marker-only present. The "failed" latch is deliberately NOT
+        // cleared here; a Streamline that rejected an explicit index once will reject it again.
+        {
+            const bool wanted   = markerOnlyAdvanceItem.Get();
+            const bool previous = markerOnlyAdvance.exchange(wanted, std::memory_order_relaxed);
+            if (previous != wanted) {
+                markerOnlyAdvanceExplained.store(false, std::memory_order_relaxed);
+                LogDlssg(std::format("[DLSSG] MarkerOnlyAdvance is now {} - the next marker-only present {}.",
+                    wanted ? "true" : "false",
+                    wanted ? "numbers itself and sends an eSimulationStart/End pair"
+                           : "goes back to frameIndex = nullptr"));
+            }
+        }
 
         // RetainResourcesWhenOff has no setter (it is only read when an eOff goes out), so
         // it is the one value that is stored directly.
