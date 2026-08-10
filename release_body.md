@@ -9,6 +9,16 @@
 ## Configuration
 - Open **`BeastOfReincarnationFix.ini`** to adjust settings.
 
+## New: DLSS Frame Generation (experimental)
+- Adds native NVIDIA DLSS Frame Generation to the game (RTX 40/50 series required, NVIDIA DLSS must be the selected upscaler in the game's graphics menu).
+- Enable with `[DLSSG] Enable = true`; everything else - multiplier, Reflex + Boost, FPS limiter, fullscreen-menu pausing, UI recomposition, VSync override - is tunable live from the F12 overlay.
+- The `NativeDLSSG_Streamline` folder from the release package must sit next to the game executable.
+- Frame generation runs independently of the diagnostics switches; a diag log is written alongside the ASI for troubleshooting.
+
+## Fixes
+- Fixed a crash during cutscenes at specific subtitle lines (stale pointer in the subtitle registry compaction; affected all previous versions).
+- One VRAM-pressure warning from Streamline no longer disables frame generation for the rest of the session.
+
 ## Compatibility
 - Remove any previous `SUWSF.asi`, `SUWSF.ini`, and `ue4ss\Mods\UltrawideUI` installation. Their aspect-ratio and FOV overrides conflict with the native fixes included here.
 - Camera FOV, distance, and screen-position offsets can now be configured directly in `BeastOfReincarnationFix.ini` and tuned with in-game hotkeys.

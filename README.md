@@ -37,6 +37,14 @@ Based on the excellent [BeastOfReincarnationFix by Lyall](https://codeberg.org/L
 ### Upscaler
 - Fixes DLSS resetting to FSR 1 on startup (upstream fix by Lyall).
 
+### DLSS Frame Generation (experimental)
+- Adds native **NVIDIA DLSS Frame Generation** to the game, which ships without it: the mod feeds the game's own DLSS Super Resolution data (depth, motion vectors, camera) into NVIDIA Streamline and lets DLSS-G interpolate additional frames.
+- Requires an NVIDIA GeForce RTX 40/50 series GPU and **NVIDIA DLSS selected as the upscaler in the game's graphics settings** — other upscalers do not produce the data DLSS-G needs.
+- Set `Enable = true` in the `[DLSSG]` section, then toggle and tune everything live from the F12 overlay: frame-generation on/off, the multiplier (2x, higher where the driver allows it), NVIDIA Reflex with optional Boost, an FPS limiter (caps the *rendered* rate — presented is double that at 2x), fullscreen-menu pausing, experimental UI recomposition against HUD ghosting, and a per-present VSync override for tearing control.
+- NVIDIA Reflex is a hard requirement of DLSS-G and is driven automatically alongside it.
+- The bundled NVIDIA Streamline runtime (the `NativeDLSSG_Streamline` folder) must sit in the same folder as the game executable; the release package places it there.
+- On a G-Sync/FreeSync display, set the FPS limit so that double the value stays below your refresh rate (e.g. 115 on a 240 Hz display).
+
 ### General
 - In-game overlay (F12) with every feature of the mod, grouped into checkboxes with their settings folded underneath; the camera profile currently driving the camera is highlighted in green with an "(Active)" tag.
 - Opening the overlay freezes game time (the near-freeze that F12 always toggled) while camera controls and rendering stay active; the freeze can be turned off in the overlay or via `FreezeOnF12` in `[Overlay]`.
