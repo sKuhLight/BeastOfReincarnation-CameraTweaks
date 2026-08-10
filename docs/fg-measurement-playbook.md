@@ -7,22 +7,25 @@ beantworten. Grundlage ist die `[FG-time]`-Zeile des Builds vom 2026-08-10
 **Eiserne Regeln:** Eine Variable pro Lauf. Identische Szene (gleicher Standort,
 gleiche Kameraausrichtung, nicht bewegen), je 60 s Messfenster nach dem Einrasten
 der Interpolation (`interpolation state changed … to enabled` bzw. presented/sample = 2
-im Heartbeat). Nach jedem Lauf das Diag-Log wegkopieren, bevor der nächste Start es
-überschreibt:
+im Heartbeat). Alle Kommandos sind **PowerShell** (aus dem Repo-Verzeichnis heraus).
+Nach jedem Lauf das Diag-Log wegkopieren, bevor der nächste Start es überschreibt —
+`M0` durch die jeweilige Lauf-Nummer ersetzen:
 
-```bash
-cp "/c/XboxGames/Beast of Reincarnation/Content/BeastOfReincarnation/Binaries/WinGDK/BeastOfReincarnationFix.diag.log" docs/logs/M<NR>.diag.log
+```powershell
+Copy-Item "C:\XboxGames\Beast of Reincarnation\Content\BeastOfReincarnation\Binaries\WinGDK\BeastOfReincarnationFix.diag.log" "docs\logs\M0.diag.log"
 ```
 
 ## 0. Einmalige Vorbereitung
 
-1. **PresentMon (Intel, CLI)** — noch nicht installiert. Von
-   <https://github.com/GameTechDev/PresentMon/releases> die Konsolen-EXE
-   (`PresentMon-2.x.y-x64.exe`) laden und z. B. nach `C:\Tools\` legen.
-2. Capture-Kommando (im Spiel per Hotkey unnötig — Prozessfilter reicht), 60 s:
+1. **PresentMon (Intel, CLI)** liegt unter `C:\Tools\PresentMon-2.3.1-x64.exe`
+   (von <https://github.com/GameTechDev/PresentMon/releases>).
+2. Capture-Kommando, 60 s (Prozessfilter reicht, kein Hotkey nötig). ETW-Capture
+   braucht erhöhte Rechte — `--restart_as_admin` holt den UAC-Prompt selbst ein.
+   Vor jedem Lauf `M0` im Dateinamen anpassen; das Kommando erst absetzen, wenn
+   die Szene steht, dann laufen die 60 s synchron zum Messfenster:
 
-```bash
-/c/Tools/PresentMon-2.3.1-x64.exe --process_name BeastOfReincarnation-WinGDK-Shipping.exe --output_file /c/Tools/fg_M0.csv --timed 60 --terminate_after_timed --v1_metrics
+```powershell
+& "C:\Tools\PresentMon-2.3.1-x64.exe" --process_name BeastOfReincarnation-WinGDK-Shipping.exe --output_file C:\Tools\fg_M0.csv --timed 60 --terminate_after_timed --v1_metrics --restart_as_admin
 ```
 
    `--v1_metrics` liefert die klassischen Spalten `MsBetweenPresents`,
