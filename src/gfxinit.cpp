@@ -144,6 +144,22 @@ namespace GfxInit
                 reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(owner), full);
         }
 
+        // Does an address live inside this very module? In dxgi.dll proxy mode the executable's
+        // dxgi IAT slots point at OUR exports before we patch them, so the saved "original IAT
+        // target" - normally the most trustworthy fallback there is - would be a jump straight
+        // back into the export the call came from.
+        bool AddressIsOurs(const void* address)
+        {
+            if (!address) return false;
+
+            HMODULE owner = nullptr;
+            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                    reinterpret_cast<LPCWSTR>(address), &owner))
+                return false;
+
+            return owner == ThisModule;
+        }
+
         // The bare file name of the module an address belongs to, lower case, or "" when no
         // loaded module owns it. Used to answer "did this object really come out of
         // sl.interposer.dll?" rather than just describing the address.
@@ -390,6 +406,12 @@ namespace GfxInit
         std::atomic<uintptr_t> realDxgi{ 0 };
         std::atomic<uintptr_t> realD3D12{ 0 };
 
+        // Set by DxgiProxy in dxgi.dll proxy mode: the handle it loaded from System32 by
+        // absolute path. In that mode "the module called dxgi.dll" is our own binary, so
+        // neither realDxgi (which is captured from GetProcAddress traffic) nor
+        // GetModuleHandleW may be trusted to answer "where is the real DXGI".
+        std::atomic<uintptr_t> systemDxgiOverride{ 0 };
+
         // The original kernel32 entry points. Resolved before any hook is installed and
         // always called directly, so a detour can never recurse into itself.
         using PFN_GetProcAddress  = FARPROC (WINAPI*)(HMODULE, LPCSTR);
@@ -455,7 +477,11 @@ namespace GfxInit
 
             const uint8_t kind = fileName.empty() ? KindOther : ClassifyName(fileName);
 
-            if (kind == KindDxgi)  realDxgi.store(reinterpret_cast<uintptr_t>(module), std::memory_order_relaxed);
+            // Everything except one case: in dxgi.dll proxy mode OUR module carries that name,
+            // and letting it become "the real dxgi.dll" would turn every fallback forward into
+            // a jump back into our own export.
+            if (kind == KindDxgi && module != ThisModule)
+                realDxgi.store(reinterpret_cast<uintptr_t>(module), std::memory_order_relaxed);
             if (kind == KindD3D12) realD3D12.store(reinterpret_cast<uintptr_t>(module), std::memory_order_relaxed);
 
             if (count < ModuleCacheCap) {
@@ -514,14 +540,26 @@ namespace GfxInit
         // saw it, GetModuleHandleW is the fallback of the fallback.
         void* FromSystem(uint8_t kind, const char* name)
         {
-            auto module = reinterpret_cast<HMODULE>(kind == KindDxgi
-                ? realDxgi.load(std::memory_order_relaxed)
-                : realD3D12.load(std::memory_order_relaxed));
+            // The handle DxgiProxy loaded from System32 by absolute path wins over everything
+            // else. It is the only answer that is still correct once we ARE the dxgi.dll.
+            auto module = (kind == KindDxgi)
+                ? reinterpret_cast<HMODULE>(systemDxgiOverride.load(std::memory_order_acquire))
+                : nullptr;
+
+            if (!module)
+                module = reinterpret_cast<HMODULE>(kind == KindDxgi
+                    ? realDxgi.load(std::memory_order_relaxed)
+                    : realD3D12.load(std::memory_order_relaxed));
 
             if (!module)
                 module = GetModuleHandleW(kind == KindDxgi ? L"dxgi.dll" : L"d3d12.dll");
 
             if (!module) return nullptr;
+
+            // Never ourselves: in proxy mode that would be a jump back into the very export the
+            // caller came from. Better no interposition for this function than a stack overflow.
+            if (module == ThisModule) return nullptr;
+
             return reinterpret_cast<void*>(OrigGetProcAddress
                 ? OrigGetProcAddress(module, name)
                 : GetProcAddress(module, name));
@@ -2260,6 +2298,45 @@ namespace GfxInit
         factoryUpgradeMode.store(enabled, std::memory_order_release);
     }
 
+    void SetSystemDxgiModule(void* module)
+    {
+        if (!module || module == ThisModule) return;
+
+        systemDxgiOverride.store(reinterpret_cast<uintptr_t>(module), std::memory_order_release);
+
+        // Not just the override: realDxgi is the fallback the wrappers reach for when nothing
+        // else answered, and in proxy mode nothing else ever will.
+        realDxgi.store(reinterpret_cast<uintptr_t>(module), std::memory_order_relaxed);
+    }
+
+    bool ProxyCreateFactory(int version, unsigned int flags, const void* riid, void** ppFactory, long* result)
+    {
+        if (!result || !riid) return false;
+
+        // Not armed means "no Streamline in the chain", and the honest answer is to let the
+        // caller forward to the system DLL rather than to build half a redirection here. Note
+        // that this is a plain load and not a lock: the export can be entered from any game
+        // thread at any moment, including while ArmRedirection is still running.
+        if (!redirectArmed.load(std::memory_order_acquire) || redirectDisabled.load(std::memory_order_relaxed))
+            return false;
+
+        const IID& iid = *static_cast<const IID*>(riid);
+
+        switch (version) {
+        case 0:
+            *result = CreateFactoryCommon("CreateDXGIFactory", targetCreateDXGIFactory, 0, false, iid, ppFactory);
+            return true;
+        case 1:
+            *result = CreateFactoryCommon("CreateDXGIFactory1", targetCreateDXGIFactory1, 0, false, iid, ppFactory);
+            return true;
+        case 2:
+            *result = CreateFactoryCommon("CreateDXGIFactory2", targetCreateDXGIFactory2, flags, true, iid, ppFactory);
+            return true;
+        default:
+            return false;
+        }
+    }
+
     void ArmRedirection(const LogSink& log)
     {
         // Never reassigned once Observe() set it: the detours are live by then and call
@@ -2326,9 +2403,19 @@ namespace GfxInit
             const char* matched  = nullptr;
 
             // Published before the slot is patched, so a call that arrives between the two
-            // already finds the fallback target instead of an empty one.
-            if (WrapperTarget* wrapperSlot = WrapperSlotFor(record.function.c_str()))
-                wrapperSlot->iatOriginal.store(*record.slot, std::memory_order_release);
+            // already finds the fallback target instead of an empty one. Not published when the
+            // slot points at us: that is dxgi.dll proxy mode, where the loader resolved the
+            // game's dxgi imports to our own exports, and forwarding there would recurse.
+            if (WrapperTarget* wrapperSlot = WrapperSlotFor(record.function.c_str())) {
+                if (AddressIsOurs(*record.slot)) {
+                    Log(std::format("  static import {}!{}: the slot points into this module (dxgi.dll proxy mode) - "
+                                    "not saving it as a fallback target, the system DLL is used instead.",
+                        record.descriptor, record.function));
+                }
+                else {
+                    wrapperSlot->iatOriginal.store(*record.slot, std::memory_order_release);
+                }
+            }
 
             bool ok = Hook::HookIATByName(ExeModule, record.descriptor.c_str(), record.function.c_str(),
                                           replacement, &original, &matched);

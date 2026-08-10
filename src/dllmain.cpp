@@ -9,6 +9,7 @@
 #include "focus.h"
 #include "overlay.h"
 #include "upscaler.h"
+#include "dxgiproxy.h"
 
 #include "SDK/Basic.hpp"
 #include "SDK/Engine_classes.hpp"
@@ -253,6 +254,8 @@ DWORD __stdcall Main(void*)
 {
     Logger::Init();
     Config::Init();
+    // Only reports; the work happened in DllMain, where there was no log file yet.
+    DxgiProxy::ReportStartup();
     Diagnostics::Init();
     Camera::Init();
     Focus::Init();
@@ -295,6 +298,12 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
         ExeName = ExePath.filename().string();
         ExePath = ExePath.remove_filename();
+
+        // dxgi.dll proxy mode, and only when this binary was deployed under that name. It has
+        // to run here rather than on the Main thread: the loader is resolving the game's dxgi
+        // imports right now, so the system DLL and ReShade have to be in place before this
+        // function returns. A no-op in ASI mode, and it cannot fail the module load.
+        DxgiProxy::OnProcessAttach();
 
         HANDLE mainHandle = CreateThread(NULL, 0, Main, 0, NULL, 0);
         if (mainHandle) {

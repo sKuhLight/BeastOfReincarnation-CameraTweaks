@@ -51,4 +51,24 @@ namespace GfxInit
     //                     swapchain for frame generation, on the other one it does not
     //                     (docs/windgk_dlssg_investigation.md, Addendum 14).
     void SetFactoryUpgradeMode(bool enabled);
+
+    //
+    // ------------------------------------------------------------- dxgi.dll proxy mode
+    //
+    // Both functions exist for src/dxgiproxy.cpp and are no-ops in ASI mode.
+
+    // Which module is the genuine System32\dxgi.dll. MUST be set before the first forwarded
+    // call in proxy mode: our own module is named dxgi.dll there, so GetModuleHandleW
+    // (L"dxgi.dll") answers with US and every wrapper would forward into its own export.
+    void SetSystemDxgiModule(void* module);
+
+    // The game called one of our exported CreateDXGIFactory* entry points. `version` is 0, 1
+    // or 2 (matching CreateDXGIFactory / ...1 / ...2), `flags` only means anything for 2, and
+    // `riid` is the caller's REFIID passed as an opaque pointer so this header stays free of
+    // the COM/Direct3D headers.
+    //
+    // Returns true when the call was handled (the HRESULT is in `result`), false when the
+    // redirection is not armed or has been switched off - the caller then forwards to the
+    // system dxgi.dll itself, which is the pass-through the proxy mode degrades to.
+    bool ProxyCreateFactory(int version, unsigned int flags, const void* riid, void** ppFactory, long* result);
 }
