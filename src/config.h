@@ -176,10 +176,12 @@ namespace Config
     // this is not a post-hoc rescale.
     inline Item<std::string> UpscalerQuality    { "Upscaler", "QualityMode", "Off" };
     // The DLSS render preset (the AI model): "Default" leaves the game's choice alone,
-    // "A".."F", "J", "K" force one. "K" is the transformer preset of the 310.x runtime
-    // and the reason to upgrade the DLL in the first place. Presets are read when the
-    // DLSS feature is CREATED, so a change applies on the next resolution/quality switch
-    // or the next game start.
+    // "E", "F" are the last CNN presets and "J".."M" the transformer family. "K" is the
+    // one worth having - the 310.x transformer default and the reason to upgrade the DLL.
+    // "A".."D" are still parsed so an older INI keeps loading, but 310.x removed them and
+    // falls back to its own default; the log says so once. Presets are read when the DLSS
+    // feature is CREATED, so the game thread asks the DLSS plugin for a rebuild whenever
+    // this changes - see UpdateDlssFeatureRebuild in camera.cpp.
     inline Item<std::string> UpscalerPreset     { "Upscaler", "RenderPreset", "Default" };
     // Sharpening strength, 0 = do not touch anything. NGX's own "Sharpness" parameter has
     // been ignored since DLSS 2.5.1 and 310.x has no built-in sharpener at all, so this

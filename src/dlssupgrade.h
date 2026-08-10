@@ -58,6 +58,11 @@ namespace DlssUpgrade
     //
     // ParseQuality: "off"/"" -> -1, otherwise NVSDK_NGX_PerfQuality_Value.
     // ParsePreset:  "default"/"" -> 0, otherwise NVSDK_NGX_DLSS_Hint_Render_Preset.
+    //
+    // ParsePreset still answers A-D even though the 310.x header lists them as removed. An
+    // INI written for an older release must not stop loading because of a name change; the
+    // runtime falls back to its own default for those four, and Configure/SetPreset say so
+    // once in the log. The overlay no longer offers them.
     int ParseQuality(std::string_view name);
     int ParsePreset(std::string_view name);
 
@@ -133,6 +138,15 @@ namespace DlssUpgrade
         // The preset picker.
         int      preset = 0;               // 0 = NGX default
         uint64_t featuresCreated = 0;      // DLSS features built since the game started
+
+        // The engine bridge - see below. Folded into the status so the overlay needs a
+        // single call per frame instead of two.
+        bool        engineProbed = false;
+        bool        rebuildAvailable = false;
+        std::string rebuildVariable;       // the console variable the nudge uses
+        std::string engineVariables;       // every r.NGX.* variable the survey found
+        uint64_t    rebuildsRequested = 0;
+        uint64_t    rebuildsPerformed = 0;
     };
     Status GetStatus();
 
@@ -140,6 +154,45 @@ namespace DlssUpgrade
     // up on whatever thread it happens to run on. Safe to call from the present thread.
     void SetQuality(int quality) noexcept;   // -1 = off, otherwise NVSDK_NGX_PerfQuality_Value
     void SetPreset(int preset) noexcept;     // 0 = NGX default
+
+    // ---- engine bridge ----------------------------------------------------------------
+    //
+    // Neither of the two knobs above reaches the image on its own. NGX reads a quality mode
+    // and a render preset while the DLSS feature is BUILT, and nothing in this module can
+    // build one - only the engine can. So the other half of "live" lives on the game thread:
+    // camera.cpp surveys the DLSS plugin's own r.NGX.* console variables once, and whenever a
+    // knob changes it moves one of them and puts it straight back. The plugin reconfigures
+    // its upscaler, the reconfiguration runs through our optimal-settings wrapper and our
+    // CreateFeature hook, and both values land in the same rebuild.
+    //
+    // Note what is deliberately NOT needed here: the numeric MEANING of the plugin's own
+    // quality value. It is read, changed and restored, so the plugin's enum - which differs
+    // between DLSS plugin versions - never has to be guessed at. The value we push through
+    // NGX is our own, written by the wrapper.
+
+    struct EngineBridge
+    {
+        bool        probed = false;      // the survey has run
+        bool        available = false;   // a variable was found AND proved writable
+        std::string variable;            // its name, empty when the survey found nothing
+        std::string found;               // every r.NGX.* variable the survey saw
+    };
+
+    // Game thread. Called once after the survey and again if the writability verdict changes.
+    void PublishEngineBridge(const EngineBridge& bridge);
+
+    // Any thread.
+    EngineBridge GetEngineBridge();
+
+    // A flag, not a queue: one rebuild satisfies any number of changes made before it runs.
+    // SetQuality and SetPreset raise it themselves, so the overlay combos and an F5 reload
+    // get the live apply without knowing this exists.
+    void RequestRebuild() noexcept;
+    bool ConsumeRebuildRequest() noexcept;
+
+    // Game thread, after a nudge went through - purely so the overlay can show that the mod
+    // did its part even when the plugin decided not to rebuild anything.
+    void NotifyRebuildPerformed() noexcept;
 
     // The INI round trip for those two. The overlay combos drive the atomics above, not the
     // items, so without WriteBackToConfig a saved INI would keep the start-up choice; and

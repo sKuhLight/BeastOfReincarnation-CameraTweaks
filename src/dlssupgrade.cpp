@@ -57,6 +57,41 @@ namespace DlssUpgrade
         std::atomic<int> qualityOverride{ -1 };
         std::atomic<int> presetOverride{ 0 };
 
+        // The engine bridge. The struct is only written by the game thread and read by the
+        // overlay, but "only" is not "never", so it gets a lock like the resident-module
+        // cache does; the flags next to it are on the hot path of neither.
+        std::mutex   engineMutex;
+        EngineBridge engineBridge;
+        std::atomic<bool>     rebuildRequested{ false };
+        std::atomic<uint64_t> rebuildsRequested{ 0 };
+        std::atomic<uint64_t> rebuildsPerformed{ 0 };
+
+        // A-D were retired with the 310.x runtime. An INI that still names one keeps working
+        // - ParsePreset answers it - but the runtime quietly substitutes its own default, and
+        // a preset that silently does nothing is exactly the kind of thing a log should say
+        // out loud. Once per session is enough; after that it is noise.
+        std::atomic<bool> legacyPresetLogged{ false };
+
+        bool IsRetiredPreset(int preset)
+        {
+            return preset >= 1 && preset <= 4;
+        }
+
+        void LogRetiredPresetOnce(int preset)
+        {
+            if (!IsRetiredPreset(preset) || legacyPresetLogged.exchange(true))
+                return;
+
+            try {
+                Log(std::format("render preset {} was REMOVED from the 310.x runtime (the header says \"use preset J or "
+                                "K\"). The hint is still written, but DLSS falls back to its own default and the image "
+                                "will not change. Pick K (transformer) or, for the last CNN model, E or F.",
+                    PresetName(preset)));
+            }
+            catch (...) {
+            }
+        }
+
         std::string WideToUtf8(const wchar_t* text)
         {
             if (!text || !*text) return {};
@@ -419,15 +454,24 @@ namespace DlssUpgrade
 
         // A-D are gone from the 310.x header ("removed, use preset J or K") but the runtime
         // still accepts the numbers and silently falls back to its default, so they stay
-        // selectable rather than being rejected here.
+        // parseable rather than being rejected here - an INI from an older release must not
+        // fail to load. The overlay no longer offers them and the log names them once.
         if (lower == "a") return 1;
         if (lower == "b") return 2;
         if (lower == "c") return 3;
         if (lower == "d") return 4;
+
+        // The two survivors of the CNN era, both marked "Deprecated" in the 310.x header.
         if (lower == "e") return NVSDK_NGX_DLSS_Hint_Render_Preset_E;
         if (lower == "f") return NVSDK_NGX_DLSS_Hint_Render_Preset_F;
+
+        // The transformer family. G, H, I, N and O are "do not use, reverts to default
+        // behavior" in the header and are therefore not offered at all - accepting a name
+        // that provably does nothing would be a knob that lies.
         if (lower == "j") return NVSDK_NGX_DLSS_Hint_Render_Preset_J;
         if (lower == "k") return NVSDK_NGX_DLSS_Hint_Render_Preset_K;
+        if (lower == "l") return NVSDK_NGX_DLSS_Hint_Render_Preset_L;
+        if (lower == "m") return NVSDK_NGX_DLSS_Hint_Render_Preset_M;
         return 0;
     }
 
@@ -455,6 +499,8 @@ namespace DlssUpgrade
         case NVSDK_NGX_DLSS_Hint_Render_Preset_F: return "F";
         case NVSDK_NGX_DLSS_Hint_Render_Preset_J: return "J";
         case NVSDK_NGX_DLSS_Hint_Render_Preset_K: return "K";
+        case NVSDK_NGX_DLSS_Hint_Render_Preset_L: return "L";
+        case NVSDK_NGX_DLSS_Hint_Render_Preset_M: return "M";
         default: return "Default";
         }
     }
@@ -510,10 +556,13 @@ namespace DlssUpgrade
         if (quality >= 0)
             Log(std::format("quality override: {} - the optimal-settings callback answers every mode with it, so the "
                             "engine renders at that resolution regardless of the graphics menu.", QualityName(quality)));
-        if (preset != 0)
+        if (preset != 0) {
             Log(std::format("render preset override: {} - written before every feature creation. A preset is only read "
-                            "when the DLSS feature is BUILT, so a change needs a resolution/quality switch or a restart.",
+                            "when the DLSS feature is BUILT; the game thread asks the DLSS plugin for such a rebuild "
+                            "whenever the value changes (see the r.NGX.* survey further down).",
                             PresetName(preset)));
+            LogRetiredPresetOnce(preset);
+        }
 
         armed.store(true, std::memory_order_release);
     }
@@ -701,6 +750,16 @@ namespace DlssUpgrade
         status.lastDisplayWidth = lastDisplayWidth.load(std::memory_order_relaxed);
         status.lastDisplayHeight= lastDisplayHeight.load(std::memory_order_relaxed);
 
+        status.rebuildsRequested = rebuildsRequested.load(std::memory_order_relaxed);
+        status.rebuildsPerformed = rebuildsPerformed.load(std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(engineMutex);
+            status.engineProbed     = engineBridge.probed;
+            status.rebuildAvailable = engineBridge.available;
+            status.rebuildVariable  = engineBridge.variable;
+            status.engineVariables  = engineBridge.found;
+        }
+
         // Cheap unless the module handle changed since the last frame.
         RefreshResident();
         {
@@ -716,9 +775,14 @@ namespace DlssUpgrade
         if (quality < -1 || quality > NVSDK_NGX_PerfQuality_Value_DLAA) return;
         if (qualityOverride.exchange(quality, std::memory_order_relaxed) == quality) return;
 
+        // Unconditionally: whether the rebuild request can be honoured is the game thread's
+        // business, and asking costs one atomic store. When it cannot, the value still lands
+        // the way it always did - at the engine's next own reconfiguration.
+        RequestRebuild();
+
         try {
-            Log(std::format("quality override set to {}. It reaches the image when the engine next asks for optimal "
-                            "settings - change the resolution or the in-game DLSS mode, or restart.", QualityName(quality)));
+            Log(std::format("quality override set to {}. A DLSS rebuild was requested so it applies now; without one it "
+                            "would wait for the next resolution or in-game DLSS-mode change.", QualityName(quality)));
         }
         catch (...) {
         }
@@ -729,12 +793,48 @@ namespace DlssUpgrade
         if (preset < 0 || preset > NVSDK_NGX_DLSS_Hint_Render_Preset_O) return;
         if (presetOverride.exchange(preset, std::memory_order_relaxed) == preset) return;
 
+        RequestRebuild();
+
         try {
-            Log(std::format("render preset set to {}. Presets are read when the DLSS feature is BUILT, so this shows "
-                            "after a resolution or quality change, or after a restart.", PresetName(preset)));
+            Log(std::format("render preset set to {}. Presets are read when the DLSS feature is BUILT, so a rebuild was "
+                            "requested; without one this would wait for a resolution or quality change.",
+                            PresetName(preset)));
+            LogRetiredPresetOnce(preset);
         }
         catch (...) {
         }
+    }
+
+    //
+    // --------------------------------------------------------------------- engine bridge
+    //
+
+    void PublishEngineBridge(const EngineBridge& bridge)
+    {
+        std::lock_guard<std::mutex> lock(engineMutex);
+        engineBridge = bridge;
+    }
+
+    EngineBridge GetEngineBridge()
+    {
+        std::lock_guard<std::mutex> lock(engineMutex);
+        return engineBridge;
+    }
+
+    void RequestRebuild() noexcept
+    {
+        rebuildsRequested.fetch_add(1, std::memory_order_relaxed);
+        rebuildRequested.store(true, std::memory_order_release);
+    }
+
+    bool ConsumeRebuildRequest() noexcept
+    {
+        return rebuildRequested.exchange(false, std::memory_order_acquire);
+    }
+
+    void NotifyRebuildPerformed() noexcept
+    {
+        rebuildsPerformed.fetch_add(1, std::memory_order_relaxed);
     }
 
     void WriteBackToConfig()

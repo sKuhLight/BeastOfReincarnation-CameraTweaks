@@ -2965,6 +2965,228 @@ namespace Camera
                 LOG_INFO("Upscaler Sharpness: r.Tonemapper.Sharpen set to {:g}.", applied);
         }
 
+        // [Upscaler] QualityMode / RenderPreset - the half of the live apply that needs the
+        // engine.
+        //
+        // dlssupgrade.cpp can put any quality mode and any render preset into the NGX
+        // parameter object, but NGX only READS them while it builds the DLSS feature, and
+        // only the engine builds one. That is why both used to need a resolution change or a
+        // restart. This closes the gap: the game is UE5 with NVIDIA's DLSS plugin, the plugin
+        // keeps its own r.NGX.* console variables, and moving one of them makes the plugin
+        // reconfigure its upscaler - which runs straight through our optimal-settings wrapper
+        // and our CreateFeature hook.
+        //
+        // The value is moved and put back, so the plugin's own quality enum never has to be
+        // interpreted. That matters: the numbering behind r.NGX.DLSS.Quality differs between
+        // DLSS plugin versions, and guessing it wrong would leave the game in a mode nobody
+        // asked for. What the rebuild renders is decided by OUR wrapper, not by the number.
+        //
+        // Everything here is defensive. A build without the variable, a build that refuses
+        // the write (a shipping build rejects cheat-flagged variables outright), or an
+        // existence test that cannot be trusted all end in "log it once, never try again",
+        // and the settings then behave exactly as they did before - they apply at the game's
+        // own next upscaler reconfiguration.
+        constexpr const wchar_t* DlssRebuildVariable = L"r.NGX.DLSS.Quality";
+
+        // Names surveyed once for the log and the overlay. This is deliberately generous:
+        // NVIDIA renamed several of these between DLSS plugin releases, and the game's
+        // executable cannot be read from disk (the Game Pass install denies it), so which
+        // ones this build registers can only be found out from inside the process.
+        constexpr const wchar_t* const NgxVariables[] = {
+            L"r.NGX.Enable",
+            L"r.NGX.LogLevel",
+            L"r.NGX.DLSS.Enable",
+            L"r.NGX.DLSS.Quality",
+            L"r.NGX.DLSS.Preset",
+            L"r.NGX.DLSS.DLAAPreset",
+            L"r.NGX.DLSS.Preset.DLAA",
+            L"r.NGX.DLSS.Preset.Quality",
+            L"r.NGX.DLSS.Preset.Balanced",
+            L"r.NGX.DLSS.Preset.Performance",
+            L"r.NGX.DLSS.Preset.UltraPerformance",
+            L"r.NGX.DLSS.EnableAutoExposure",
+            L"r.NGX.DLSS.AutoExposure",
+            L"r.NGX.DLSS.ReleaseMemoryOnDelete",
+            L"r.NGX.DLSS.DilateMotionVectors",
+            L"r.NGX.DLSS.MinimumWindowsBuildVersion",
+        };
+
+        // A name that cannot possibly be registered. If the existence test reports a value
+        // for it, the test is measuring something other than registration and every positive
+        // result from the same survey has to be thrown away.
+        constexpr const wchar_t* NgxNegativeControl = L"r.NGX.BoR.DefinitelyNotRegistered";
+
+        // The plugin is given a moment to notice the changed value before it is restored.
+        // Both writes in the same tick would very likely collapse into one no-op.
+        constexpr ULONGLONG DlssRebuildRestoreMs = 120;
+
+        bool      NgxSurveyDone = false;
+        bool      DlssRebuildUsable = false;      // the variable exists
+        bool      DlssRebuildRefused = false;     // ...but a write to it did not take
+        bool      DlssRebuildRestorePending = false;
+        int32_t   DlssRebuildRestoreValue = 0;
+        ULONGLONG DlssRebuildNudgeTime = 0;
+
+        // Every name above is ASCII by construction, so widening is a cast per character.
+        std::string NarrowAscii(const wchar_t* text)
+        {
+            std::string out;
+            for (const wchar_t* c = text; *c; ++c)
+                out.push_back(static_cast<char>(*c));
+            return out;
+        }
+
+        // Dumper-7's generated wrappers dereference the UFunction they looked up without
+        // checking it, so a name that is not in THIS build is a null dereference rather than
+        // a failed call. The three functions used below are therefore resolved by hand first.
+        // GetConsoleVariableFloatValue is not among them - the sharpness path above already
+        // proves that one resolves - but the string and int variants are used nowhere else.
+        bool KismetConsoleFunctionsResolved()
+        {
+            static bool resolved = false;
+            if (resolved)
+                return true;
+
+            auto* kismet = SDK::UKismetSystemLibrary::StaticClass();
+            resolved = kismet != nullptr
+                && kismet->GetFunction("KismetSystemLibrary", "GetConsoleVariableStringValue") != nullptr
+                && kismet->GetFunction("KismetSystemLibrary", "GetConsoleVariableIntValue") != nullptr
+                && kismet->GetFunction("KismetSystemLibrary", "ExecuteConsoleCommand") != nullptr;
+            return resolved;
+        }
+
+        // An unregistered console variable answers with an EMPTY string; a registered one
+        // stringifies its value, and a numeric variable never stringifies to nothing. That
+        // makes this a read-only existence test - no sentinel write, nothing to restore, and
+        // nothing left behind if the game is closed halfway through. (diagnostics.cpp's
+        // ProbeCVars does write a sentinel, because it also wants to know about writability.)
+        bool ConsoleVariableExists(const wchar_t* name)
+        {
+            return !SDK::UKismetSystemLibrary::GetConsoleVariableStringValue(SDK::FString(name)).ToString().empty();
+        }
+
+        void SetConsoleVariable(SDK::UObject* world, const wchar_t* name, int32_t value)
+        {
+            const std::wstring command = std::format(L"{} {}", name, value);
+            SDK::UKismetSystemLibrary::ExecuteConsoleCommand(world, SDK::FString(command.c_str()), nullptr);
+        }
+
+        void SurveyNgxConsoleVariables()
+        {
+            NgxSurveyDone = true;
+
+            DlssUpgrade::EngineBridge bridge;
+            bridge.probed = true;
+
+            if (!KismetConsoleFunctionsResolved()) {
+                LOG_INFO("Upscaler: UKismetSystemLibrary does not expose all three console functions on this build - "
+                         "the r.NGX.* survey is skipped and live apply stays off.");
+                DlssUpgrade::PublishEngineBridge(bridge);
+                return;
+            }
+
+            if (ConsoleVariableExists(NgxNegativeControl)) {
+                LOG_INFO("Upscaler: the r.NGX.* survey's negative control reported a value - the existence test does not "
+                         "mean what it should on this build. Live apply stays off.");
+                DlssUpgrade::PublishEngineBridge(bridge);
+                return;
+            }
+
+            std::string found;
+            for (const wchar_t* name : NgxVariables) {
+                if (!ConsoleVariableExists(name))
+                    continue;
+                if (!found.empty())
+                    found += ", ";
+                found += NarrowAscii(name);
+            }
+
+            bridge.found = found;
+            DlssRebuildUsable = ConsoleVariableExists(DlssRebuildVariable);
+            bridge.available = DlssRebuildUsable;
+            if (DlssRebuildUsable)
+                bridge.variable = NarrowAscii(DlssRebuildVariable);
+
+            DlssUpgrade::PublishEngineBridge(bridge);
+
+            LOG_INFO("Upscaler: r.NGX.* survey found [{}].", found.empty() ? "nothing" : found);
+            if (DlssRebuildUsable) {
+                LOG_INFO("Upscaler: {} is registered - quality and preset changes can ask the DLSS plugin for a rebuild "
+                         "and therefore apply immediately.", NarrowAscii(DlssRebuildVariable));
+            }
+            else {
+                LOG_INFO("Upscaler: {} is not registered on this build. Quality and preset changes keep applying at the "
+                         "game's next upscaler reconfiguration (resolution change, DLSS-mode change, restart).",
+                         NarrowAscii(DlssRebuildVariable));
+            }
+        }
+
+        void UpdateDlssFeatureRebuild()
+        {
+            if (!DlssUpgrade::Armed())
+                return;
+
+            auto* world = SDK::UWorld::GetWorld();
+            if (!world)
+                return;   // no world yet - the survey and any pending request wait for one
+
+            if (!NgxSurveyDone)
+                SurveyNgxConsoleVariables();
+
+            const ULONGLONG now = GetTickCount64();
+
+            // Second half of a nudge that is already under way. Restoring takes priority over
+            // starting another one, so a burst of overlay changes cannot leave the plugin's
+            // variable parked at the substitute value.
+            if (DlssRebuildRestorePending) {
+                if (now - DlssRebuildNudgeTime < DlssRebuildRestoreMs)
+                    return;
+
+                SetConsoleVariable(world, DlssRebuildVariable, DlssRebuildRestoreValue);
+                DlssRebuildRestorePending = false;
+                DlssUpgrade::NotifyRebuildPerformed();
+                return;
+            }
+
+            if (!DlssUpgrade::ConsumeRebuildRequest())
+                return;
+
+            // The request is dropped rather than retried: nothing about this build is going
+            // to change while it runs, so a request that cannot be honoured now never can.
+            if (!DlssRebuildUsable || DlssRebuildRefused)
+                return;
+
+            const SDK::FString variable(DlssRebuildVariable);
+            const int32_t original = SDK::UKismetSystemLibrary::GetConsoleVariableIntValue(variable);
+
+            // Any different value does the job - it is restored either way - so the two that
+            // are valid under every DLSS plugin numbering are the safe choice.
+            const int32_t nudged = (original == 0) ? 1 : 0;
+            SetConsoleVariable(world, DlssRebuildVariable, nudged);
+
+            // Proof, not hope. A shipping build refuses cheat-flagged variables and a console
+            // write loses against a variable the plugin set at a higher priority; in both
+            // cases the command is swallowed without an error. If the value did not move
+            // there is nothing to restore and no reason to try this again.
+            if (SDK::UKismetSystemLibrary::GetConsoleVariableIntValue(variable) != nudged) {
+                DlssRebuildRefused = true;
+
+                DlssUpgrade::EngineBridge bridge = DlssUpgrade::GetEngineBridge();
+                bridge.available = false;
+                DlssUpgrade::PublishEngineBridge(bridge);
+
+                LOG_INFO("Upscaler: {} exists but did not accept a write (read back {}, wrote {}). Live apply is off; "
+                         "quality and preset changes wait for the game's own next upscaler reconfiguration.",
+                         NarrowAscii(DlssRebuildVariable),
+                         SDK::UKismetSystemLibrary::GetConsoleVariableIntValue(variable), nudged);
+                return;
+            }
+
+            DlssRebuildRestoreValue = original;
+            DlssRebuildRestorePending = true;
+            DlssRebuildNudgeTime = now;
+        }
+
         bool HandleHotkeys(bool gameWindowForeground)
         {
             if (!Config::CameraHotkeys || !gameWindowForeground) {
@@ -3562,6 +3784,7 @@ namespace Camera
         HandleConfigHotkeys(gameWindowForeground);
         SyncOverlayRequests();
         UpdateTonemapperSharpen();
+        UpdateDlssFeatureRebuild();
         UpdateVehicleInteriorState();
         UpdateGaugePredictions();
         UpdateMouseSmoothingOverride();

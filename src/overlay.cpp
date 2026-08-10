@@ -655,7 +655,7 @@ namespace Overlay
                     ImGui::SetNextItemWidth(200.0f);
                     if (ImGui::Combo("Quality", &index, qualityLabels, static_cast<int>(std::size(qualityLabels))))
                         DlssUpgrade::SetQuality(DlssUpgrade::ParseQuality(qualityValues[index]));
-                    Hint("applies on the next resolution or menu change");
+                    Hint(up.rebuildAvailable ? "applies immediately" : "applies on the next resolution or menu change");
 
                     if (up.quality >= 0 && !up.callbackHooked) {
                         ImGui::TextColored(HintGray,
@@ -668,27 +668,68 @@ namespace Overlay
                     }
                 }
 
-                // Preset. Read exactly once per feature creation, which is why this one
-                // cannot be made to apply on the next frame no matter where it is written.
+                // Preset. Read exactly once per feature creation, which is why nothing written
+                // here can show up before DLSS builds its next feature - see the rebuild
+                // machinery in camera.cpp for how that build is asked for.
+                //
+                // The list follows the 310.x header, not tradition: A-D are gone from it
+                // ("removed, use preset J or K") and the runtime silently substitutes its own
+                // default for them, so offering them would be offering four entries that do
+                // nothing. G, H, I, N and O are "do not use, reverts to default behavior" and
+                // are left out for the same reason. E and F are the last CNN presets, marked
+                // deprecated but still real; J..M are the transformer family, three of which
+                // are simply the defaults of particular quality modes.
                 {
                     static const char* const presetLabels[] = {
-                        "Default", "A", "B", "C", "D", "E", "F", "J", "K (transformer)" };
+                        "Default", "E (legacy CNN)", "F (legacy CNN)", "J (transformer, less ghosting)",
+                        "K (transformer, default)", "L (ultra perf default)", "M (perf default)" };
                     static const char* const presetValues[] = {
-                        "Default", "A", "B", "C", "D", "E", "F", "J", "K" };
+                        "Default", "E", "F", "J", "K", "L", "M" };
 
                     int index = 0;
                     for (int i = 1; i < static_cast<int>(std::size(presetValues)); ++i)
                         if (DlssUpgrade::ParsePreset(presetValues[i]) == up.preset) index = i;
 
+                    // An INI that still names A-D keeps working, so the combo can be showing
+                    // "Default" while the runtime holds something else. Say so rather than
+                    // let the combo quietly misrepresent the setting.
+                    const bool retired = up.preset >= 1 && up.preset <= 4;
+
                     ImGui::SetNextItemWidth(200.0f);
                     if (ImGui::Combo("Render Preset", &index, presetLabels, static_cast<int>(std::size(presetLabels))))
                         DlssUpgrade::SetPreset(DlssUpgrade::ParsePreset(presetValues[index]));
-                    Hint("only read when DLSS rebuilds");
+                    Hint(up.rebuildAvailable ? "applies immediately" : "only read when DLSS rebuilds");
+
+                    if (retired) {
+                        ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.45f, 1.0f),
+                            "The INI selects preset %s, which the 310.x runtime removed - it falls back to its own "
+                            "default. Pick one above to replace it.", DlssUpgrade::PresetName(up.preset));
+                    }
 
                     ImGui::TextColored(HintGray,
-                        "A preset change shows after a resolution or DLSS-mode switch, or a restart. "
-                        "K is the transformer model of the 310.x runtime; %llu DLSS feature(s) built so far.",
+                        "K is the transformer model of the 310.x runtime and the reason to upgrade the DLL; "
+                        "%llu DLSS feature(s) built so far.",
                         static_cast<unsigned long long>(up.featuresCreated));
+                }
+
+                // What the game thread found, and whether it can act on a change. This is the
+                // difference between "applies immediately" and "applies eventually", so it is
+                // worth a line of its own rather than a tooltip.
+                if (!up.engineProbed) {
+                    ImGui::TextColored(HintGray, "Engine bridge: waiting for a world to survey the DLSS plugin's console variables.");
+                }
+                else if (up.rebuildAvailable) {
+                    ImGui::TextColored(ActiveGreen,
+                        "Engine bridge: %s drives the rebuild (%llu requested, %llu performed).",
+                        up.rebuildVariable.c_str(),
+                        static_cast<unsigned long long>(up.rebuildsRequested),
+                        static_cast<unsigned long long>(up.rebuildsPerformed));
+                }
+                else {
+                    ImGui::TextColored(HintGray,
+                        "Engine bridge: no usable r.NGX.* console variable on this build - quality and preset apply on "
+                        "the next resolution or DLSS-mode change. Found: %s",
+                        up.engineVariables.empty() ? "none" : up.engineVariables.c_str());
                 }
 
                 // Sharpness. Not an NGX setting at all - see the INI comment.
