@@ -923,6 +923,58 @@ namespace DlssUpgrade
         rebuildsPerformed.fetch_add(1, std::memory_order_relaxed);
     }
 
+    bool RequestFeatureRebuild(const char* reason, std::string& unavailable)
+    {
+        unavailable.clear();
+
+        const char* why = reason ? reason : "no reason given";
+
+        if (!armed.load(std::memory_order_acquire)) {
+            unavailable = "the [Upscaler] package is not armed on this run, so the mod never surveyed the DLSS "
+                          "plugin's r.NGX.* console variables and has no way to make the plugin re-create its "
+                          "feature ([Upscaler] Enable)";
+            return false;
+        }
+
+        EngineBridge bridge;
+        {
+            std::lock_guard<std::mutex> lock(engineMutex);
+            bridge = engineBridge;
+        }
+
+        if (!bridge.probed) {
+            unavailable = "the r.NGX.* survey has not run yet - it needs a UWorld, i.e. the game has to be past its "
+                          "loading screens";
+            return false;
+        }
+
+        if (!bridge.available) {
+            try {
+                unavailable = bridge.found.empty()
+                    ? std::string("no r.NGX.* console variable is registered on this build, so nothing can force the "
+                                  "DLSS plugin to re-create its feature")
+                    : std::format("none of the r.NGX.* variables the survey found [{}] can be driven (either not one "
+                                  "of the known rebuild candidates, or the write was refused)", bridge.found);
+            }
+            catch (...) {
+                unavailable = "the engine bridge reports no usable r.NGX.* console variable";
+            }
+            return false;
+        }
+
+        RequestRebuild();
+
+        try {
+            Log(std::format("feature rebuild requested from outside the [Upscaler] knobs: {}. The game thread nudges {} "
+                            "on its next tick, the DLSS plugin re-creates its feature, and our CreateFeature hook rides "
+                            "that creation exactly as it does for a quality or preset change.",
+                why, bridge.variable));
+        }
+        catch (...) {
+        }
+        return true;
+    }
+
     void WriteBackToConfig()
     {
         if (!armed.load(std::memory_order_acquire))

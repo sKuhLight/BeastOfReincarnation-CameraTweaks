@@ -6,6 +6,11 @@
 #include "config.h"
 #include "streamline.h"
 #include "viewstate.h"
+// Only for RequestFeatureRebuild - the self-kick below needs the ONE mechanism in the mod
+// that can make the game re-create its DLSS feature. The include direction is deliberate and
+// one way: dlssupgrade.h names no Streamline and no DLSS-G type and does not include this
+// header, so there is no cycle.
+#include "dlssupgrade.h"
 
 // d3d12.h FIRST: the NGX headers forward declare ID3D12Resource / D3D12_RESOURCE_DESC as
 // plain structs, which is only compatible with the real declarations if those are already
@@ -85,6 +90,19 @@ namespace DlssG
 
         // How long DLSS-G is given to settle before the one-off verdict is written.
         constexpr uint64_t VerdictDelayMs = 30000;
+
+        // The self-kick (see MaybeKickFeatureRebuild).
+        //
+        // KickDelayMs   - how long after the accepted slDLSSGSetOptions(eOn) frame generation
+        //                 is given to attach on its own. Six state samples at 500 ms; the
+        //                 measured session had FG either running within the first sample after
+        //                 a feature creation or not at all.
+        // KickVerdictMs - how long after the kick the result line waits. The rebuild itself is
+        //                 a console-variable nudge that the game thread restores ~200 ms later,
+        //                 so three seconds covers the nudge, the plugin's re-creation and
+        //                 several state samples on top.
+        constexpr uint64_t KickDelayMs   = 3000;
+        constexpr uint64_t KickVerdictMs = 3000;
 
         // How long after the last "cloneFakeBuffers: ENTRY" the frame-generation buffers have
         // to survive before they count as RETAINED. Ten seconds is far longer than the burst
@@ -578,6 +596,10 @@ namespace DlssG
         // belong to the render thread and are deliberately not atomic; the overlay reads this
         // one instead, from the present thread, once per frame.
         std::atomic<bool> dlssgOnAccepted{ false };
+        // Atomic mirror of dlssgOnTick, for the same reason: the self-kick times its wait from
+        // the accepted eOn, and it runs from the state poller rather than from ApplyOptions.
+        // 0 = DLSS-G has never been switched on (or was switched off again).
+        std::atomic<uint64_t> dlssgOnAcceptedTick{ 0 };
 
         // Reflex / PCL. The applied (mode, frameLimitUs) pair replaces the old one-shot
         // "options applied" flag: the overlay can now flip EnableReflex / ReflexBoost /
@@ -923,6 +945,13 @@ namespace DlssG
 
         std::atomic<uint32_t> lastPresentedSample{ NoPresentedSample };
 
+        // The high-water mark of the same value, never reset. maxPresentedCount already tracks
+        // this, but it belongs to the REPORT (folded in every two seconds, from the per-report
+        // peak) and the self-kick has to answer "has frame generation EVER attached?" at the
+        // sample cadence and without the state lock. 0 = no sample has been taken yet, 1 =
+        // polled and never generating, >= 2 = generation was running at least once.
+        std::atomic<uint32_t> peakPresentedSample{ 0 };
+
         // min/max of lastPresentedSample over the current second, sampled once per present.
         // Reset with the rest of the window in HeartbeatFlush; min > max means "no poll result
         // was visible in this second at all".
@@ -1234,6 +1263,7 @@ namespace DlssG
 
                     dlssgOnTick = 0;
                     dlssgOnAccepted.store(false, std::memory_order_relaxed);
+                    dlssgOnAcceptedTick.store(0, std::memory_order_relaxed);
                 }
                 else if (!optionsApplied) {
                     LogDlssg("[DLSSG] Enable = false: slDLSSGSetOptions is NOT called. Tags and constants are still");
@@ -1325,6 +1355,7 @@ namespace DlssG
 
             if (dlssgOnTick == 0) dlssgOnTick = GetTickCount64();
             dlssgOnAccepted.store(true, std::memory_order_relaxed);
+            dlssgOnAcceptedTick.store(dlssgOnTick, std::memory_order_relaxed);
             ++optionsSinceLine;
 
             optionsApplied = true;
@@ -2074,6 +2105,9 @@ namespace DlssG
             // min/max of this over its second and can therefore say whether DLSS-G actually
             // stopped generating in that second, which the present count alone cannot.
             lastPresentedSample.store(state.numFramesActuallyPresented, std::memory_order_relaxed);
+            // Third mirror, never reset: the self-kick asks whether generation was EVER seen.
+            if (state.numFramesActuallyPresented > peakPresentedSample.load(std::memory_order_relaxed))
+                peakPresentedSample.store(state.numFramesActuallyPresented, std::memory_order_relaxed);
             sharedState.presentedSum    += state.numFramesActuallyPresented;
             if (state.numFramesActuallyPresented > sharedState.presentedPeak)
                 sharedState.presentedPeak = state.numFramesActuallyPresented;
@@ -2152,6 +2186,110 @@ namespace DlssG
             if (snap.vramBytes     > maxVramBytes)      maxVramBytes      = snap.vramBytes;
 
             WriteVerdict(now);
+        }
+
+        //
+        // ------------------------------------------------------------------- the self-kick
+        //
+        // WHAT WAS MEASURED, AND WHY THIS EXISTS.
+        //
+        // On a fresh game start everything on our side is in place - slDLSSGSetOptions(eOn) is
+        // accepted, the four tags, the common constants and the options go out on every single
+        // frame - and slDLSSGGetState still reports numFramesActuallyPresented = 1: DLSS-G is
+        // configured but not attached, and nothing in the log says why.
+        //
+        // In the session that settled this, the FIRST "FRAMES PRESENTED ... 2 per sample" line
+        // appeared immediately after a quality mode was picked in the overlay at +76 s - i.e.
+        // right after the GAME re-created its own DLSS feature. Nothing about our submission
+        // changed across that boundary; the only new event was an NGX feature creation. (Note
+        // what this rules out: Streamline's native chain reports "buffers 2 (requested 3)" both
+        // before and after, so the buffer count is not what was holding generation back.)
+        //
+        // So DLSS-G attaches when the DLSS feature is built, and the mod can build one: the
+        // [Upscaler] package already nudges the DLSS plugin's r.NGX.* console variable from the
+        // game thread to force exactly that re-creation, which is how a render-preset change
+        // applies live. This asks for one such rebuild when FG demonstrably did not attach.
+        //
+        // EXACTLY ONCE PER SESSION, and no retries. A rebuild costs the player a visible hitch,
+        // and if one does not attach frame generation a second one will not either - the +76 s
+        // finding is that the first creation after eOn is the one that counts.
+        //
+
+        // Owned by the state poller's thread. kickFired is an atomic only so the "once, ever"
+        // promise survives the evaluate detour being entered from a second render thread (which
+        // the thread-identity note above already watches for); the rest is only ever touched
+        // after that exchange has been won.
+        std::atomic<bool> kickFired{ false };
+        bool     kickVerdictPending = false;
+        uint64_t kickTick           = 0;
+
+        void MaybeKickFeatureRebuild(uint64_t now)
+        {
+            // The result of a kick that already went out. One line, then never again.
+            if (kickVerdictPending && now - kickTick >= KickVerdictMs) {
+                kickVerdictPending = false;
+
+                const uint32_t peak = peakPresentedSample.load(std::memory_order_relaxed);
+                if (peak >= 2)
+                    LogDlssg(std::format("FG KICK RESULT: attached - numFramesActuallyPresented reached {} within {} ms "
+                                         "of the requested DLSS feature rebuild. This confirms what the +76 s quality "
+                                         "change showed: DLSS-G latches on at an NGX feature CREATION, not at the "
+                                         "accepted options call.", peak, KickVerdictMs));
+                else
+                    LogDlssg(std::format("FG KICK RESULT: still not attached - numFramesActuallyPresented is {} ({} ms "
+                                         "after the requested rebuild). No retry is made; look at whether the rebuild "
+                                         "happened at all (\"DLSS feature created\" / the [Upscaler] rebuild counters in "
+                                         "the overlay) before looking any further at the DLSS-G payload.",
+                        peak, KickVerdictMs));
+                return;
+            }
+
+            if (kickFired.load(std::memory_order_relaxed)) return;
+
+            // (a) DLSS-G was switched on and Streamline accepted it, and (b) it has had its
+            // time. Both come off the atomic mirrors ApplyOptions keeps, so this needs nothing
+            // from the render thread's own state.
+            if (!dlssgOnAccepted.load(std::memory_order_relaxed)) return;
+
+            const uint64_t onTick = dlssgOnAcceptedTick.load(std::memory_order_relaxed);
+            if (onTick == 0 || now < onTick || now - onTick < KickDelayMs) return;
+
+            // The state has to have been read at least once, otherwise "never generated" is a
+            // statement about our own poller rather than about DLSS-G. peakPresentedSample
+            // cannot answer that - a not-generating run legitimately reports 0 - so the
+            // "have I polled?" question goes to the sample mirror with its own sentinel.
+            if (lastPresentedSample.load(std::memory_order_relaxed) == NoPresentedSample) return;
+
+            // (c) generation was never seen. A single sample of 2 is proof that FG attached on
+            // its own, and then there is nothing to fix - disarm and stop looking.
+            const uint32_t peakBefore = peakPresentedSample.load(std::memory_order_relaxed);
+            if (peakBefore >= 2) {
+                kickFired.store(true, std::memory_order_relaxed);
+                return;
+            }
+
+            // (d) once per session.
+            if (kickFired.exchange(true, std::memory_order_relaxed)) return;
+
+            std::string unavailable;
+            if (!DlssUpgrade::RequestFeatureRebuild("DLSS-G accepted eOn but never attached - "
+                                                    "numFramesActuallyPresented stayed at 1", unavailable)) {
+                LogDlssg(std::format("FG did not attach; the automatic rebuild kick is unavailable because {}. Frame "
+                                     "generation should start on its own the next time the GAME re-creates its DLSS "
+                                     "feature - changing the DLSS quality mode or the resolution in the game's own "
+                                     "options does that.", unavailable));
+                return;
+            }
+
+            kickTick           = now;
+            kickVerdictPending = true;
+
+            LogDlssg(std::format("FG KICK: {} ms after the accepted slDLSSGSetOptions(eOn) numFramesActuallyPresented is "
+                                 "still {} - DLSS-G is configured but not generating. Asking the [Upscaler] engine "
+                                 "bridge for ONE DLSS feature rebuild, because the only thing that ever attached frame "
+                                 "generation on this build was the game re-creating its DLSS feature. Result follows in "
+                                 "{} ms; this happens once per session and is never retried.",
+                now - onTick, peakBefore, KickVerdictMs));
         }
 
         // The whole per-frame job, already inside the caller's try/catch.
@@ -2375,6 +2513,12 @@ namespace DlssG
             //
             SampleState(now);
             ReportState(now);
+
+            // Reads the two atomic mirrors and returns; the one session in which it does more
+            // than that is the one in which frame generation never attached. Deliberately here
+            // rather than inside SampleState: the sample has to keep its own 500 ms cadence,
+            // while this only ever compares tick counts.
+            MaybeKickFeatureRebuild(now);
 
             // The swapchain-buffer verdict is normally written from the SL log observation.
             // It is nudged from here as well so a Streamline that has gone quiet cannot

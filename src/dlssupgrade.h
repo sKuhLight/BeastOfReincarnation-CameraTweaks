@@ -254,6 +254,24 @@ namespace DlssUpgrade
     void RequestRebuild() noexcept;
     bool ConsumeRebuildRequest() noexcept;
 
+    // The same flag, for a caller OUTSIDE this module that wants the DLSS feature re-created
+    // for its own reasons rather than because a quality or preset knob moved. Currently that
+    // caller is the DLSS-G self-kick in dlssg.cpp: frame generation only ever attached on this
+    // build after the GAME re-created its DLSS feature, and this is the one mechanism in the
+    // mod that can produce such a creation.
+    //
+    // Unlike RequestRebuild it answers whether the request can be honoured at all, so the
+    // caller can say so once instead of waiting for something that will never happen:
+    //
+    //   true  - the flag is up; the game thread nudges the console variable on its next tick.
+    //   false - nothing was raised and `unavailable` holds a human readable reason (the
+    //           package is not armed, the r.NGX.* survey has not run, no variable is
+    //           registered, or the one that is refused a write).
+    //
+    // `reason` is logged verbatim through the [Upscaler] sink, so the log says who asked and
+    // why. Any thread.
+    bool RequestFeatureRebuild(const char* reason, std::string& unavailable);
+
     // Game thread, after a nudge went through - purely so the overlay can show that the mod
     // did its part even when the plugin decided not to rebuild anything.
     void NotifyRebuildPerformed() noexcept;
