@@ -302,21 +302,42 @@ namespace Overlay
                 return false;
             }
 
+            // The device comes from the QUEUE, not from the swapchain. Under
+            // ReShade the swapchain resolves GetDevice through ReShade's proxy
+            // queue and answers with the proxy device, while the queue captured
+            // at the real vtable code is the real one - the old pointer compare
+            // between the two then discarded every candidate forever ("waiting
+            // for the game's queue", the ReShade F12 failure). The queue's
+            // device is by construction the device the overlay's command list
+            // must live on; whether the swapchain belongs to it is checked
+            // through a back buffer below, which is a real ID3D12Resource no
+            // proxy can disguise.
             ID3D12Device* device = nullptr;
-            if (FAILED(swapchain3->GetDevice(IID_PPV_ARGS(&device)))) {
+            if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || !device) {
                 swapchain3->Release();
-                PermanentFailure = true;
-                LOG_WARN("Overlay: The swapchain is not backed by a D3D12 device; the overlay stays disabled.");
+                BlockQueue(queue);
+                if (!QueueMismatchLogged) {
+                    QueueMismatchLogged = true;
+                    LOG_WARN("Overlay: The captured queue exposes no D3D12 device; waiting for another queue.");
+                }
                 return false;
             }
 
-            // The captured queue must belong to the presenting device, or the
-            // overlay would render on a foreign timeline. Not permanent: the
-            // right queue may simply not have been captured yet.
-            ID3D12Device* queueDevice = nullptr;
-            if (FAILED(queue->GetDevice(IID_PPV_ARGS(&queueDevice))) || queueDevice != device) {
-                if (queueDevice)
-                    queueDevice->Release();
+            ID3D12Resource* probeBuffer = nullptr;
+            if (FAILED(swapchain3->GetBuffer(0, IID_PPV_ARGS(&probeBuffer))) || !probeBuffer) {
+                // Mid-resize or a non-D3D12 chain; neither is permanent and
+                // neither is the queue's fault - try again next present.
+                device->Release();
+                swapchain3->Release();
+                return false;
+            }
+            ID3D12Device* bufferDevice = nullptr;
+            probeBuffer->GetDevice(IID_PPV_ARGS(&bufferDevice));
+            probeBuffer->Release();
+            const bool sameDevice = bufferDevice == device;
+            if (bufferDevice)
+                bufferDevice->Release();
+            if (!sameDevice) {
                 device->Release();
                 swapchain3->Release();
                 BlockQueue(queue);
@@ -326,7 +347,6 @@ namespace Overlay
                 }
                 return false;
             }
-            queueDevice->Release();
 
             DXGI_SWAP_CHAIN_DESC1 desc{};
             if (FAILED(swapchain3->GetDesc1(&desc))) {
@@ -597,9 +617,7 @@ namespace Overlay
 
                 if (!fg.armed) {
                     ImGui::TextColored(HintGray,
-                        "Not armed. [Diagnostics] Enabled, StreamlineProbe, ObserveGraphicsInit and");
-                    ImGui::TextColored(HintGray,
-                        "RedirectGraphicsInit must all be true in the INI, then restart the game.");
+                        "Not armed. Set [DLSSG] Enable = true in the INI and restart the game.");
                 }
                 else if (fg.slDisabled) {
                     ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.45f, 1.0f),
@@ -630,6 +648,104 @@ namespace Overlay
 
                     if (!fg.optionsAccepted && enabled)
                         ImGui::TextColored(HintGray, "slDLSSGSetOptions(eOn) has not been accepted yet.");
+
+                    ImGui::Indent();
+
+                    // Multiplier. The driver's numFramesToGenerateMax caps what an options
+                    // call may ask for; until the first state query answers it is unknown
+                    // and everything beyond 2x stays disabled rather than guessed at.
+                    {
+                        const int maxFrames = fg.generateMax > 0 ? static_cast<int>(fg.generateMax) : 1;
+                        const int current   = static_cast<int>(fg.framesToGenerate);
+                        const std::string preview = std::format("{}x", current + 1);
+                        ImGui::SetNextItemWidth(120.0f);
+                        if (ImGui::BeginCombo("Multiplier", preview.c_str())) {
+                            for (int frames = 1; frames <= 5; ++frames) {
+                                const bool allowed = frames <= maxFrames;
+                                if (!allowed)
+                                    ImGui::BeginDisabled();
+                                if (ImGui::Selectable(std::format("{}x", frames + 1).c_str(), frames == current))
+                                    DlssG::SetFramesToGenerate(frames);
+                                if (!allowed)
+                                    ImGui::EndDisabled();
+                            }
+                            ImGui::EndCombo();
+                        }
+                        if (fg.generateMax > 0)
+                            Hint(std::format("driver allows up to {}x", fg.generateMax + 1).c_str());
+                        else
+                            Hint("driver max not reported yet - 2x only");
+                    }
+
+                    // Reflex. DLSS-G requires it; the checkbox exists for the A/B test and
+                    // announces the consequence in the log when switched off.
+                    {
+                        bool reflex = fg.reflexOn;
+                        if (ImGui::Checkbox("Reflex", &reflex))
+                            DlssG::SetReflex(reflex);
+                        Hint("required by DLSS-G");
+
+                        if (reflex) {
+                            ImGui::Indent();
+                            bool boost = fg.reflexBoost;
+                            if (ImGui::Checkbox("Boost", &boost))
+                                DlssG::SetReflexBoost(boost);
+                            Hint("holds GPU clocks up when CPU-bound");
+
+                            int limit = fg.reflexFpsLimit;
+                            ImGui::SetNextItemWidth(180.0f);
+                            if (ImGui::SliderInt("FPS Limit", &limit, 0, 240, limit == 0 ? "off" : "%d fps"))
+                                DlssG::SetReflexFpsLimit(limit);
+                            ImGui::TextColored(HintGray,
+                                "Caps the RENDERED rate - presented is double that with 2x generation.");
+                            ImGui::Unindent();
+                        }
+                    }
+
+                    {
+                        bool menuDetection = fg.menuDetection;
+                        if (ImGui::Checkbox("Pause In Fullscreen Menus", &menuDetection))
+                            DlssG::SetFullscreenMenuDetection(menuDetection);
+                        Hint("DLSS-G detects menus and stops interpolating");
+
+                        bool uiRecomposition = fg.uiRecomposition;
+                        if (ImGui::Checkbox("UI Recomposition", &uiRecomposition))
+                            DlssG::SetUiRecomposition(uiRecomposition);
+                        Hint("(experimental) rebuild the HUD region instead of interpolating it");
+                    }
+
+                    // Developer A/B switches. Deliberately invisible in a normal user
+                    // install: forcing any of them makes the image WORSE on this game
+                    // (the MV declarations are already correct, the reset flag is
+                    // wanted, the debug view is a magnifier). [Diagnostics] Enabled
+                    // is the dev-mode signal that reveals them.
+                    if (Config::DiagEnabled) {
+                        ImGui::SeparatorText("Frame Generation A/B (Diagnostics)");
+
+                        bool skipReset = fg.skipReset;
+                        if (ImGui::Checkbox("Ignore Reset Flag", &skipReset))
+                            DlssG::SetSkipReset(skipReset);
+                        Hint("(A/B) keep interpolating across camera cuts");
+
+                        bool showOnly = fg.showOnlyInterpolated;
+                        if (ImGui::Checkbox("Show Only Generated Frames", &showOnly))
+                            DlssG::SetShowOnlyInterpolatedFrame(showOnly);
+                        Hint("(debug) makes interpolation artefacts stand still");
+
+                        const char* dilatedModes[] = { "Auto", "On", "Off" };
+                        int index = fg.mvDilated < 0 ? 0 : fg.mvDilated == 1 ? 1 : 2;
+                        ImGui::SetNextItemWidth(120.0f);
+                        if (ImGui::Combo("MV Dilated", &index, dilatedModes, 3))
+                            DlssG::SetMotionVectorsDilated(index == 0 ? -1 : index == 1 ? 1 : 0);
+                        Hint("(A/B) auto = derived from the MV resolution");
+
+                        bool jittered = fg.mvJittered;
+                        if (ImGui::Checkbox("MV Jittered", &jittered))
+                            DlssG::SetMotionVectorsJittered(jittered);
+                        Hint("(A/B) declare TAA jitter in the motion vectors");
+                    }
+
+                    ImGui::Unindent();
                 }
 
                 if (sc.armed && ImGui::CollapsingHeader("Swapchain")) {
@@ -654,6 +770,23 @@ namespace Overlay
                                 : sc.callBackBufferIndex ? "yes" : "off in the INI");
                             ImGui::TextColored(HintGray, "Presents through the hook: %llu",
                                 static_cast<unsigned long long>(sc.presentCount));
+
+                            // The vsync override lives in the Present detour; with FG on,
+                            // vsync paces the presented rate down to the refresh rate and
+                            // eats the gain, so this is where it is worth changing.
+                            const char* vsyncModes[] = { "Game decides", "Force on", "Force off" };
+                            int index = sc.forceVsync < 0 ? 0 : sc.forceVsync == 1 ? 1 : 2;
+                            ImGui::SetNextItemWidth(160.0f);
+                            if (ImGui::Combo("VSync", &index, vsyncModes, 3))
+                                SwapChainFix::SetForceVsync(index == 0 ? -1 : index == 1 ? 1 : 0);
+                            Hint("applies on the next present");
+
+                            ImGui::TextColored(HintGray, "Game passes syncInterval %u, flags 0x%X.%s",
+                                sc.gameSyncInterval, sc.gamePresentFlags,
+                                sc.tearingFlagAdded ? "  Tearing flag on the swapchain." : "");
+                            if (sc.forceVsync == 0 && !sc.tearingFlagAdded)
+                                ImGui::TextColored(HintGray,
+                                    "For real tearing set [DLSSG] AllowTearing = true (needs a game restart).");
                         }
                     }
                 }

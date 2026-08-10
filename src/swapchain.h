@@ -65,6 +65,24 @@ namespace SwapChainFix
         // [DLSSG] CallBackBufferIndex. Whether the Present detour calls
         // IDXGISwapChain3::GetCurrentBackBufferIndex on the game's behalf.
         bool callBackBufferIndex = true;
+
+        // [DLSSG] ForceVsync. What the Present detour does to the sync interval:
+        //   -1 - nothing, the game's own values pass through (default).
+        //    1 - force vsync ON: syncInterval 0 becomes 1 and the
+        //        DXGI_PRESENT_ALLOW_TEARING flag is stripped. This is the tearing fix
+        //        for frame generation: with FG the presented rate easily exceeds the
+        //        refresh rate, and an unsynced present then tears.
+        //    0 - force vsync OFF: syncInterval becomes 0. The tearing flag is only
+        //        added when allowTearing below put the matching creation flag on the
+        //        swapchain; otherwise the game adds it itself when its vsync is off.
+        int forceVsync = -1;
+
+        // [DLSSG] AllowTearing. Adds DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING to the swapchain
+        // description (when the OS reports support) and keeps it across ResizeBuffers.
+        // Presents then carry DXGI_PRESENT_ALLOW_TEARING while ForceVsync = 0 and the
+        // swapchain is windowed. This is what lets frame generation run uncapped on a
+        // fixed-refresh display instead of being paced down to the refresh rate.
+        bool allowTearing = false;
     };
 
     // "[BoR][SC]". Must be called before OnFactoryCreated to have any effect.
@@ -97,6 +115,14 @@ namespace SwapChainFix
         unsigned requestedByGame = 0;       // BufferCount in the game's own description
         unsigned actualBuffers = 0;         // what the created swapchain reports
         uint64_t presentCount = 0;
+        int      forceVsync = -1;           // the current override mode (see Settings)
+        unsigned gameSyncInterval = 0;      // what the game passed on the last present
+        unsigned gamePresentFlags = 0;      // dito (0x200 = DXGI_PRESENT_ALLOW_TEARING)
+        bool     tearingFlagAdded = false;  // ALLOW_TEARING went onto the creation flags
     };
     Status GetStatus();
+
+    // The overlay's vsync override. Only writes an atomic; the next Present applies it.
+    // Values as in Settings::forceVsync; anything else is clamped to -1.
+    void SetForceVsync(int mode) noexcept;
 }

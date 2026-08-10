@@ -2202,31 +2202,73 @@ namespace Diagnostics
         void InstallViewStateCollector()
         {
             Emit(TagViewState, "Snapshot collector (P2): signature-resolved camera site, publishing read-only view snapshots.");
-            Emit(TagViewState, "Both signatures are evaluated so the log documents both; site B is used when it resolves, otherwise site A.");
 
-            ResolvedCameraSite resolved[CameraSiteCount];
-            for (size_t i = 0; i < CameraSiteCount; ++i)
-                resolved[i] = ResolveCameraSite(CameraSiteSignatures[i]);
+            uint32_t hookRva  = 0;
+            int      hookReg  = -1;
+            std::string hookOrigin;
 
-            const ResolvedCameraSite* chosen = nullptr;
-            for (size_t i = 0; i < CameraSiteCount && !chosen; ++i)
-                if (resolved[i].ok) chosen = &resolved[i];
+            // [DLSSG] CameraSiteOverride - the escape hatch for a build whose camera
+            // routine both signatures miss (a Steam build, a fresh patch): the RVA and
+            // the register are read out of a diagnostic run's log on that build and go
+            // into the INI, no rebuild needed. Same "<hex-rva>:<register>" format as
+            // [Diagnostics] ViewSites. Invalid values fall back to the scan, loudly.
+            const std::string overrideText = Config::DlssgCameraSiteOverride.Get();
+            if (!overrideText.empty()) {
+                const size_t colon = overrideText.find(':');
+                uint32_t overrideRva = 0;
+                int overrideReg = -1;
+                if (colon != std::string::npos) {
+                    if (!ParseHexRva(TrimView(std::string_view(overrideText).substr(0, colon)), overrideRva))
+                        overrideRva = 0;
+                    overrideReg = RegisterIndexFromName(
+                        ToLower(std::string(TrimView(std::string_view(overrideText).substr(colon + 1)))));
+                }
 
-            if (!chosen) {
-                Emit(TagViewState, "aborted: neither signature resolved to exactly one usable site. Nothing is hooked (fail-closed).");
-                return;
+                if (overrideRva != 0 && overrideReg >= 0 && RvaInImage(overrideRva, 16)) {
+                    hookRva    = overrideRva;
+                    hookReg    = overrideReg;
+                    hookOrigin = "the INI override (CameraSiteOverride)";
+                    Emit(TagViewState, std::format("CameraSiteOverride = {} - the signature scan is skipped.", overrideText));
+                }
+                else {
+                    Emit(TagViewState, std::format("CameraSiteOverride = \"{}\" is invalid (expected <hex-rva>:<register> "
+                                                   "inside the image) - falling back to the signature scan.", overrideText));
+                }
             }
 
-            viewStateRegIndex = chosen->regIndex;
-            viewStateHook = safetyhook::create_mid(const_cast<uint8_t*>(chosen->address), ViewStateCallback);
+            if (hookOrigin.empty()) {
+                Emit(TagViewState, "Both signatures are evaluated so the log documents both; site B is used when it resolves, otherwise site A.");
+
+                ResolvedCameraSite resolved[CameraSiteCount];
+                for (size_t i = 0; i < CameraSiteCount; ++i)
+                    resolved[i] = ResolveCameraSite(CameraSiteSignatures[i]);
+
+                const ResolvedCameraSite* chosen = nullptr;
+                for (size_t i = 0; i < CameraSiteCount && !chosen; ++i)
+                    if (resolved[i].ok) chosen = &resolved[i];
+
+                if (!chosen) {
+                    Emit(TagViewState, "aborted: neither signature resolved to exactly one usable site. Nothing is hooked (fail-closed).");
+                    Emit(TagViewState, "  Escape hatch: [DLSSG] CameraSiteOverride = <hex-rva>:<register> hooks a known site directly.");
+                    return;
+                }
+
+                hookRva    = chosen->rva;
+                hookReg    = chosen->regIndex;
+                hookOrigin = chosen->id;
+            }
+
+            viewStateRegIndex = hookReg;
+            viewStateHook = safetyhook::create_mid(
+                const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(ExeModule) + hookRva), ViewStateCallback);
             if (!viewStateHook) {
-                Emit(TagViewState, std::format("aborted: safetyhook could not install the mid-hook at {}+0x{:x}.", ExeName, chosen->rva));
+                Emit(TagViewState, std::format("aborted: safetyhook could not install the mid-hook at {}+0x{:x}.", ExeName, hookRva));
                 viewStateRegIndex = -1;
                 return;
             }
 
             Emit(TagViewState, std::format("using {} at {}+0x{:x}, reading the view object from {}. Mid-hook installed, read-only.",
-                chosen->id, ExeName, chosen->rva, Reg64Names[chosen->regIndex]));
+                hookOrigin, ExeName, hookRva, Reg64Names[hookReg]));
             Emit(TagViewState, "Snapshots are validated before they are stored (finite matrices, orthonormal view 3x3, fovY 10..170, aspect 0.2..5.0, rect 1..0x4000);");
             Emit(TagViewState, "the largest view of a frame wins, exactly like the NativeDLSSG proxy, so shadow and reflection views drop out on their own.");
             Emit(TagViewState, std::format("A line follows every {} s, at most {}. Live proof: cam must change while the camera moves, and stay put while it does not.",
@@ -2405,12 +2447,23 @@ namespace Diagnostics
 
             GfxInit::SetStateLogSink(SlStateSink);
 
+            // [DLSSG] Enable = true is a user decision that must not depend on the four
+            // diagnostics switches: frame generation pulls in every piece of
+            // infrastructure it needs by itself. The individual [Diagnostics] switches
+            // stay meaningful as dev overrides for bringing up single pieces in
+            // isolation (e.g. the data pipeline without FG).
+            const bool fgWanted          = Config::DlssgEnable;
+            const bool observeGraphics   = Config::DiagObserveGraphicsInit  || fgWanted;
+            const bool redirectGraphics  = Config::DiagRedirectGraphicsInit || fgWanted;
+            const bool streamlineProbe   = Config::DiagStreamlineProbe      || fgWanted;
+            const bool collectViewState  = Config::DiagCollectViewState     || fgWanted;
+
             // P4, armed before the loader detours go in so the NGX entry points are already
-            // covered the first time the game asks for them (~+11.6 s). Both switches are a
+            // covered the first time the game asks for them (~+11.6 s). Both pieces are a
             // precondition: without the GetProcAddress detour there is nothing to hook, and
             // without the redirection there is no Streamline device and no proxy swapchain,
             // so tags and constants would go nowhere.
-            if (Config::DiagObserveGraphicsInit && Config::DiagRedirectGraphicsInit) {
+            if (observeGraphics && redirectGraphics) {
                 DlssG::Settings dlssgSettings{};
                 dlssgSettings.enableFrameGeneration = Config::DlssgEnable;
                 dlssgSettings.earlyEnable           = Config::DlssgEarlyEnable;
@@ -2423,6 +2476,16 @@ namespace Diagnostics
                 dlssgSettings.optionsEveryFrame     = Config::DlssgOptionsEveryFrame;
                 dlssgSettings.presentMarkers        = Config::DlssgPresentMarkers;
                 dlssgSettings.requestVramEstimate   = Config::DlssgRequestVramEstimate;
+                dlssgSettings.framesToGenerate      = Config::DlssgFramesToGenerate;
+                dlssgSettings.reflexBoost           = Config::DlssgReflexBoost;
+                dlssgSettings.reflexFpsLimit        = Config::DlssgReflexFpsLimit;
+                dlssgSettings.fullscreenMenuDetection   = Config::DlssgFullscreenMenuDetection;
+                dlssgSettings.showOnlyInterpolatedFrame = Config::DlssgShowOnlyInterpolatedFrame;
+                dlssgSettings.retainResourcesWhenOff    = Config::DlssgRetainResourcesWhenOff;
+                dlssgSettings.skipReset             = Config::DlssgSkipReset;
+                dlssgSettings.uiRecomposition       = Config::DlssgUiRecomposition;
+                dlssgSettings.motionVectorsDilated  = Config::DlssgMotionVectorsDilated.Get();
+                dlssgSettings.motionVectorsJittered = Config::DlssgMotionVectorsJittered;
 
                 DlssG::Configure(
                     [](std::string_view message) { Emit(TagNgx, message); },
@@ -2436,24 +2499,21 @@ namespace Diagnostics
                 SwapChainFix::Settings swapChainSettings{};
                 swapChainSettings.minBackBuffers      = static_cast<unsigned>(Config::DlssgForceBackBufferCount);
                 swapChainSettings.callBackBufferIndex = Config::DlssgCallBackBufferIndex;
+                swapChainSettings.forceVsync          = Config::DlssgForceVsync;
+                swapChainSettings.allowTearing        = Config::DlssgAllowTearing;
 
                 SwapChainFix::Configure(
                     [](std::string_view message) { Emit(TagSwapChain, message); },
                     swapChainSettings);
             }
-            else if (Config::DlssgEnable) {
-                Emit(TagDlssg, "[DLSSG] Enable = true, but ObserveGraphicsInit and RedirectGraphicsInit are not BOTH on.");
-                Emit(TagDlssg, "  The NGX detour is not installed and nothing is fed to Streamline. Frame generation stays off.");
-            }
-
-            if (Config::DiagObserveGraphicsInit)
+            if (observeGraphics)
                 GfxInit::Observe(GfxInitSink);
 
             // Armed IMMEDIATELY, before the (slow) Streamline probe. The game creates its
             // device roughly 1.5 s into the process while slInit alone costs about 2 s, so
             // arming after the init would always arm too late. The initialisation is lazy
             // instead: the first redirected call performs it synchronously.
-            if (Config::DiagRedirectGraphicsInit) {
+            if (redirectGraphics) {
                 // Before arming: the mode decides which entry point the very first factory
                 // call is forwarded to, and that call can arrive within milliseconds.
                 std::string factoryMode = Config::DlssgFactoryMode.Get();
@@ -2505,7 +2565,7 @@ namespace Diagnostics
 
             // Runs before the view state collector so the Streamline block stays together
             // in the log instead of being interleaved with the two-second snapshot lines.
-            if (Config::DiagStreamlineProbe)
+            if (streamlineProbe)
                 Streamline::Probe(
                     [](std::string_view message) { Emit(TagStreamline, message); },
                     [](std::string_view message) { Emit(TagSlLog, message); });
@@ -2513,7 +2573,7 @@ namespace Diagnostics
             // First real port component: resolves the camera site by signature and keeps a
             // validated view snapshot up to date. Still read-only, but unlike the
             // diagnostics above it is meant to stay.
-            if (Config::DiagCollectViewState)
+            if (collectViewState)
                 InstallViewStateCollector();
 
             if (Config::DiagProbeCVars)
@@ -2531,7 +2591,12 @@ namespace Diagnostics
 
     void Init()
     {
-        if (!Config::DiagEnabled) return;
+        // Frame generation must not depend on the diagnostics master switch: its whole
+        // runtime (redirection, NGX detour, Streamline, view state) is set up by the
+        // thread below, and a user who sets [DLSSG] Enable = true has asked for exactly
+        // that. The diag log stays on for those runs - it is where the Streamline and
+        // DLSS-G lines go, and an FG problem without it is undebuggable.
+        if (!Config::DiagEnabled && !Config::DlssgEnable) return;
 
         const std::filesystem::path diagPath = FixPath / (FixName + ".diag.log");
 
@@ -2542,7 +2607,9 @@ namespace Diagnostics
         }
 
         startTick = GetTickCount64();
-        LOG_INFO("Diagnostics enabled -> {}", diagPath.string());
+        LOG_INFO("{} -> {}",
+            Config::DiagEnabled ? "Diagnostics enabled" : "Frame generation runtime (diagnostics off)",
+            diagPath.string());
 
         HANDLE thread = CreateThread(nullptr, 0, Run, nullptr, 0, nullptr);
         if (thread)

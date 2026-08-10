@@ -216,9 +216,9 @@ namespace Config
     inline Item<bool> DiagRedirectGraphicsInit { "Diagnostics", "RedirectGraphicsInit", false };
 
     // Frame generation. Its own section, because this is a feature and no longer a
-    // diagnostic. The NGX data pipeline (buffer tags + common constants) runs as soon as the
-    // graphics redirection is on; this switch decides only whether slDLSSGSetOptions is ever
-    // called with mode = eOn, i.e. whether frames are actually generated.
+    // diagnostic. true brings up the whole runtime on its own - graphics redirection,
+    // NGX detour, Streamline, view state collector - independent of the [Diagnostics]
+    // switches (which remain as dev overrides for running single pieces in isolation).
     inline Item<bool> DlssgEnable { "DLSSG", "Enable", false };
     // WHEN slDLSSGSetOptions(eOn) is called for the first time.
     //   true  - immediately after slSetD3DDevice succeeded, i.e. BEFORE the game creates its
@@ -287,6 +287,53 @@ namespace Config
     // DLSSGFlags::eRequestVRAMEstimate on slDLSSGSetOptions. Only feeds the VRAM display
     // value; neither working reference sets any flag. Kept as a switch for the overlay.
     inline Item<bool> DlssgRequestVramEstimate { "DLSSG", "RequestVramEstimate", false };
+    // Generated frames between two rendered ones: 1 = 2x ... 5 = 6x. Clamped at runtime
+    // against the numFramesToGenerateMax the driver reports (this machine answers 1).
+    inline Item<int> DlssgFramesToGenerate { "DLSSG", "FramesToGenerate", 1, 1, 5 };
+    // eLowLatencyWithBoost instead of eLowLatency: the driver holds GPU clocks up when the
+    // GPU is not the bottleneck - slightly less latency for more power and heat.
+    inline Item<bool> DlssgReflexBoost { "DLSSG", "ReflexBoost", false };
+    // ReflexOptions::frameLimitUs as an FPS value, 0 = off. Caps the RENDERED rate; with
+    // 2x frame generation the presented rate is twice this.
+    inline Item<int> DlssgReflexFpsLimit { "DLSSG", "ReflexFpsLimit", 0, 0, 500 };
+    // DLSSGFlags::eEnableFullscreenMenuDetection: DLSS-G pauses interpolation while it
+    // detects a full-screen menu, where artefacts are most visible.
+    inline Item<bool> DlssgFullscreenMenuDetection { "DLSSG", "FullscreenMenuDetection", false };
+    // DLSSGFlags::eShowOnlyInterpolatedFrame - the debug view. Every presented frame is a
+    // generated one, so interpolation artefacts stand still instead of flashing by.
+    inline Item<bool> DlssgShowOnlyInterpolatedFrame { "DLSSG", "ShowOnlyInterpolatedFrame", false };
+    // DLSSGFlags::eRetainResourcesWhenOff on the eOff sent when the overlay toggles frame
+    // generation off during play: Streamline keeps its working set, so eOn again is cheap.
+    inline Item<bool> DlssgRetainResourcesWhenOff { "DLSSG", "RetainResourcesWhenOff", false };
+    // Forces Constants::reset to eFalse even when the game's NGX reset flag fires (scene
+    // cuts). A/B switch: DLSS-G restarts interpolation on every reset, and a game that
+    // raises the flag too eagerly turns that into stutter around camera cuts.
+    inline Item<bool> DlssgSkipReset { "DLSSG", "SkipReset", false };
+    // DLSSGOptions::enableUserInterfaceRecomposition (struct version 4). Experimental: we
+    // tag UIColorAndAlpha with a null resource - this asks DLSS-G to reconstruct the UI
+    // region itself instead of interpolating straight through it (HUD ghosting).
+    // OptiScaler never uses this field; it recomposes the UI with an own shader instead.
+    inline Item<bool> DlssgUiRecomposition { "DLSSG", "UIRecomposition", false };
+    // The escape hatch for a build whose camera routine both signatures miss (a Steam
+    // build, a fresh patch): "<hex-rva>:<register>" - e.g. "0x2698223:rdi" - hooks that
+    // site directly instead of scanning. The values come out of a diagnostic run's
+    // [BoR][ViewState] log lines on the deviating build; empty (default) = scan.
+    inline Item<std::string> DlssgCameraSiteOverride { "DLSSG", "CameraSiteOverride", "" };
+    // Constants::motionVectorsDilated. "auto" (default) derives the flag per frame from
+    // the MV resolution (MVs larger than the render rect = dilated); "on"/"off" force it.
+    // A/B switch against disocclusion ghosting at distant geometry during camera pans.
+    inline Item<std::string> DlssgMotionVectorsDilated { "DLSSG", "MotionVectorsDilated", "auto" };
+    // Constants::motionVectorsJittered - whether the MVs are declared to carry the TAA
+    // jitter. The game's DLSS-SR motion vectors are expected unjittered; A/B switch.
+    inline Item<bool> DlssgMotionVectorsJittered { "DLSSG", "MotionVectorsJittered", false };
+    // What the Present detour does to the sync interval: -1 = game decides, 1 = force
+    // vsync ON (the tearing fix for FG: the presented rate easily exceeds the refresh
+    // rate), 0 = force vsync OFF (uncapped; pairs with AllowTearing below).
+    inline Item<int> DlssgForceVsync { "DLSSG", "ForceVsync", -1, -1, 1 };
+    // Adds DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING when the swapchain is created (if the OS
+    // reports support) and DXGI_PRESENT_ALLOW_TEARING on presents while ForceVsync = 0.
+    // Off by default: the flag changes presentation behaviour at creation time.
+    inline Item<bool> DlssgAllowTearing { "DLSSG", "AllowTearing", false };
     // slInit hygiene (Addendum 20). With the header-default eLoadDownloadedPlugins,
     // Streamline loaded the OTA 2.11 plugin set first and that older sl.common answered the
     // NGX capability queries for DLSS-G ("Multi-frame not supported ... NGX feature

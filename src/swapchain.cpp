@@ -3,6 +3,7 @@
 #include "swapchain.h"
 #include "dlssg.h"
 #include "streamline.h"
+#include "viewstate.h"
 
 // Like gfxinit.cpp, the Direct3D headers stay inside this translation unit and nothing
 // links against dxgi.lib: every call goes through a vtable of an object we were handed,
@@ -60,6 +61,23 @@ namespace SwapChainFix
         std::atomic<bool> CallBackBufferIndex{ false };
         std::atomic<bool> SwapChainIsVersion3{ false };
         std::atomic<bool> LoggedFirstPresent{ false };
+
+        // The vsync override ([DLSSG] ForceVsync / the overlay). -1 leaves the game's
+        // values alone; the last values the GAME passed are recorded either way so the
+        // overlay can show what is being overridden.
+        std::atomic<int>      ForceVsyncMode{ -1 };
+        std::atomic<unsigned> GameSyncInterval{ 0 };
+        std::atomic<unsigned> GamePresentFlags{ 0 };
+        std::atomic<bool>     VsyncOverrideLogged{ false };
+
+        // [DLSSG] AllowTearing. TearingFlagAdded means DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+        // went onto the creation flags, which is the precondition for the present flag.
+        // The windowed state gates the present flag - DXGI rejects tearing in exclusive
+        // fullscreen - and is re-checked periodically because SetFullscreenState is not
+        // hooked and the game could toggle it during play.
+        std::atomic<bool>     TearingFlagAdded{ false };
+        std::atomic<bool>     SwapChainWindowed{ true };
+        std::atomic<unsigned> PresentsSinceFullscreenCheck{ 0 };
 
         // What the overlay reads once per frame. Atomics rather than a lock: the present
         // thread must not wait on the setup mutex for a status line.
@@ -149,9 +167,99 @@ namespace SwapChainFix
             return true;
         }
 
+        // [DLSSG] AllowTearing: puts DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING on the creation
+        // flags when the OS supports it. Without the creation flag the present flag is
+        // illegal, so this is the half that has to happen here; the present half sits in
+        // ApplyForceVsync and only fires while ForceVsync = 0 and the chain is windowed.
+        void MaybeAddTearingFlag(IUnknown* factory, UINT& flags, const char* origin)
+        {
+            if (!Config.allowTearing)
+                return;
+
+            if (flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) {
+                Log(std::format("{}: the game already asks for ALLOW_TEARING itself.", origin));
+                TearingFlagAdded.store(true, std::memory_order_relaxed);
+                return;
+            }
+
+            BOOL supported = FALSE;
+            IDXGIFactory5* factory5 = nullptr;
+            if (factory && SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&factory5))) && factory5) {
+                if (FAILED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                                                         &supported, sizeof(supported))))
+                    supported = FALSE;
+                factory5->Release();
+            }
+
+            if (!supported) {
+                Log(std::format("{}: AllowTearing = true, but the OS/driver reports no tearing support - "
+                                "the creation flags stay untouched.", origin));
+                return;
+            }
+
+            flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+            TearingFlagAdded.store(true, std::memory_order_relaxed);
+            Log(std::format("{}: DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING added to the creation flags. Presents "
+                            "carry DXGI_PRESENT_ALLOW_TEARING while ForceVsync = 0 and the chain is windowed; "
+                            "ResizeBuffers keeps the flag.", origin));
+        }
+
         //
         // ------------------------------------------------------------ swapchain detours
         //
+
+        // Applies [DLSSG] ForceVsync to one present. DXGI_PRESENT_TEST probes are left
+        // alone - they are occlusion queries, not presents. Forcing ON also strips
+        // DXGI_PRESENT_ALLOW_TEARING: DXGI rejects the flag with a non-zero sync
+        // interval. Forcing OFF zeroes the interval and - only when [DLSSG] AllowTearing
+        // put DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING on the creation flags and the swapchain
+        // is windowed - adds the present flag, so the uncapped present really tears
+        // instead of blocking on the refresh.
+        void ApplyForceVsync(IDXGISwapChain* self, UINT& syncInterval, UINT& flags)
+        {
+            if (flags & DXGI_PRESENT_TEST)
+                return;
+
+            GameSyncInterval.store(syncInterval, std::memory_order_relaxed);
+            GamePresentFlags.store(flags, std::memory_order_relaxed);
+
+            const int mode = ForceVsyncMode.load(std::memory_order_relaxed);
+            if (mode < 0)
+                return;
+
+            const UINT beforeInterval = syncInterval;
+            const UINT beforeFlags    = flags;
+
+            if (mode == 1) {
+                if (syncInterval == 0) syncInterval = 1;
+                flags &= ~static_cast<UINT>(DXGI_PRESENT_ALLOW_TEARING);
+            }
+            else {
+                syncInterval = 0;
+
+                if (TearingFlagAdded.load(std::memory_order_relaxed)) {
+                    // SetFullscreenState is not hooked, so the windowed gate is re-read
+                    // from the swapchain itself once every ~2 s of presents. A stale
+                    // "windowed" for that window would make DXGI fail the present with
+                    // DXGI_ERROR_INVALID_CALL - visible, but self-healing on the next
+                    // check; a stale "fullscreen" merely skips tearing for the window.
+                    if (PresentsSinceFullscreenCheck.fetch_add(1, std::memory_order_relaxed) % 120 == 0) {
+                        BOOL fullscreen = FALSE;
+                        if (SUCCEEDED(self->GetFullscreenState(&fullscreen, nullptr)))
+                            SwapChainWindowed.store(!fullscreen, std::memory_order_relaxed);
+                    }
+                    if (SwapChainWindowed.load(std::memory_order_relaxed))
+                        flags |= DXGI_PRESENT_ALLOW_TEARING;
+                }
+            }
+
+            if ((beforeInterval != syncInterval || beforeFlags != flags)
+                && !VsyncOverrideLogged.exchange(true, std::memory_order_relaxed)) {
+                Log(std::format("ForceVsync = {}: Present(syncInterval {}, flags 0x{:X}) is being rewritten to "
+                                "(syncInterval {}, flags 0x{:X}). Logged once; the override stays active until "
+                                "changed in the overlay.", mode, beforeInterval, beforeFlags, syncInterval, flags));
+            }
+        }
 
         void TouchBackBufferIndex(IDXGISwapChain* self)
         {
@@ -172,9 +280,12 @@ namespace SwapChainFix
             TouchBackBufferIndex(self);
             PresentCount.fetch_add(1, std::memory_order_relaxed);
 
+            const bool realPresent = (flags & DXGI_PRESENT_TEST) == 0;
+
             // Before the forward, never after: this is the last moment at which a tag or a
             // constant can still reach the frame that is about to be presented.
             DlssG::OnPresent();
+            ApplyForceVsync(self, syncInterval, flags);
 
             if (!LoggedFirstPresent.exchange(true, std::memory_order_relaxed)) {
                 Log(std::format("first Present through the hooked swapchain (syncInterval {}, flags 0x{:X}). "
@@ -187,6 +298,16 @@ namespace SwapChainFix
             // PresentMarkers, Addendum 20). No-op when OnPresent stashed no token.
             const HRESULT hr = SwapChain.present.original<PresentFn>()(self, syncInterval, flags);
             DlssG::OnPresentCompleted();
+
+            // The frame boundary for the camera snapshot pair. This is the hand-over the
+            // viewstate module documents as "the Present hook will do that once it
+            // exists": current becomes previous HERE, once per presented frame, so the
+            // clipToPrevClip the constants are built from spans exactly one frame. The
+            // interim heuristic (rotation on view change) stays as the fallback for runs
+            // without this hook, but it counts view groups, not frames - and a wrong
+            // previous camera is exactly the kind of error DLSS-G turns into ghosting.
+            if (realPresent)
+                ViewState::BeginFrame();
             return hr;
         }
 
@@ -196,7 +317,10 @@ namespace SwapChainFix
             TouchBackBufferIndex(self);
             PresentCount.fetch_add(1, std::memory_order_relaxed);
 
+            const bool realPresent = (flags & DXGI_PRESENT_TEST) == 0;
+
             DlssG::OnPresent();
+            ApplyForceVsync(self, syncInterval, flags);
 
             if (!LoggedFirstPresent.exchange(true, std::memory_order_relaxed)) {
                 Log(std::format("first Present1 through the hooked swapchain (syncInterval {}, flags 0x{:X}).",
@@ -205,6 +329,10 @@ namespace SwapChainFix
 
             const HRESULT hr = SwapChain.present1.original<Present1Fn>()(self, syncInterval, flags, parameters);
             DlssG::OnPresentCompleted();
+
+            // Same frame boundary as in Present_Detour - see the comment there.
+            if (realPresent)
+                ViewState::BeginFrame();
             return hr;
         }
 
@@ -222,6 +350,12 @@ namespace SwapChainFix
                 bufferCount = wanted;
             }
 
+            // The game passes its own flag set here, which would silently drop the
+            // tearing flag the creation detour added - and a present with the tearing
+            // flag on a chain resized without it is DXGI_ERROR_INVALID_CALL.
+            if (TearingFlagAdded.load(std::memory_order_relaxed))
+                flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+
             return SwapChain.resizeBuffers.original<ResizeBuffersFn>()(
                 self, bufferCount, width, height, format, flags);
         }
@@ -235,6 +369,10 @@ namespace SwapChainFix
                 Log(std::format("ResizeBuffers1: BufferCount {} -> {}.", bufferCount, wanted));
                 bufferCount = wanted;
             }
+
+            // Same as ResizeBuffers_Detour: the tearing flag has to survive every resize.
+            if (TearingFlagAdded.load(std::memory_order_relaxed))
+                flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
             return SwapChain.resizeBuffers1.original<ResizeBuffers1Fn>()(
                 self, bufferCount, width, height, format, flags, nodeMask, presentQueue);
@@ -423,6 +561,8 @@ namespace SwapChainFix
 
                 RequestedByGame.store(local.BufferCount, std::memory_order_relaxed);
                 RaiseBufferCount(local.BufferCount, local.SwapEffect, "CreateSwapChain");
+                MaybeAddTearingFlag(self, local.Flags, "CreateSwapChain");
+                SwapChainWindowed.store(local.Windowed != FALSE, std::memory_order_relaxed);
             }
 
             EnsureStreamlineDevice(device);
@@ -462,6 +602,9 @@ namespace SwapChainFix
 
                 RequestedByGame.store(local.BufferCount, std::memory_order_relaxed);
                 RaiseBufferCount(local.BufferCount, local.SwapEffect, "CreateSwapChainForHwnd");
+                MaybeAddTearingFlag(self, local.Flags, "CreateSwapChainForHwnd");
+                SwapChainWindowed.store(!fullscreenDesc || fullscreenDesc->Windowed != FALSE,
+                                        std::memory_order_relaxed);
             }
 
             EnsureStreamlineDevice(device);
@@ -489,11 +632,16 @@ namespace SwapChainFix
         LogSinkFn = log;
         Config = settings;
         CallBackBufferIndex.store(settings.callBackBufferIndex, std::memory_order_relaxed);
+        ForceVsyncMode.store(std::clamp(settings.forceVsync, -1, 1), std::memory_order_relaxed);
         Configured.store(true, std::memory_order_release);
 
-        Log(std::format("armed. ForceBackBufferCount = {}, CallBackBufferIndex = {}.",
+        Log(std::format("armed. ForceBackBufferCount = {}, CallBackBufferIndex = {}, ForceVsync = {}, "
+                        "AllowTearing = {}.",
                         settings.minBackBuffers == 0 ? std::string("off") : std::to_string(settings.minBackBuffers),
-                        settings.callBackBufferIndex ? "true" : "false"));
+                        settings.callBackBufferIndex ? "true" : "false",
+                        settings.forceVsync < 0 ? std::string("game decides")
+                                                : std::string(settings.forceVsync == 1 ? "on" : "off"),
+                        settings.allowTearing ? "true" : "false"));
     }
 
     bool Armed()
@@ -517,7 +665,25 @@ namespace SwapChainFix
         // ever read here; taking the lock would put the present thread behind swapchain
         // creation for a status line.
         status.minBackBuffers      = Config.minBackBuffers;
+        status.forceVsync          = ForceVsyncMode.load(std::memory_order_relaxed);
+        status.gameSyncInterval    = GameSyncInterval.load(std::memory_order_relaxed);
+        status.gamePresentFlags    = GamePresentFlags.load(std::memory_order_relaxed);
+        status.tearingFlagAdded    = TearingFlagAdded.load(std::memory_order_relaxed);
         return status;
+    }
+
+    void SetForceVsync(int mode) noexcept
+    {
+        const int clamped = std::clamp(mode, -1, 1);
+        const int previous = ForceVsyncMode.exchange(clamped, std::memory_order_relaxed);
+        if (previous == clamped)
+            return;
+
+        // Re-arm the one-shot so the NEXT rewrite under the new mode logs itself once.
+        VsyncOverrideLogged.store(false, std::memory_order_relaxed);
+        Log(std::format("the overlay set ForceVsync = {} ({}). The next Present applies it.",
+                        clamped,
+                        clamped < 0 ? "game decides" : clamped == 1 ? "force vsync on" : "force vsync off"));
     }
 
     void OnFactoryCreated(void* factory) noexcept

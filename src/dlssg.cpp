@@ -118,8 +118,34 @@ namespace DlssG
 
         // [DLSSG] FrameTokenMode. false (default) = SL owns the frame index.
         std::atomic<bool> useOwnFrameToken{ false };
-        // [DLSSG] EnableReflex.
+        // [DLSSG] EnableReflex / ReflexBoost / ReflexFpsLimit. All three are runtime
+        // tunable from the overlay; the per-frame path re-sends slReflexSetOptions when
+        // the resulting (mode, frameLimitUs) pair changes.
         std::atomic<bool> reflexRequested{ true };
+        std::atomic<bool> reflexBoostRequested{ false };
+        std::atomic<uint32_t> reflexFrameLimitUs{ 0 };
+        // [DLSSG] FramesToGenerate (1 = 2x). Clamped per frame against the
+        // numFramesToGenerateMax the driver reports - see DesiredGenerateCount().
+        std::atomic<uint32_t> framesToGenerateRequested{ 1 };
+        // The last numFramesToGenerateMax slDLSSGGetState reported; 0 until the first
+        // successful query. Mirrored out of the mutex-guarded snapshot so the options
+        // path can clamp without taking the state lock.
+        std::atomic<uint32_t> generateMaxSeen{ 0 };
+        // [DLSSG] FullscreenMenuDetection / ShowOnlyInterpolatedFrame /
+        // RetainResourcesWhenOff - the DLSSGFlags the options carry.
+        std::atomic<bool> menuDetectionRequested{ false };
+        std::atomic<bool> showOnlyInterpolatedRequested{ false };
+        std::atomic<bool> retainResourcesRequested{ false };
+        // [DLSSG] SkipReset / UIRecomposition. SkipReset is read where the constants are
+        // built; UIRecomposition rides on every eOn options call (struct version 4 field,
+        // not a DLSSGFlags bit, so it is tracked next to the flags in ApplyOptions).
+        std::atomic<bool> skipResetRequested{ false };
+        std::atomic<bool> uiRecompositionRequested{ false };
+        // [DLSSG] MotionVectorsDilated / MotionVectorsJittered - the two MV declarations
+        // in the common constants, as A/B switches against disocclusion ghosting.
+        // Dilated: -1 = auto (per frame from the MV resolution), 0 = off, 1 = on.
+        std::atomic<int>  mvDilatedMode{ -1 };
+        std::atomic<bool> mvJitteredRequested{ false };
         // [DLSSG] StatePollSeconds, already in milliseconds.
         std::atomic<uint64_t> statePollWindowMs{ 600ull * 1000ull };
         // [DLSSG] TagHudLess / HudLessAfterEvaluate.
@@ -142,6 +168,29 @@ namespace DlssG
             if (slDisabled.exchange(true)) return;
             LogDlssg(std::format("!! Streamline feeding DISABLED: {}. The NGX data collection keeps running; "
                                  "no further slSetTagForFrame / slSetConstants / slDLSSGSetOptions call is made.", reason));
+        }
+
+        // The gate in front of every DisableSl that reacts to a Streamline result.
+        // sl_result.h routes eWarnOutOfVRAM - a WARNING - through the same channel as
+        // the real errors, and the brake used to treat it as fatal: one VRAM-pressure
+        // warning from slDLSSGSetOptions took the whole feeding pipeline down for the
+        // session, which froze the Reflex frame counter and made DLSS-G report
+        // eDLSSGStatusFailReflexNotDetectedAtRuntime once per present from then on.
+        // A warning means the call did its work; it is logged once and feeding goes on.
+        bool IsFatalResult(sl::Result result, const char* origin)
+        {
+            if (result == sl::Result::eOk)
+                return false;
+            if (result == sl::Result::eWarnOutOfVRAM) {
+                static std::atomic<bool> warned{ false };
+                if (!warned.exchange(true)) {
+                    LogDlssg(std::format("{} returned eWarnOutOfVRAM - Streamline predicts VRAM pressure. Not an "
+                                         "error: the call succeeded and feeding continues. Logged once; expect "
+                                         "possible stutter or paused interpolation until VRAM frees up.", origin));
+                }
+                return false;
+            }
+            return true;
         }
 
         //
@@ -497,6 +546,9 @@ namespace DlssG
         uint32_t appliedColorW       = 0;
         uint32_t appliedColorH       = 0;
         uint32_t appliedMode         = 0;
+        uint32_t appliedGenerate     = 0;
+        uint32_t appliedFlags        = 0;
+        bool     appliedRecomposition = false;
         // Tick of the first successful slDLSSGSetOptions(eOn); 0 while DLSS-G has never
         // been switched on. The verdict below is timed from this, not from process start.
         uint64_t dlssgOnTick         = 0;
@@ -505,9 +557,15 @@ namespace DlssG
         // one instead, from the present thread, once per frame.
         std::atomic<bool> dlssgOnAccepted{ false };
 
-        // Reflex / PCL.
-        bool reflexOptionsApplied = false;
-        bool reflexGapsLogged     = false;
+        // Reflex / PCL. The applied (mode, frameLimitUs) pair replaces the old one-shot
+        // "options applied" flag: the overlay can now flip EnableReflex / ReflexBoost /
+        // ReflexFpsLimit at runtime, and the per-frame path re-sends slReflexSetOptions
+        // whenever the pair it wants differs from the pair that was accepted. -1 = never
+        // applied, which is what keeps a session with EnableReflex = false from ever
+        // touching the plugin (the A/B isolation the switch is documented to provide).
+        int      appliedReflexMode    = -1;
+        uint32_t appliedReflexLimitUs = 0;
+        bool     reflexGapsLogged     = false;
 
         // slDLSSGGetState bookkeeping for the change detection and the verdict.
         bool     stateSeen              = false;
@@ -784,16 +842,49 @@ namespace DlssG
         // --------------------------------------------------------------- the per-frame work
         //
 
+        // How many frames to generate, after the clamp sl_dlss_g.h demands: the value
+        // "cannot exceed DLSSGState::numFramesToGenerateMax", and an options call that
+        // does would fail - which the emergency brake would turn into a dead pipeline.
+        // Until the first state query has answered, the max is unknown and 1 (plain 2x)
+        // is the only value every DLSS-G capable driver accepts.
+        uint32_t DesiredGenerateCount()
+        {
+            const uint32_t wanted = framesToGenerateRequested.load(std::memory_order_relaxed);
+            const uint32_t max    = generateMaxSeen.load(std::memory_order_relaxed);
+            const uint32_t limit  = max == 0 ? 1u : max;
+            return std::clamp(wanted, 1u, limit);
+        }
+
+        // The DLSSGFlags the next options call carries, assembled from the switches.
+        uint32_t DesiredFlagBits()
+        {
+            uint32_t flags = 0;
+            if (requestVramEstimate.load(std::memory_order_relaxed))
+                flags |= static_cast<uint32_t>(sl::DLSSGFlags::eRequestVRAMEstimate);
+            if (menuDetectionRequested.load(std::memory_order_relaxed))
+                flags |= static_cast<uint32_t>(sl::DLSSGFlags::eEnableFullscreenMenuDetection);
+            if (showOnlyInterpolatedRequested.load(std::memory_order_relaxed))
+                flags |= static_cast<uint32_t>(sl::DLSSGFlags::eShowOnlyInterpolatedFrame);
+            if (retainResourcesRequested.load(std::memory_order_relaxed))
+                flags |= static_cast<uint32_t>(sl::DLSSGFlags::eRetainResourcesWhenOff);
+            return flags;
+        }
+
         void ApplyOptions(uint32_t renderW, uint32_t renderH, uint32_t colorW, uint32_t colorH,
                           uint32_t colorFormat, uint32_t mvecFormat, uint32_t depthFormat)
         {
             const bool wantOn = frameGenerationRequested.load(std::memory_order_relaxed);
             const uint32_t mode = wantOn ? static_cast<uint32_t>(sl::DLSSGMode::eOn)
                                          : static_cast<uint32_t>(sl::DLSSGMode::eOff);
+            const uint32_t wantGenerate = DesiredGenerateCount();
+            const uint32_t wantFlags    = DesiredFlagBits();
+            const bool wantRecomposition = uiRecompositionRequested.load(std::memory_order_relaxed);
 
             const bool unchanged = optionsApplied
                 && appliedMode == mode && appliedRenderW == renderW && appliedRenderH == renderH
-                && appliedColorW == colorW && appliedColorH == colorH;
+                && appliedColorW == colorW && appliedColorH == colorH
+                && appliedGenerate == wantGenerate && appliedFlags == wantFlags
+                && appliedRecomposition == wantRecomposition;
 
             // Addendum 20, the central fix: sl.dlss_g's presentCommon zero-initialises its
             // per-present options (mode = eOff) and fills them through a frame-keyed lookup.
@@ -811,14 +902,15 @@ namespace DlssG
 
                 sl::DLSSGOptions options{};
                 options.mode                 = sl::DLSSGMode::eOn;
-                options.numFramesToGenerate  = 1;
-                if (requestVramEstimate.load(std::memory_order_relaxed))
-                    options.flags = sl::DLSSGFlags::eRequestVRAMEstimate;
+                options.numFramesToGenerate  = wantGenerate;
+                options.flags                = static_cast<sl::DLSSGFlags>(wantFlags);
                 options.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
+                options.enableUserInterfaceRecomposition
+                    = wantRecomposition ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 
                 const sl::ViewportHandle viewport(ViewportId);
                 const sl::Result result = Sl.DlssgSetOptions(viewport, options);
-                if (result != sl::Result::eOk) {
+                if (IsFatalResult(result, "the per-frame slDLSSGSetOptions repeat")) {
                     DisableSl(std::format("the per-frame slDLSSGSetOptions repeat returned {} ({})",
                         static_cast<int>(result), ResultName(result)));
                     return;
@@ -843,14 +935,21 @@ namespace DlssG
                 if (wasOn && EnsureFeatureFunctions()) {
                     sl::DLSSGOptions options{};
                     options.mode = sl::DLSSGMode::eOff;
+                    // eRetainResourcesWhenOff rides on exactly this call: it tells DLSS-G
+                    // to keep its working set although the mode goes to eOff, so the next
+                    // eOn does not pay the full reallocation.
+                    const bool retain = retainResourcesRequested.load(std::memory_order_relaxed);
+                    if (retain)
+                        options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
 
                     const sl::ViewportHandle viewport(ViewportId);
                     const sl::Result result = Sl.DlssgSetOptions(viewport, options);
 
-                    LogDlssg(std::format("slDLSSGSetOptions (viewport 0, mode eOff) = {} ({}) - frame generation was "
-                                         "switched off during play.", static_cast<int>(result), ResultName(result)));
+                    LogDlssg(std::format("slDLSSGSetOptions (viewport 0, mode eOff{}) = {} ({}) - frame generation was "
+                                         "switched off during play.", retain ? ", flags eRetainResourcesWhenOff" : "",
+                        static_cast<int>(result), ResultName(result)));
 
-                    if (result != sl::Result::eOk) {
+                    if (IsFatalResult(result, "slDLSSGSetOptions(eOff)")) {
                         DisableSl(std::format("slDLSSGSetOptions(eOff) returned {} ({})",
                             static_cast<int>(result), ResultName(result)));
                         return;
@@ -868,6 +967,9 @@ namespace DlssG
                 appliedMode = mode;
                 appliedRenderW = renderW; appliedRenderH = renderH;
                 appliedColorW = colorW;   appliedColorH = colorH;
+                appliedGenerate = wantGenerate;
+                appliedFlags    = wantFlags;
+                appliedRecomposition = wantRecomposition;
                 return;
             }
 
@@ -907,22 +1009,26 @@ namespace DlssG
             //
             sl::DLSSGOptions options{};
             options.mode                 = sl::DLSSGMode::eOn;
-            options.numFramesToGenerate  = 1;
-            // eRequestVRAMEstimate is what fills DLSSGState::estimatedVRAMUsageInBytes -
-            // it only affects that display value. Neither working reference sets any flag,
-            // so since Addendum 20 it is opt-in ([DLSSG] RequestVramEstimate).
-            const bool wantEstimate = requestVramEstimate.load(std::memory_order_relaxed);
-            if (wantEstimate)
-                options.flags = sl::DLSSGFlags::eRequestVRAMEstimate;
+            // 1 = 2x. Everything above rides on the numFramesToGenerateMax clamp in
+            // DesiredGenerateCount(); the flags come from the [DLSSG] switches (VRAM
+            // estimate, fullscreen menu detection, interpolated-only debug view).
+            options.numFramesToGenerate  = wantGenerate;
+            options.flags                = static_cast<sl::DLSSGFlags>(wantFlags);
             options.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
+            options.enableUserInterfaceRecomposition
+                = wantRecomposition ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 
             const sl::ViewportHandle viewport(ViewportId);
             const sl::Result result = Sl.DlssgSetOptions(viewport, options);
 
-            LogDlssg(std::format("slDLSSGSetOptions [FULL] (viewport 0, mode eOn, generate 1, flags {}, "
-                                 "queueParallelism eBlockPresentingClientQueue; every optional "
-                                 "size/format field left at 0 on purpose) = {} ({})",
-                wantEstimate ? "eRequestVRAMEstimate" : "0 (RequestVramEstimate = false; no reference sets any flag)",
+            LogDlssg(std::format("slDLSSGSetOptions [FULL] (viewport 0, mode eOn, generate {} ({}x, requested {}, "
+                                 "driver max {}), flags 0x{:x}, uiRecomposition {}, queueParallelism "
+                                 "eBlockPresentingClientQueue; every optional size/format field left at 0 on "
+                                 "purpose) = {} ({})",
+                wantGenerate, wantGenerate + 1,
+                framesToGenerateRequested.load(std::memory_order_relaxed),
+                generateMaxSeen.load(std::memory_order_relaxed),
+                wantFlags, wantRecomposition ? "on" : "off",
                 static_cast<int>(result), ResultName(result)));
             LogDlssg(std::format("  For the record, what we would have claimed: backBuffers 3, mvecDepth {}x{}, "
                                  "color {}x{}, formats color {} / mvec {} / depth {}. The back buffer format is the "
@@ -932,7 +1038,7 @@ namespace DlssG
                 LogDlssg("  This is the SECOND slDLSSGSetOptions of the process: the first one went out before the "
                          "swapchain existed (\"EARLY\" above). sl_dlss_g.h allows the options to be changed at runtime.");
 
-            if (result != sl::Result::eOk) {
+            if (IsFatalResult(result, "slDLSSGSetOptions [FULL]")) {
                 DisableSl(std::format("slDLSSGSetOptions returned {} ({})", static_cast<int>(result), ResultName(result)));
                 return;
             }
@@ -945,6 +1051,9 @@ namespace DlssG
             appliedMode = mode;
             appliedRenderW = renderW; appliedRenderH = renderH;
             appliedColorW = colorW;   appliedColorH = colorH;
+            appliedGenerate = wantGenerate;
+            appliedFlags    = wantFlags;
+            appliedRecomposition = wantRecomposition;
         }
 
         //
@@ -1209,30 +1318,59 @@ namespace DlssG
         // limits are logged once instead of being papered over with invented timestamps.
         //
 
+        const char* ReflexModeName(sl::ReflexMode mode)
+        {
+            switch (mode) {
+                case sl::ReflexMode::eOff:                return "eOff";
+                case sl::ReflexMode::eLowLatency:         return "eLowLatency";
+                case sl::ReflexMode::eLowLatencyWithBoost: return "eLowLatencyWithBoost";
+                default:                                  return "<unknown>";
+            }
+        }
+
+        // eLowLatency is the mode NVIDIA's own DLSS-G samples use; "boost" additionally
+        // holds the GPU clocks up whenever the GPU is not the bottleneck - a little less
+        // latency for more power and heat, so it is opt-in ([DLSSG] ReflexBoost).
+        sl::ReflexMode DesiredReflexMode()
+        {
+            if (!reflexRequested.load(std::memory_order_relaxed)) return sl::ReflexMode::eOff;
+            return reflexBoostRequested.load(std::memory_order_relaxed)
+                 ? sl::ReflexMode::eLowLatencyWithBoost
+                 : sl::ReflexMode::eLowLatency;
+        }
+
         void ApplyReflexOptions()
         {
-            if (reflexOptionsApplied) return;
             if (!Sl.ReflexSetOptions) return;
 
-            reflexOptionsApplied = true;
+            const sl::ReflexMode mode  = DesiredReflexMode();
+            // The limiter is documented as independent of the mode (sl_reflex.h: "can even
+            // be used with mode == ReflexMode::eOff"), so it survives a Reflex-off toggle.
+            const uint32_t limitUs = reflexFrameLimitUs.load(std::memory_order_relaxed);
+
+            // Nothing wanted and nothing ever sent: stay away from the plugin entirely.
+            if (appliedReflexMode < 0 && mode == sl::ReflexMode::eOff && limitUs == 0) return;
+            if (appliedReflexMode == static_cast<int>(mode) && appliedReflexLimitUs == limitUs) return;
 
             sl::ReflexOptions options{};
-            // eLowLatency, not eLowLatencyWithBoost: "boost" raises the GPU clocks whenever
-            // the GPU is not the bottleneck. It costs power and heat for a latency win that
-            // is irrelevant here - the only reason Reflex is on at all is that DLSS-G
-            // requires it and needs its frame pacing. Plain low latency is the mode NVIDIA's
-            // own DLSS-G samples use.
-            options.mode                 = sl::ReflexMode::eLowLatency;
+            options.mode                 = mode;
             // We do not own the game's marker placement (see the gap list below), so telling
             // Reflex to optimise based on our markers would be optimising on bad data.
             options.useMarkersToOptimize = false;
             options.virtualKey           = 0;   // no latency-ping hot key
-            options.frameLimitUs         = 0;   // no FPS cap - the game owns that
+            options.frameLimitUs         = limitUs;
             options.idThread             = 0;
 
             const sl::Result result = Sl.ReflexSetOptions(options);
-            LogDlssg(std::format("slReflexSetOptions(mode eLowLatency, useMarkersToOptimize false, virtualKey 0, "
-                                 "frameLimitUs 0) = {} ({})", static_cast<int>(result), ResultName(result)));
+            LogDlssg(std::format("slReflexSetOptions(mode {}, useMarkersToOptimize false, virtualKey 0, "
+                                 "frameLimitUs {}{}) = {} ({})", ReflexModeName(mode), limitUs,
+                limitUs == 0 ? "" : std::format(" (~{} fps cap on the RENDERED rate)", 1000000u / limitUs),
+                static_cast<int>(result), ResultName(result)));
+
+            if (result == sl::Result::eOk) {
+                appliedReflexMode    = static_cast<int>(mode);
+                appliedReflexLimitUs = limitUs;
+            }
         }
 
         // Addendum 20: OptiScaler initialises the Reflex plugin with mode = eOff right after
@@ -1304,9 +1442,15 @@ namespace DlssG
             // successful FG run): Reflex is a feature of its own, and the smoother feel of
             // the mod without frame generation comes exactly from this per-frame path. The
             // old gate meant the overlay's FG-off toggle silently took Reflex down with it.
+            //
+            // ApplyReflexOptions runs BEFORE the enabled check: it is the call that sends
+            // eOff when the overlay switches Reflex off during play (the old early-out
+            // left the driver latched in eLowLatency with the sleeps gone - exactly the
+            // shape of the ~46 fps pacer suspect from Addendum 21.3), and the FPS limiter
+            // it carries is documented to work with mode eOff.
+            ApplyReflexOptions();
             if (!reflexRequested.load(std::memory_order_relaxed)) return;
 
-            ApplyReflexOptions();
             LogReflexGaps();
 
             // With [DLSSG] PresentMarkers the sleep moves to AFTER the original Present
@@ -1513,6 +1657,9 @@ namespace DlssG
             }
 
             ++sharedState.samples;
+            // Mirrored for the options path: it clamps numFramesToGenerate against this
+            // without taking the state lock.
+            generateMaxSeen.store(state.numFramesToGenerateMax, std::memory_order_relaxed);
             sharedState.statusBits       = static_cast<uint32_t>(state.status);
             sharedState.presentedLast    = state.numFramesActuallyPresented;
             sharedState.presentedSum    += state.numFramesActuallyPresented;
@@ -1670,10 +1817,22 @@ namespace DlssG
             constants.depthInverted          = sl::Boolean::eTrue;    // reversed Z, P[3][2] = near
             constants.cameraMotionIncluded   = sl::Boolean::eTrue;
             constants.motionVectors3D        = sl::Boolean::eFalse;
-            constants.motionVectorsJittered  = sl::Boolean::eFalse;
             constants.orthographicProjection = sl::Boolean::eFalse;
-            constants.reset                  = (raw.hasReset && raw.reset != 0) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
-            constants.motionVectorsDilated   = (mvecInfo.ok && (mvecInfo.width > renderW || mvecInfo.height > renderH))
+            // [DLSSG] SkipReset overrides the game's NGX reset flag: DLSS-G restarts
+            // interpolation on every reset, and a flag raised too eagerly (every camera
+            // cut) turns that into stutter. The suppressed resets are still visible in
+            // the periodic NGX line, which logs raw.reset.
+            constants.reset                  = (raw.hasReset && raw.reset != 0
+                                                    && !skipResetRequested.load(std::memory_order_relaxed))
+                                                   ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+            // The auto path is the original heuristic (MVs larger than the render rect
+            // = dilated); the forced modes exist as A/B switches against disocclusion
+            // ghosting at distant geometry during camera pans.
+            const int  dilatedMode = mvDilatedMode.load(std::memory_order_relaxed);
+            const bool dilatedAuto = mvecInfo.ok && (mvecInfo.width > renderW || mvecInfo.height > renderH);
+            const bool dilated     = dilatedMode < 0 ? dilatedAuto : dilatedMode != 0;
+            constants.motionVectorsDilated   = dilated ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+            constants.motionVectorsJittered  = mvJitteredRequested.load(std::memory_order_relaxed)
                                                    ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 
             return AllFinite(constants.cameraViewToClip) && AllFinite(constants.clipToCameraView)
@@ -1868,7 +2027,7 @@ namespace DlssG
             else {
                 result = Sl.GetNewFrameToken(token, nullptr);
             }
-            if (result != sl::Result::eOk || !token) {
+            if (IsFatalResult(result, "slGetNewFrameToken") || !token) {
                 DisableSl(std::format("slGetNewFrameToken returned {} ({})", static_cast<int>(result), ResultName(result)));
                 return;
             }
@@ -1990,7 +2149,7 @@ namespace DlssG
             // The null tags are the only speculative part of the list. If Streamline refuses
             // the call, they are dropped once and for all and the core tags are retried, so
             // one bad guess cannot cost us the whole pipeline.
-            if (result != sl::Result::eOk && withNullTags) {
+            if (IsFatalResult(result, "slSetTagForFrame (pre-evaluate)") && withNullTags) {
                 LogDlssg(std::format("slSetTagForFrame with the two nullptr tags returned {} ({}) - dropping "
                                      "kBufferTypeBackbuffer and kBufferTypeUIColorAndAlpha permanently and retrying "
                                      "with the {} real tag(s).",
@@ -2001,7 +2160,7 @@ namespace DlssG
                 tagCount = coreTagCount;
             }
 
-            if (result != sl::Result::eOk) {
+            if (IsFatalResult(result, "slSetTagForFrame (pre-evaluate)")) {
                 DisableSl(std::format("slSetTagForFrame returned {} ({})", static_cast<int>(result), ResultName(result)));
                 return;
             }
@@ -2028,7 +2187,7 @@ namespace DlssG
             }
 
             result = Sl.SetConstants(constants, *token, viewport);
-            if (result != sl::Result::eOk) {
+            if (IsFatalResult(result, "slSetConstants (pre-evaluate)")) {
                 DisableSl(std::format("slSetConstants returned {} ({})", static_cast<int>(result), ResultName(result)));
                 return;
             }
@@ -2081,7 +2240,7 @@ namespace DlssG
             else {
                 result = Sl.GetNewFrameToken(token, nullptr);
             }
-            if (result != sl::Result::eOk || !token) {
+            if (IsFatalResult(result, "slGetNewFrameToken (present)") || !token) {
                 DisableSl(std::format("slGetNewFrameToken returned {} ({})",
                     static_cast<int>(result), ResultName(result)));
                 return;
@@ -2163,7 +2322,7 @@ namespace DlssG
 
             result = SubmitTags("present", *token, viewport, tags, tagCount, nullptr, dump);
 
-            if (result != sl::Result::eOk && withNullTags) {
+            if (IsFatalResult(result, "slSetTagForFrame (present)") && withNullTags) {
                 LogDlssg(std::format("slSetTagForFrame with the two nullptr tags returned {} ({}) - dropping them "
                                      "permanently and retrying with the {} real tag(s).",
                     static_cast<int>(result), ResultName(result), coreTagCount));
@@ -2173,7 +2332,7 @@ namespace DlssG
                 tagCount = coreTagCount;
             }
 
-            if (result != sl::Result::eOk) {
+            if (IsFatalResult(result, "slSetTagForFrame (present)")) {
                 DisableSl(std::format("slSetTagForFrame returned {} ({})",
                     static_cast<int>(result), ResultName(result)));
                 return;
@@ -2183,7 +2342,7 @@ namespace DlssG
             if (frame.hudLessUsable) ++hudLessTags;
 
             result = Sl.SetConstants(frame.constants, *token, viewport);
-            if (result != sl::Result::eOk) {
+            if (IsFatalResult(result, "slSetConstants (present)")) {
                 DisableSl(std::format("slSetConstants returned {} ({})",
                     static_cast<int>(result), ResultName(result)));
                 return;
@@ -2226,7 +2385,7 @@ namespace DlssG
             const sl::Result result = SubmitTags("post-evaluate HUDLessColor", *pending.token, viewport,
                                                  tags, 1, pending.commandList, dump);
 
-            if (result != sl::Result::eOk) {
+            if (IsFatalResult(result, "slSetTagForFrame(kBufferTypeHUDLessColor)")) {
                 DisableSl(std::format("slSetTagForFrame(kBufferTypeHUDLessColor) returned {} ({}). Set "
                                       "[DLSSG] TagHudLess = false to take this tag out again.",
                     static_cast<int>(result), ResultName(result)));
@@ -2260,6 +2419,33 @@ namespace DlssG
         useOwnFrameToken.store(own, std::memory_order_release);
         earlyEnableRequested.store(settings.earlyEnable, std::memory_order_release);
         reflexRequested.store(settings.enableReflex, std::memory_order_release);
+        reflexBoostRequested.store(settings.reflexBoost, std::memory_order_release);
+        reflexFrameLimitUs.store(settings.reflexFpsLimit > 0
+                                     ? 1000000u / static_cast<uint32_t>(std::clamp(settings.reflexFpsLimit, 1, 500))
+                                     : 0u, std::memory_order_release);
+        framesToGenerateRequested.store(static_cast<uint32_t>(std::clamp(settings.framesToGenerate, 1, 5)),
+                                        std::memory_order_release);
+        menuDetectionRequested.store(settings.fullscreenMenuDetection, std::memory_order_release);
+        showOnlyInterpolatedRequested.store(settings.showOnlyInterpolatedFrame, std::memory_order_release);
+        retainResourcesRequested.store(settings.retainResourcesWhenOff, std::memory_order_release);
+        skipResetRequested.store(settings.skipReset, std::memory_order_release);
+        uiRecompositionRequested.store(settings.uiRecomposition, std::memory_order_release);
+
+        // "auto" / "on" / "off" (true/false and 1/0 are accepted aliases); anything
+        // unrecognised falls back to auto with a log line instead of a silent guess.
+        {
+            std::string dilated = settings.motionVectorsDilated;
+            std::transform(dilated.begin(), dilated.end(), dilated.begin(),
+                           [](unsigned char c) { return static_cast<char>(::tolower(c)); });
+            int dilatedMode = -1;
+            if (dilated == "on" || dilated == "true" || dilated == "1")        dilatedMode = 1;
+            else if (dilated == "off" || dilated == "false" || dilated == "0") dilatedMode = 0;
+            else if (dilated != "auto")
+                LogDlssg(std::format("[DLSSG] MotionVectorsDilated = \"{}\" is not one of \"auto\" / \"on\" / "
+                                     "\"off\" - falling back to \"auto\".", settings.motionVectorsDilated));
+            mvDilatedMode.store(dilatedMode, std::memory_order_release);
+        }
+        mvJitteredRequested.store(settings.motionVectorsJittered, std::memory_order_release);
         tagHudLessRequested.store(settings.tagHudLess, std::memory_order_release);
         hudLessAfterEvaluate.store(settings.hudLessAfterEvaluate, std::memory_order_release);
         submitFromPresent.store(settings.submitFromPresent, std::memory_order_release);
@@ -2296,8 +2482,8 @@ namespace DlssG
                 ? "slDLSSGSetOptions will be called with mode = eOn once the first valid frame arrives."
                 : "The data pipeline runs (slSetTagForFrame + slSetConstants every frame) but frame generation "
                   "stays OFF - this is the verification mode."));
-        LogDlssg("Requires: DLSS active in the game menu (otherwise there is no NGX call at all) and a Streamline");
-        LogDlssg("  proxy swapchain (RedirectGraphicsInit = true).");
+        LogDlssg("Requires: DLSS active in the game menu (otherwise there is no NGX call at all). The graphics");
+        LogDlssg("  redirection and the Streamline proxy swapchain are brought up automatically with [DLSSG] Enable.");
 
         LogDlssg(own
             ? "[DLSSG] FrameTokenMode = own: slGetNewFrameToken is called with OUR monotonic counter. The DLSS-G "
@@ -2359,6 +2545,18 @@ namespace DlssG
                   "on the first frame."
                 : "No slReflexSetOptions / slReflexSleep / slPCLSetMarker call is made at all. DLSS-G may then report "
                   "eFailReflexNotDetectedAtRuntime."));
+        LogDlssg(std::format("[DLSSG] ReflexBoost = {}, ReflexFpsLimit = {}. Boost = eLowLatencyWithBoost instead of "
+                             "eLowLatency; the FPS limit caps the RENDERED rate via ReflexOptions::frameLimitUs "
+                             "(0 = off) and works independent of the Reflex mode. Both are runtime-tunable from the "
+                             "overlay.", settings.reflexBoost ? "true" : "false", settings.reflexFpsLimit));
+        LogDlssg(std::format("[DLSSG] FramesToGenerate = {} ({}x requested). The applied value is clamped to the "
+                             "numFramesToGenerateMax the driver reports (unknown until the first slDLSSGGetState; "
+                             "1, i.e. 2x, until then). FullscreenMenuDetection = {}, ShowOnlyInterpolatedFrame = {}, "
+                             "RetainResourcesWhenOff = {}.",
+            settings.framesToGenerate, settings.framesToGenerate + 1,
+            settings.fullscreenMenuDetection ? "true" : "false",
+            settings.showOnlyInterpolatedFrame ? "true" : "false",
+            settings.retainResourcesWhenOff ? "true" : "false"));
 
         LogDlssg(std::format("[DLSSG] TagHudLess = {}. Streamline registers FOUR required tags for kFeatureDLSS_G "
                              "(Depth, MotionVectors, HUDLessColor, UIColorAndAlpha); only the first two were ever "
@@ -2517,6 +2715,20 @@ namespace DlssG
             ? DescribeDlssgStatus(static_cast<sl::DLSSGStatus>(snap.statusBits))
             : std::string("slDLSSGGetState has not answered yet");
 
+        status.reflexOn             = reflexRequested.load(std::memory_order_relaxed);
+        status.reflexBoost          = reflexBoostRequested.load(std::memory_order_relaxed);
+        const uint32_t limitUs      = reflexFrameLimitUs.load(std::memory_order_relaxed);
+        status.reflexFpsLimit       = limitUs == 0 ? 0 : static_cast<int>(1000000u / limitUs);
+        status.framesToGenerate     = framesToGenerateRequested.load(std::memory_order_relaxed);
+        status.generateMax          = snap.everQueried ? snap.generateMax : 0;
+        status.dynamicMfgSupported  = snap.dynamicMfg;
+        status.menuDetection        = menuDetectionRequested.load(std::memory_order_relaxed);
+        status.showOnlyInterpolated = showOnlyInterpolatedRequested.load(std::memory_order_relaxed);
+        status.skipReset            = skipResetRequested.load(std::memory_order_relaxed);
+        status.uiRecomposition      = uiRecompositionRequested.load(std::memory_order_relaxed);
+        status.mvDilated            = mvDilatedMode.load(std::memory_order_relaxed);
+        status.mvJittered           = mvJitteredRequested.load(std::memory_order_relaxed);
+
         return status;
     }
 
@@ -2534,5 +2746,109 @@ namespace DlssG
         // last applied, and sends eOn or eOff there - on the thread that owns that call.
         LogDlssg(std::format("the overlay switched frame generation {}. The next NGX evaluate call applies it.",
             enabled ? "ON" : "OFF"));
+    }
+
+    // The remaining overlay knobs. Same contract as SetFrameGeneration: only an atomic is
+    // written here, and the per-frame path notices the change and makes the Streamline call
+    // on the thread that owns it (ApplyReflexOptions / ApplyOptions).
+
+    void SetReflex(bool enabled) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        const bool previous = reflexRequested.exchange(enabled, std::memory_order_relaxed);
+        if (previous == enabled) return;
+        LogDlssg(std::format("the overlay switched Reflex {}. The next frame {}.",
+            enabled ? "ON" : "OFF",
+            enabled ? "applies eLowLatency (or boost) and resumes slReflexSleep + the PCL markers"
+                    : "sends slReflexSetOptions(eOff) and stops slReflexSleep + the PCL markers. NOTE: "
+                      "DLSS-G requires Reflex; with frame generation on it will report "
+                      "eFailReflexNotDetectedAtRuntime and stop interpolating"));
+    }
+
+    void SetReflexBoost(bool enabled) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        const bool previous = reflexBoostRequested.exchange(enabled, std::memory_order_relaxed);
+        if (previous == enabled) return;
+        LogDlssg(std::format("the overlay switched Reflex boost {}.", enabled ? "ON" : "OFF"));
+    }
+
+    void SetReflexFpsLimit(int fps) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        const uint32_t limitUs = fps > 0 ? 1000000u / static_cast<uint32_t>(std::clamp(fps, 1, 500)) : 0u;
+        const uint32_t previous = reflexFrameLimitUs.exchange(limitUs, std::memory_order_relaxed);
+        if (previous == limitUs) return;
+        LogDlssg(limitUs == 0
+            ? std::string("the overlay removed the Reflex FPS limit.")
+            : std::format("the overlay set the Reflex FPS limit to {} fps ({} us) - this caps the RENDERED rate; "
+                          "with 2x frame generation the presented rate is twice this.", fps, limitUs));
+    }
+
+    void SetFramesToGenerate(int frames) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        const uint32_t wanted = static_cast<uint32_t>(std::clamp(frames, 1, 5));
+        const uint32_t previous = framesToGenerateRequested.exchange(wanted, std::memory_order_relaxed);
+        if (previous == wanted) return;
+        LogDlssg(std::format("the overlay set FramesToGenerate to {} ({}x). Applied clamped to the driver's "
+                             "numFramesToGenerateMax ({}) on the next options call.",
+            wanted, wanted + 1, generateMaxSeen.load(std::memory_order_relaxed)));
+    }
+
+    void SetFullscreenMenuDetection(bool enabled) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        const bool previous = menuDetectionRequested.exchange(enabled, std::memory_order_relaxed);
+        if (previous == enabled) return;
+        LogDlssg(std::format("the overlay switched eEnableFullscreenMenuDetection {}.", enabled ? "ON" : "OFF"));
+    }
+
+    void SetShowOnlyInterpolatedFrame(bool enabled) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        const bool previous = showOnlyInterpolatedRequested.exchange(enabled, std::memory_order_relaxed);
+        if (previous == enabled) return;
+        LogDlssg(std::format("the overlay switched eShowOnlyInterpolatedFrame {} - every presented frame is {} a "
+                             "generated one.", enabled ? "ON" : "OFF", enabled ? "now" : "no longer"));
+    }
+
+    void SetSkipReset(bool enabled) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        const bool previous = skipResetRequested.exchange(enabled, std::memory_order_relaxed);
+        if (previous == enabled) return;
+        LogDlssg(std::format("the overlay switched SkipReset {} - the game's NGX reset flag is {} forwarded to "
+                             "the common constants.", enabled ? "ON" : "OFF", enabled ? "NO LONGER" : "again"));
+    }
+
+    void SetUiRecomposition(bool enabled) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        const bool previous = uiRecompositionRequested.exchange(enabled, std::memory_order_relaxed);
+        if (previous == enabled) return;
+        LogDlssg(std::format("the overlay switched enableUserInterfaceRecomposition {}. Applied with the next "
+                             "options call; DLSS-G {} to reconstruct the UI region itself (our UIColorAndAlpha "
+                             "tag is a null resource).", enabled ? "ON" : "OFF",
+            enabled ? "is asked" : "is no longer asked"));
+    }
+
+    void SetMotionVectorsDilated(int mode) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        const int wanted = std::clamp(mode, -1, 1);
+        const int previous = mvDilatedMode.exchange(wanted, std::memory_order_relaxed);
+        if (previous == wanted) return;
+        LogDlssg(std::format("the overlay set motionVectorsDilated to {} - applied with the next frame's constants.",
+            wanted < 0 ? "AUTO (from the MV resolution)" : wanted == 1 ? "forced ON" : "forced OFF"));
+    }
+
+    void SetMotionVectorsJittered(bool enabled) noexcept
+    {
+        if (!armed.load(std::memory_order_relaxed)) return;
+        const bool previous = mvJitteredRequested.exchange(enabled, std::memory_order_relaxed);
+        if (previous == enabled) return;
+        LogDlssg(std::format("the overlay switched motionVectorsJittered {} - the MVs are {} declared to carry "
+                             "the TAA jitter.", enabled ? "ON" : "OFF", enabled ? "now" : "no longer"));
     }
 }

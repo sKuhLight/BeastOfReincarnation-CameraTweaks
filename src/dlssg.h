@@ -122,6 +122,60 @@ namespace DlssG
         // DLSSGFlags::eRequestVRAMEstimate. Neither working reference sets any flag, and the
         // estimate only feeds a display value. Off by default since Addendum 20.
         bool requestVramEstimate = false;
+
+        // [DLSSG] FramesToGenerate. Generated frames between two rendered ones: 1 = 2x,
+        // 2 = 3x, ... 5 = 6x. sl_dlss_g.h forbids exceeding DLSSGState::
+        // numFramesToGenerateMax, so the per-frame path clamps this against the value the
+        // driver reports (on this machine the NGX identity answers 1, i.e. 2x only -
+        // Addendum 21; [DLSSG] SlApplicationId exists to test whether the reference's
+        // identity unlocks more).
+        int framesToGenerate = 1;
+
+        // [DLSSG] FullscreenMenuDetection -> DLSSGFlags::eEnableFullscreenMenuDetection.
+        // DLSS-G then pauses interpolation while it detects a full-screen menu, which is
+        // where interpolation artefacts are most visible. Neither reference sets it; off
+        // by default and toggleable from the overlay.
+        bool fullscreenMenuDetection = false;
+
+        // [DLSSG] ShowOnlyInterpolatedFrame -> the debug flag of the same name. Every
+        // presented frame is then a generated one, which makes interpolation artefacts
+        // (ghosting) directly visible instead of flashing by at half rate.
+        bool showOnlyInterpolatedFrame = false;
+
+        // [DLSSG] RetainResourcesWhenOff -> DLSSGFlags::eRetainResourcesWhenOff on the
+        // eOff sent when frame generation is toggled off during play. Streamline then
+        // keeps its working set allocated, so toggling FG back on is cheap.
+        bool retainResourcesWhenOff = false;
+
+        // [DLSSG] ReflexBoost. eLowLatencyWithBoost instead of eLowLatency: the driver
+        // holds GPU clocks up when the GPU is not the bottleneck - a bit less latency for
+        // more power and heat.
+        bool reflexBoost = false;
+
+        // [DLSSG] ReflexFpsLimit -> ReflexOptions::frameLimitUs (0 = off). Limits the
+        // RENDERED rate; with 2x frame generation the presented rate is twice this.
+        // sl_reflex.h documents the limiter as independent of the Reflex mode.
+        int reflexFpsLimit = 0;
+
+        // [DLSSG] SkipReset. Forces Constants::reset to eFalse even when the game's NGX
+        // reset flag fires. DLSS-G restarts interpolation on every reset; a game that
+        // raises the flag too eagerly turns that into stutter around camera cuts.
+        bool skipReset = false;
+
+        // [DLSSG] UIRecomposition -> DLSSGOptions::enableUserInterfaceRecomposition
+        // (struct version 4). We tag UIColorAndAlpha with a null resource, so this asks
+        // DLSS-G to reconstruct the UI region itself instead of interpolating straight
+        // through it. Experimental: OptiScaler never sets the field.
+        bool uiRecomposition = false;
+
+        // [DLSSG] MotionVectorsDilated. "auto" (default) derives the flag per frame from
+        // the MV resolution the way it always was; "on"/"off" force it. A/B switch
+        // against disocclusion ghosting at distant geometry during camera pans.
+        std::string motionVectorsDilated = "auto";
+
+        // [DLSSG] MotionVectorsJittered -> Constants::motionVectorsJittered. Whether the
+        // MVs are declared to carry the TAA jitter; was hard-coded false. A/B switch.
+        bool motionVectorsJittered = false;
     };
 
     // ngxLog     - "[BoR][NGX]"   : what we read out of the NGX parameters.
@@ -147,6 +201,20 @@ namespace DlssG
         uint32_t    framesPresentedPeak = 0;    // largest sample seen so far
         uint64_t    vramBytes = 0;              // estimatedVRAMUsageInBytes
         std::string statusText;                 // decoded DLSSGStatus bits, or "no failure bit"
+
+        // The runtime-tunable knobs, so the overlay can render its widgets from one call.
+        bool        reflexOn = false;           // [DLSSG] EnableReflex as it currently stands
+        bool        reflexBoost = false;
+        int         reflexFpsLimit = 0;         // 0 = off
+        uint32_t    framesToGenerate = 1;       // requested (1 = 2x), before the clamp
+        uint32_t    generateMax = 0;            // numFramesToGenerateMax, 0 = not reported yet
+        bool        dynamicMfgSupported = false;
+        bool        menuDetection = false;
+        bool        showOnlyInterpolated = false;
+        bool        skipReset = false;
+        bool        uiRecomposition = false;
+        int         mvDilated = -1;         // -1 auto, 0 forced off, 1 forced on
+        bool        mvJittered = false;
     };
     Status GetStatus();
 
@@ -154,6 +222,20 @@ namespace DlssG
     // the per-frame options path notices the changed mode and sends eOn or eOff. Does
     // nothing before Configure() has run.
     void SetFrameGeneration(bool enabled) noexcept;
+
+    // The remaining overlay knobs, same contract as SetFrameGeneration: they only flip an
+    // atomic, and the per-frame path (render/present thread) notices the change and makes
+    // the actual Streamline call there. Safe to call from the present thread.
+    void SetReflex(bool enabled) noexcept;                    // eOff goes out on disable
+    void SetReflexBoost(bool enabled) noexcept;
+    void SetReflexFpsLimit(int fps) noexcept;                 // 0 = off, clamped to [0, 500]
+    void SetFramesToGenerate(int frames) noexcept;            // 1 = 2x, clamped to [1, 5]
+    void SetFullscreenMenuDetection(bool enabled) noexcept;
+    void SetShowOnlyInterpolatedFrame(bool enabled) noexcept;
+    void SetSkipReset(bool enabled) noexcept;
+    void SetUiRecomposition(bool enabled) noexcept;
+    void SetMotionVectorsDilated(int mode) noexcept;          // -1 auto, 0 off, 1 on
+    void SetMotionVectorsJittered(bool enabled) noexcept;
 
     // Called from the D3D12CreateDevice wrapper the moment slSetD3DDevice has returned eOk,
     // i.e. on the game's own thread and BEFORE the game creates its swapchain. This is the
