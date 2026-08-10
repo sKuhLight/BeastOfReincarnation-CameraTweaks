@@ -864,6 +864,14 @@ namespace DlssUpgrade
         return qualityOverride.load(std::memory_order_relaxed);
     }
 
+    uint64_t FeaturesCreated() noexcept
+    {
+        // Deliberately not gated on `armed`: OnCreateFeature is the only writer and it already
+        // is, so an unarmed run reads a counter that can only be 0 - which is the answer the
+        // gate in camera.cpp wants anyway.
+        return featuresCreated.load(std::memory_order_relaxed);
+    }
+
     void SetPreset(int preset) noexcept
     {
         if (preset < 0 || preset > NVSDK_NGX_DLSS_Hint_Render_Preset_O) return;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -202,6 +203,20 @@ namespace DlssUpgrade
     // GetStatus does. The game thread polls this every tick to notice a change, so it has to
     // be a single relaxed load and nothing else.
     int GetQualityOverride() noexcept;
+
+    // How many DLSS features the GAME has built since the process started - Status'
+    // featuresCreated on its own, again without the locks and the resident-module refresh.
+    //
+    // The game thread polls this every tick as a GATE, which is why it is worth its own
+    // single-relaxed-load entry point. A/B MEASURED ON THIS BUILD: with [Upscaler] QualityMode
+    // set, camera.cpp wrote r.ScreenPercentage and fired the r.NGX.DLSS.Preset rebuild nudge on
+    // the first UWorld - still in the main menu, with this counter at 0, i.e. before the game's
+    // own DLSS plugin had ever created a feature - and the plugin then never created one at
+    // all: no "DLSS feature created" line for the rest of the session unless the user changed
+    // the quality mode by hand, hence no NGX evaluates and no frame generation. With
+    // QualityMode=Off, frame generation attached by itself on the same build. So every
+    // engine-side override in camera.cpp waits for this to answer non-zero. Any thread.
+    uint64_t FeaturesCreated() noexcept;
 
     // ---- engine bridge ----------------------------------------------------------------
     //

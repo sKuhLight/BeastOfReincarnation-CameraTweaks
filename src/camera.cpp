@@ -3475,6 +3475,73 @@ namespace Camera
             }
         }
 
+        // ---- the gate: do not touch the DLSS plugin before its first feature exists --------
+        //
+        // A/B MEASURED ON THIS BUILD, and the reason every engine-side write below waits.
+        // With [Upscaler] QualityMode set, the game thread wrote r.ScreenPercentage and fired
+        // the r.NGX.DLSS.Preset rebuild nudge on the FIRST UWorld - still in the main menu,
+        // with zero DLSS features created, i.e. BEFORE the game's own DLSS plugin had ever
+        // built one. The plugin then never built one at all: the session log carried no "DLSS
+        // feature created" line until the user changed the quality mode by hand in the graphics
+        // menu, so there were no NGX evaluates and frame generation could never attach. With
+        // QualityMode=Off, frame generation attached by itself - same build, same run. The
+        // overrides are therefore held back until the GAME has created at least one feature;
+        // after that the very same writes are harmless, because a plugin that has built a
+        // feature rebuilds one instead of refusing to start.
+        //
+        // What is deliberately NOT gated: the read-only r.NGX.* survey above writes nothing,
+        // and dlssg.cpp's RequestFeatureRebuild needs its verdict to be able to answer "no
+        // bridge on this build" instead of waiting forever. Everything outside this function -
+        // r.Tonemapper.Sharpen, the [Engine] CVars, RestoreDLSS - touches nothing the DLSS
+        // plugin reads while it initialises.
+        //
+        // Nothing else has to be reset for the catch-up, and both halves were checked:
+        //   * UpdateScreenPercentage's change detection compares against
+        //     ScreenPercentageQuality, which is only ever written INSIDE that function, so it
+        //     still holds its -2 "nothing applied yet, ever" sentinel when the gate opens - the
+        //     first ungated tick sees a change and applies percentage plus nudge. Its one-shot
+        //     600 ms probe starts with that first write too, which is the point: before the
+        //     gate it measured into the void ("0 features, render 0x0 -> 0x0").
+        //   * a pending rebuild request is NOT consumed while the gate is shut - the flag stays
+        //     raised and is honoured on the first tick after it opens. That matters for
+        //     dlssg.cpp's FG kick, whose one request per session must not be thrown away
+        //     silently (in practice it cannot even fire this early, because it needs an
+        //     accepted eOn and a present sample first).
+        //
+        // Latched: the counter only ever grows, and the transition is worth exactly one line.
+        bool DlssFeatureGateOpen = false;
+        bool DlssFeatureGateDeferLogged = false;
+
+        bool GameHasBuiltDlssFeature()
+        {
+            if (DlssFeatureGateOpen)
+                return true;
+
+            if (DlssUpgrade::FeaturesCreated() == 0) {
+                // One line, and only where something is actually being held back: an untouched
+                // QualityMode defers nothing a reader could be waiting for.
+                if (!DlssFeatureGateDeferLogged && DlssUpgrade::GetQualityOverride() >= 0) {
+                    DlssFeatureGateDeferLogged = true;
+                    LOG_INFO("Upscaler: QualityMode is set, but the game has not created a DLSS feature yet - "
+                             "r.ScreenPercentage and the rebuild nudge wait for it. Driving them first was measured to "
+                             "stop the game's DLSS plugin from creating its feature at all, which also keeps frame "
+                             "generation from attaching; they follow a few seconds into the world. A session that never "
+                             "runs DLSS (FSR or TSR selected in the graphics menu) never creates one, and then the "
+                             "override stays inert for that session - it is a DLSS quality mode.");
+                }
+                return false;
+            }
+
+            DlssFeatureGateOpen = true;
+
+            const int quality = DlssUpgrade::GetQualityOverride();
+            if (quality >= 0)
+                LOG_INFO("Upscaler: the game built its first DLSS feature - the deferred [Upscaler] overrides apply now "
+                         "(QualityMode {}, so r.ScreenPercentage goes to {:g} and a rebuild follows).",
+                         DlssUpgrade::QualityName(quality), DlssUpgrade::QualityScreenPercentage(quality));
+            return true;
+        }
+
         void UpdateDlssFeatureRebuild()
         {
             if (!DlssUpgrade::Armed())
@@ -3486,6 +3553,12 @@ namespace Camera
 
             if (!NgxSurveyDone)
                 SurveyNgxConsoleVariables();
+
+            // Everything past this point writes to the engine, and none of it may happen before
+            // the game's own DLSS plugin has built its first feature - see the gate above. A
+            // pending rebuild request is left raised on purpose while this returns.
+            if (!GameHasBuiltDlssFeature())
+                return;
 
             const ULONGLONG now = GetTickCount64();
 
@@ -3637,10 +3710,12 @@ namespace Camera
         // the upscaler under a player who deliberately chose FSR or TSR.
         //
         // Interaction with the rest of [Upscaler]: nothing here touches the render
-        // resolution. If QualityMode is set, the r.ScreenPercentage driver above takes over
-        // from the next tick and overrides whatever screen percentage the mode restored here
-        // implies; if it is "Off", the restored mode's own percentage stands. RenderPreset and
-        // UpgradeDLSS act on the DLSS feature when it is created, which is exactly what
+        // resolution. If QualityMode is set, the r.ScreenPercentage driver above takes over as
+        // soon as the restored DLSS has built its first feature - which is what the gate in
+        // UpdateDlssFeatureRebuild waits for - and overrides whatever screen percentage the mode
+        // restored here implies; if it is "Off", the restored mode's own percentage stands.
+        // RenderPreset and UpgradeDLSS act on the DLSS feature when it is created, which is
+        // exactly what
         // switching DLSS back on causes - so both apply to the restored DLSS without help.
 
         // How long the first world is left alone before the check runs. The game applies its
@@ -4996,10 +5071,14 @@ namespace Camera
         SyncOverlayRequests();
         UpdateTonemapperSharpen();
         UpdateDlssFeatureRebuild();
-        // After UpdateDlssFeatureRebuild on purpose: the NGX survey and the first
-        // r.ScreenPercentage write happen in there, and a DLSS that is switched back on
-        // afterwards is built once, at the resolution the quality override already wants,
-        // instead of being built and then rebuilt.
+        // After UpdateDlssFeatureRebuild on purpose: the r.NGX.* survey happens in there, and
+        // it is read-only, so RestoreDLSS runs with the engine bridge's verdict already known.
+        // The first r.ScreenPercentage write no longer precedes the restore - it waits for the
+        // game's first DLSS feature (see the gate in UpdateDlssFeatureRebuild), which on a
+        // 1.0.7 boot is the one this restore causes. So the feature is built once at the game's
+        // own resolution and rebuilt at the override's; that extra rebuild is the price of not
+        // writing to the plugin before it has initialised, which was measured to stop it from
+        // creating a feature at all.
         UpdateDlssRestore();
         UpdateEngineCVars();
         UpdateVehicleInteriorState();
