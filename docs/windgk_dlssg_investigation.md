@@ -1779,6 +1779,27 @@ selbst läuft im UP-Override nicht**, presented = rendered, FG säuft still ab (
 bleibt 0x0 — konsistent mit dem No-Interpolating-Bit-Befund aus 20.3). Eigenes
 Arbeitspaket für das Upscaler-Modul, kein FG-Problem.
 
+### 23.4a Feldergebnisse M2/M3 (Läufe 16:08 und 16:12, beide Balanced, Limit 0, FG an)
+
+**M3 / `SlApplicationId = 0x0F71CA1E`: WIDERLEGT.** Die Id kam nachweislich an —
+Preferences-Log zeigt `applicationId = 259115550 (0x0F71CA1E)` ohne Engine-Identität,
+und die NGX-Identität wechselte von `app 86AA7B4` auf `app 1144D1D` — der Treiber
+antwortet trotzdem „Multi-frame not supported, max generated frames 1", Chain bleibt
+bei `buffers 2 (requested 3)`. Die slInit-applicationId ist also NICHT der Schlüssel,
+über den die Referenz ihre 5/6 bekam (deren NGX-Identität `2A2D8352` entsteht auch
+nicht 1:1 aus ihrer slInit-Id `0x0F71CA1E`). Kandidat 2 ist über diesen Hebel
+geschlossen; angesichts des gesunden GPU-Bound-Zustands bei Limit 0 nicht weiter
+verfolgenswert. (Logs: docs/logs/M2.diag.log — Achtung, Dateiname vertauscht: „M2"
+ist der SlApplicationId-Lauf, „M3" der TagHudLess-Lauf.)
+
+**M2 / `TagHudLess = false`: Der HUDLess-Pfad kostet ~1,4–2,3 ms Present-Block pro
+Frame, aber kaum Netto-FPS.** present-Bucket p50 fällt von 1,51–1,60 ms (HUDLess an,
+16:08-Lauf) auf 0,09–0,10 ms (aus, 16:12-Lauf); die gerenderte Rate steigt nur von
+~52,2 auf ~52–56 (präsentiert ~104 → ~104–111), weil im GPU-Bound der frei gewordene
+Client-Slack vom Reflex-JIT-Sleep aufgefangen wird (post/sleep steigt 4,2–6,9 →
+8,4–9,7 ms). Empfehlung: `TagHudLess = true` bleibt Default (HUD-Qualität bei der
+Interpolation); der Schalter ist als dokumentierter Perf-Trade-off (~2–6 %) erledigt.
+
 ### 23.4 Neubewertung der Rangliste aus 22.3
 
 1. ~~Kandidat 4 (Reflex-Limiter)~~ → **BESTÄTIGTE URSACHE** des Ursprungssymptoms.
