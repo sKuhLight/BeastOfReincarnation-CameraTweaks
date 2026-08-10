@@ -78,6 +78,10 @@ namespace SwapChainFix
         // The windowed state gates the present flag - DXGI rejects tearing in exclusive
         // fullscreen - and is re-checked periodically because SetFullscreenState is not
         // hooked and the game could toggle it during play.
+        // One-shot latch for the [DLSSG] SlSetFeatureLoaded refusal line: a factory that keeps
+        // creating swapchains must not fill the log with the same unavailability.
+        std::atomic<bool>     FeatureLoadedUnavailableLogged{ false };
+
         std::atomic<bool>     TearingFlagAdded{ false };
         std::atomic<bool>     SwapChainWindowed{ true };
         std::atomic<unsigned> PresentsSinceFullscreenCheck{ 0 };
@@ -278,12 +282,33 @@ namespace SwapChainFix
             reinterpret_cast<IDXGISwapChain3*>(self)->GetCurrentBackBufferIndex();
         }
 
+        // The four [FG-time] stamps of one present (DlssG::NotePresentTiming). Raw QPC ticks:
+        // the conversion needs the frequency, and that belongs on the side that aggregates.
+        // Two instructions per call, no allocation, nothing to fail - and called only for a real
+        // present with the switch on: an occlusion probe never reaches the composition either,
+        // and [DLSSG] PresentTimingLog = false must not cost even these four reads.
+        int64_t PresentTimestamp() noexcept
+        {
+            LARGE_INTEGER value{};
+            QueryPerformanceCounter(&value);
+            return value.QuadPart;
+        }
+
         HRESULT STDMETHODCALLTYPE Present_Detour(IDXGISwapChain* self, UINT syncInterval, UINT flags)
         {
+            const bool realPresent = (flags & DXGI_PRESENT_TEST) == 0;
+
+            // [DLSSG] PresentTimingLog = false has to mean "this costs nothing", so the switch
+            // is asked ONCE per present (one relaxed load) and the four stamps below are not
+            // taken at all when it is off.
+            const bool timing = realPresent && DlssG::PresentTimingActive();
+
+            // t0. Ahead of everything, including GetCurrentBackBufferIndex - that call is one
+            // of the costs "submit" is supposed to account for.
+            const int64_t timeEnter = timing ? PresentTimestamp() : 0;
+
             TouchBackBufferIndex(self);
             PresentCount.fetch_add(1, std::memory_order_relaxed);
-
-            const bool realPresent = (flags & DXGI_PRESENT_TEST) == 0;
 
             // Before the forward, never after: this is the last moment at which a tag or a
             // constant can still reach the frame that is about to be presented. Occlusion
@@ -303,7 +328,14 @@ namespace SwapChainFix
 
             // ePresentEnd + slReflexSleep belong AFTER the original call ([DLSSG]
             // PresentMarkers, Addendum 20). No-op when OnPresent stashed no token.
+            //
+            // t1/t2 bracket exactly this one call, which is not a plain Present: the forward
+            // goes into Streamline's proxy swapchain, i.e. into the whole DLSS-G composition
+            // and sl.reflex's pacing.
+            const int64_t timeBeforeForward = timing ? PresentTimestamp() : 0;
             const HRESULT hr = SwapChain.present.original<PresentFn>()(self, syncInterval, flags);
+            const int64_t timeAfterForward  = timing ? PresentTimestamp() : 0;
+
             if (realPresent)
                 DlssG::OnPresentCompleted();
 
@@ -316,16 +348,28 @@ namespace SwapChainFix
             // previous camera is exactly the kind of error DLSS-G turns into ghosting.
             if (realPresent)
                 ViewState::BeginFrame();
+
+            // t3, and the last thing this detour does: the gap to the NEXT present's t0 is then
+            // exactly the time the game had the thread for, minus what the aggregator itself
+            // spends (it takes its own stamp on the way out).
+            if (timing)
+                DlssG::NotePresentTiming(timeEnter, timeBeforeForward, timeAfterForward,
+                                         PresentTimestamp());
             return hr;
         }
 
         HRESULT STDMETHODCALLTYPE Present1_Detour(IDXGISwapChain1* self, UINT syncInterval, UINT flags,
                                                   const DXGI_PRESENT_PARAMETERS* parameters)
         {
+            const bool realPresent = (flags & DXGI_PRESENT_TEST) == 0;
+
+            // The same four [FG-time] stamps as Present_Detour, behind the same single gate -
+            // see the comments there.
+            const bool    timing    = realPresent && DlssG::PresentTimingActive();
+            const int64_t timeEnter = timing ? PresentTimestamp() : 0;
+
             TouchBackBufferIndex(self);
             PresentCount.fetch_add(1, std::memory_order_relaxed);
-
-            const bool realPresent = (flags & DXGI_PRESENT_TEST) == 0;
 
             // Same PRESENT_TEST bypass as Present_Detour - see the comment there.
             if (realPresent)
@@ -337,13 +381,20 @@ namespace SwapChainFix
                                 syncInterval, flags));
             }
 
+            const int64_t timeBeforeForward = timing ? PresentTimestamp() : 0;
             const HRESULT hr = SwapChain.present1.original<Present1Fn>()(self, syncInterval, flags, parameters);
+            const int64_t timeAfterForward  = timing ? PresentTimestamp() : 0;
+
             if (realPresent)
                 DlssG::OnPresentCompleted();
 
             // Same frame boundary as in Present_Detour - see the comment there.
             if (realPresent)
                 ViewState::BeginFrame();
+
+            if (timing)
+                DlssG::NotePresentTiming(timeEnter, timeBeforeForward, timeAfterForward,
+                                         PresentTimestamp());
             return hr;
         }
 
@@ -550,6 +601,39 @@ namespace SwapChainFix
             DlssG::OnStreamlineDeviceSet();
         }
 
+        // [DLSSG] SlSetFeatureLoaded, from both creation detours, immediately before the
+        // creation is forwarded. This is the placement OptiScaler's DLSS-G backend uses
+        // (DLSSG_Dx12.cpp:210), and the reason it can matter here is the same one the early
+        // slDLSSGSetOptions was built for: Streamline decides what to build INTO the chain
+        // while it creates it, and "is this feature loaded?" is part of that decision.
+        //
+        // Both conditions sl_core_api.h attaches to the call hold at this point: a device
+        // exists (EnsureStreamlineDevice has just run) and no other DXGI/D3D call is in flight
+        // - we are inside the game's own creation call, on its thread, before the forward.
+        //
+        // Fail-closed: an unresolved export or an uninitialised SDK produces ONE log line and
+        // no call, and the creation continues untouched.
+        void MaybeSetDlssgFeatureLoaded(const char* origin)
+        {
+            if (!Config.setDlssgFeatureLoaded)
+                return;
+
+            int code = 0;
+            const char* name = "";
+            if (!Streamline::SetDlssgFeatureLoaded(true, code, name)) {
+                if (!FeatureLoadedUnavailableLogged.exchange(true, std::memory_order_relaxed)) {
+                    Log(std::format("{}: slSetFeatureLoaded(kFeatureDLSS_G, true) was NOT called - Streamline is not "
+                                    "initialised or sl.interposer.dll does not export it. The swapchain is created "
+                                    "exactly as it would be with [DLSSG] SlSetFeatureLoaded = false. Logged once.",
+                        origin));
+                }
+                return;
+            }
+
+            Log(std::format("{}: slSetFeatureLoaded(kFeatureDLSS_G, true) = {} ({}) - sent before the creation is "
+                            "forwarded ([DLSSG] SlSetFeatureLoaded).", origin, code, name));
+        }
+
         //
         // -------------------------------------------------------------- factory detours
         //
@@ -577,6 +661,7 @@ namespace SwapChainFix
             }
 
             EnsureStreamlineDevice(device);
+            MaybeSetDlssgFeatureLoaded("CreateSwapChain");
 
             const HRESULT hr = Factory.createSwapChain.original<CreateSwapChainFn>()(
                 self, device, forwarded, swapchain);
@@ -619,6 +704,7 @@ namespace SwapChainFix
             }
 
             EnsureStreamlineDevice(device);
+            MaybeSetDlssgFeatureLoaded("CreateSwapChainForHwnd");
 
             const HRESULT hr = Factory.createSwapChainForHwnd.original<CreateSwapChainForHwndFn>()(
                 self, device, hwnd, forwarded, fullscreenDesc, restrictToOutput, swapchain);
@@ -653,6 +739,11 @@ namespace SwapChainFix
                         settings.forceVsync < 0 ? std::string("game decides")
                                                 : std::string(settings.forceVsync == 1 ? "on" : "off"),
                         settings.allowTearing ? "true" : "false"));
+
+        if (settings.setDlssgFeatureLoaded)
+            Log("[DLSSG] SlSetFeatureLoaded = true: slSetFeatureLoaded(kFeatureDLSS_G, true) goes out immediately "
+                "before every swapchain creation is forwarded, the way OptiScaler's DLSS-G backend does it. An "
+                "unresolved export degrades to one log line and no call.");
     }
 
     bool Armed()

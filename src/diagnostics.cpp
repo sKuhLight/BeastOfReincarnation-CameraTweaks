@@ -2464,6 +2464,8 @@ namespace Diagnostics
                 slTuning.stripOtaFlags     = Config::DlssgSlNoOta;
                 slTuning.manualHookingFlag = Config::DlssgSlManualHooking;
                 slTuning.loadDlssFeature   = Config::DlssgSlLoadDlssFeature;
+                slTuning.logLevel          = Config::DlssgSlLogLevel.Get();
+                slTuning.applicationId     = Config::DlssgSlApplicationId.Get();
                 Streamline::SetInitTuning(slTuning);
             }
 
@@ -2512,6 +2514,8 @@ namespace Diagnostics
                 dlssgSettings.uiRecomposition       = Config::DlssgUiRecomposition;
                 dlssgSettings.motionVectorsDilated  = Config::DlssgMotionVectorsDilated.Get();
                 dlssgSettings.motionVectorsJittered = Config::DlssgMotionVectorsJittered;
+                dlssgSettings.nullTags              = Config::DlssgNullTags;
+                dlssgSettings.renderSubmitMarkers   = Config::DlssgRenderSubmitMarkers;
 
                 DlssG::Configure(
                     [](std::string_view message) { Emit(TagNgx, message); },
@@ -2527,6 +2531,7 @@ namespace Diagnostics
                 swapChainSettings.callBackBufferIndex = Config::DlssgCallBackBufferIndex;
                 swapChainSettings.forceVsync          = Config::DlssgForceVsync;
                 swapChainSettings.allowTearing        = Config::DlssgAllowTearing;
+                swapChainSettings.setDlssgFeatureLoaded = Config::DlssgSlSetFeatureLoaded;
 
                 SwapChainFix::Configure(
                     [](std::string_view message) { Emit(TagSwapChain, message); },

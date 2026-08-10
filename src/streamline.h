@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <string>
 #include <string_view>
 
 // P2b/P2c of the DLSS-G runtime port (docs/windgk_dlssg_investigation.md).
@@ -54,6 +55,19 @@ namespace Streamline
         // Keep kFeatureDLSS in featuresToLoad. The game's upscaler runs through its own
         // NGX, not through SL; neither reference loads sl.dlss. Off by default.
         bool loadDlssFeature = false;
+
+        // [DLSSG] SlLogLevel -> sl::Preferences::logLevel. "off" | "info" | "verbose",
+        // case-insensitive; anything else falls back to verbose with a log line. Verbose is
+        // what every session so far ran with and stays the default: the swapchain-buffer
+        // verdict, the DLSS-G capability answers and the Reflex complaints are all only
+        // visible at that level. "off" exists because SL's own log callback is a per-frame
+        // cost of its own - it formats and hands over strings from inside the present path.
+        std::string logLevel = "verbose";
+
+        // [DLSSG] SlApplicationId -> sl::Preferences::applicationId, parsed with strtoul
+        // (base 0, so decimal and 0x-hex both work). "0" (the default) keeps the engine
+        // identity; anything else replaces it - see the note in BuildPreferences.
+        std::string applicationId = "0";
     };
     void SetInitTuning(const InitTuning& tuning);
 
@@ -120,6 +134,20 @@ namespace Streamline
     // Returns false when SL is not initialised or does not export slUpgradeInterface, in
     // which case resultCode/resultName are untouched and *object is unchanged.
     bool UpgradeInterface(void** object, int& resultCode, const char*& resultName);
+
+    // slSetFeatureLoaded(kFeatureDLSS_G, loaded). [DLSSG] SlSetFeatureLoaded calls this from
+    // the swapchain creation detours, immediately before the creation is forwarded - the
+    // placement OptiScaler's DLSS-G backend uses (DLSSG_Dx12.cpp:210), on the theory that a
+    // feature explicitly marked loaded at that moment is what makes Streamline build its
+    // frame-generation buffers into the chain.
+    //
+    // sl_core_api.h attaches two conditions to this entry point and both hold here: a D3D
+    // device must exist (the caller has just handed one over) and no other DXGI/D3D call may
+    // run in parallel (we are inside the game's own creation call, on its thread).
+    //
+    // Returns false when SL is not initialised or does not export the function, in which case
+    // resultCode/resultName are untouched and nothing was called.
+    bool SetDlssgFeatureLoaded(bool loaded, int& resultCode, const char*& resultName);
 
     // The ID3D12Device that was handed to Streamline, or nullptr. Typed as void* for the
     // same reason as InterposerModule(); the following port steps need it.

@@ -181,6 +181,20 @@ namespace DlssG
         // [DLSSG] MotionVectorsJittered -> Constants::motionVectorsJittered. Whether the
         // MVs are declared to carry the TAA jitter; was hard-coded false. A/B switch.
         bool motionVectorsJittered = false;
+
+        // [DLSSG] NullTags. Whether the two buffers we do not have (kBufferTypeBackbuffer,
+        // kBufferTypeUIColorAndAlpha) are tagged with a null resource - the explicit "not
+        // provided" both of them are registered as REQUIRED for. true is what every session
+        // so far ran with; false drops them from the tag list entirely, as the A/B test of
+        // whether the two extra tags cost anything per frame. The self-disabling on a
+        // rejected tag list is unaffected either way.
+        bool nullTags = true;
+
+        // [DLSSG] RenderSubmitMarkers. The eRenderSubmitStart/End PCL pair around our own
+        // submission. What that pair describes is a RENDER submission, and on this port the
+        // thing it brackets is the present-path payload instead - so it is a candidate for
+        // an A/B run. slReflexSleep and the present markers are never affected by it.
+        bool renderSubmitMarkers = true;
     };
 
     // ngxLog     - "[BoR][NGX]"   : what we read out of the NGX parameters.
@@ -306,4 +320,28 @@ namespace DlssG
     // frame's single slReflexSleep follows here only when [DLSSG] ReflexFpsLimit is 0 - with
     // a limit the sleep blocks, and the frame already took it at its start. Never throws.
     void OnPresentCompleted() noexcept;
+
+    // [DLSSG] PresentTimingLog. Called from the Present detour with the four
+    // QueryPerformanceCounter stamps of ONE presented frame, as the very last thing the detour
+    // does (occlusion probes - DXGI_PRESENT_TEST - are not presents and must not report):
+    //
+    //   enter         - detour entry, before anything else happens
+    //   beforeForward - immediately before the original Present is called
+    //   afterForward  - immediately after it returned
+    //   done          - after OnPresentCompleted() and the frame boundary
+    //
+    // Raw QPC ticks, not microseconds: the conversion needs the frequency and belongs on this
+    // side. The function aggregates one second at a time on the calling thread and writes a
+    // single [FG-time] line per window; it makes no Streamline, D3D or engine call, takes no
+    // lock and allocates nothing per frame. With the switch off it returns on one relaxed
+    // load. Never throws - a failure switches the instrumentation off, nothing else.
+    void NotePresentTiming(int64_t enter, int64_t beforeForward, int64_t afterForward,
+                           int64_t done) noexcept;
+
+    // Whether [DLSSG] PresentTimingLog is currently on - one relaxed load of the same flag
+    // NotePresentTiming checks itself. It exists so the caller can skip the four
+    // QueryPerformanceCounter reads as well: the documentation promises that PresentTimingLog =
+    // false costs the present path nothing, and four QPC reads per present are not nothing.
+    // NotePresentTiming keeps its own check, so calling it unguarded stays correct. Never throws.
+    bool PresentTimingActive() noexcept;
 }

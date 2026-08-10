@@ -657,6 +657,12 @@ namespace DlssG
         std::atomic<uint32_t> hbEvalGapMaxMs{ 0 };
         std::atomic<uint64_t> hbLastEvaluateTick{ 0 };
 
+        // The [FG-time] window's evaluate count (see the present-timing section below).
+        // Declared up here because CountEvaluate is the only writer and it sits above that
+        // section; the flush consumes it with exchange(0) on the present thread, which is why
+        // this is an atomic and not the plain counter evaluatesInWindow next to it.
+        std::atomic<uint32_t> timingEvaluates{ 0 };
+
         // Called first thing in every EvaluateFeature, before any gate can skip the frame -
         // the whole point is to count what the renderer really does.
         void CountEvaluate()
@@ -664,6 +670,7 @@ namespace DlssG
             const auto now = SteadyClock::now();
 
             hbLastEvaluateTick.store(GetTickCount64(), std::memory_order_relaxed);
+            timingEvaluates.fetch_add(1, std::memory_order_relaxed);
 
             if (haveLastEvaluate) {
                 const double gapMs = std::chrono::duration<double, std::milli>(now - lastEvaluateTime).count();
@@ -1034,10 +1041,599 @@ namespace DlssG
             if (haveFrame) ++hbWithFrame;
         }
 
+        //
+        // ---------------------------------------------------------- present timing [FG-time]
+        //
+        // WHY the numbers cannot come from a frame-time overlay. The forward inside the
+        // Present detour goes into Streamline's proxy swapchain, i.e. it IS the whole DLSS-G
+        // composition plus sl.reflex's pacing. "The frame took 14 ms" therefore sums up at
+        // least four unrelated costs, and only the detour can separate them. The caller
+        // (swapchain.cpp, both Present detours) takes four QPC stamps per present:
+        //
+        //   t0 detour entry            -> t1 immediately before the forward = submit
+        //   t1                         -> t2 immediately after the forward  = present
+        //   t2                         -> t3 after BeginFrame               = post
+        //   t3 of the PREVIOUS present -> t0                                = gap
+        //
+        // gap is the only one of the four that is NOT ours: it is the time the game had the
+        // thread for. submit is our submission (tags, constants, options, markers) - on a
+        // present without a fresh evaluate that is the marker-only gap filler, so submit then
+        // contains the PCL markers and the frame token of that path instead. present is
+        // Streamline, post is the marker/sleep tail plus the camera frame boundary.
+        //
+        // gap is measured from the moment this aggregator RETURNS, not from t3: the flush
+        // writes its line through LogDlssg, i.e. under the diagnostics mutex and with an
+        // ofstream flush behind it, and that is our cost, not the game's. Taking the stamp at
+        // the very end of NoteTimingFrame keeps the flush - and everything else this section
+        // does per present - structurally out of the gap series instead of turning it into one
+        // multi-millisecond gap sample per second.
+        //
+        // The sub-series measure single Streamline calls at their own call sites, so a slow
+        // phase can be attributed instead of guessed at. They share this aggregator through
+        // RecordTimingSample. Each of them prints its OWN sample count (name[N]), because none
+        // of them is sampled once per present: Reflex off means no sleep, OptionsEveryFrame
+        // decides how often setopt goes out, and a second without a single evaluate has no
+        // tags or constants at all. Reading their percentiles against the line's n= would
+        // quietly mean the wrong thing.
+        //
+        // COST, because this sits in the per-present path of a frame-generation build: per
+        // present four QueryPerformanceCounter reads (in the caller), a few comparisons and
+        // one array store per series. No allocation, no lock, no engine and no D3D call. The
+        // expensive half - percentiles, GetThreadTimes, one NtQuerySystemInformation - runs in
+        // the flush, once per second.
+        //
+        // THREADING is not assumed, it is ENFORCED, because two of the writers really can be
+        // another thread: with [DLSSG] SubmitFromPresent = false the sleep and setopt scopes
+        // run on the NGX evaluate thread, and a second hooked swapchain would bring its own
+        // present thread. The aggregator is plain, non-atomic state, so it takes an owner: the
+        // thread of the FIRST timed present claims it, and from then on
+        //
+        //   - RecordTimingSample drops a sample from any other thread and counts it in
+        //     foreignSamples (the line grows a "| foreign N" field), instead of racing it into
+        //     the array,
+        //   - NoteTimingFrame returns immediately for any other thread and says so once, so
+        //     gap, thread busy and the present count keep describing ONE thread rather than
+        //     interleaving two - the state above is then only ever written by its owner.
+        //
+        // The check costs a GetCurrentThreadId per sample, which is a read out of the TEB - no
+        // syscall, no lock, cheaper than the QPC read the sample already paid for.
+        //
+        // HOW TO READ THAT: on this build every writer is the present thread, so nothing is
+        // dropped and no field appears. In a [DLSSG] SubmitFromPresent = false run the sleep and
+        // setopt series will read "-" and the line will carry "| foreign N" instead - those calls
+        // simply do not happen on the timed thread there, and the honest answer to that is a
+        // visible count, not a percentile stitched together from two threads.
+        //
+        constexpr uint64_t TimingWindowUs  = 1000000;   // one line covers one second
+        constexpr uint32_t TimingCapacity  = 1024;      // samples per series and window
+        constexpr uint32_t MaxTimingLines  = 900;       // ~15 minutes, then quiet
+
+        // [DLSSG] PresentTimingLog. Module-owned like markerOnlyAdvanceItem above: a
+        // Config::Item registers itself with Config::Registry() from its constructor, so the
+        // key is parsed, hot-reloaded and saved without any other translation unit knowing it.
+        Config::Item<bool> presentTimingItem{ "DLSSG", "PresentTimingLog", true };
+
+        // The ONE gate. Deliberately independent of armed / submitFromPresent / the FG state:
+        // the A/B runs without frame generation have to produce the same line.
+        std::atomic<bool> presentTimingEnabled{ true };
+
+        // Set when the switch is turned back on during play (F5 reload). Without it the first
+        // present after the pause would turn the last t3 from BEFORE the pause into a gap
+        // sample of the whole off period - a number that describes the switch, not the game.
+        std::atomic<bool> timingRestartPending{ false };
+
+        enum TimingSeries : uint32_t
+        {
+            TsGap = 0, TsSubmit, TsPresent, TsPost,
+            TsSleep, TsSetOptions, TsTags, TsConstants, TsToken,
+            TsCount
+        };
+
+        struct TimingSeriesData
+        {
+            uint32_t samples[TimingCapacity]{};
+            uint32_t count   = 0;
+            uint32_t dropped = 0;    // samples that arrived after the array was full
+        };
+
+        TimingSeriesData timingSeries[TsCount];
+
+        int64_t  timingWindowStart = 0;   // QPC of the first present of this window
+        int64_t  timingLastEnd     = 0;   // when the previous present LEFT this section, 0 = none
+        uint32_t timingPresents    = 0;
+        uint32_t timingLines       = 0;
+
+        // The thread that owns everything above (see THREADING). Claimed by the first timed
+        // present and never given back. Atomic and not a plain uint32 although only the owner
+        // ever writes it: BOTH readers (RecordTimingSample and NoteTimingFrame) can be reached
+        // by a foreign thread, and a plain read of a value another thread wrote is exactly the
+        // race this owner check exists to close. A relaxed load of an aligned uint32 is a plain
+        // mov on x86-64, so the correctness is free.
+        std::atomic<uint32_t> timingOwnerThreadId{ 0 };
+
+        // Samples dropped because they came from another thread, per window. Its own counter,
+        // not `dropped`: a full array and a foreign writer are two different findings.
+        std::atomic<uint32_t> timingForeignSamples{ 0 };
+
+        // One line per session for the second present thread, from whichever thread finds it.
+        std::atomic<bool> timingForeignPresentLogged{ false };
+
+        // One clock for the window boundary and for every sample, so the busy percentages and
+        // the percentiles cannot disagree about how long a second was. QueryPerformanceCounter
+        // is documented as monotonic and lock-free; the frequency is fixed for the process
+        // lifetime and read once here.
+        int64_t QueryQpcFrequency() noexcept
+        {
+            LARGE_INTEGER frequency{};
+            if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0) return 1;
+            return frequency.QuadPart;
+        }
+        const int64_t QpcFrequency = QueryQpcFrequency();
+
+        int64_t QpcNow() noexcept
+        {
+            LARGE_INTEGER value{};
+            QueryPerformanceCounter(&value);
+            return value.QuadPart;
+        }
+
+        uint64_t QpcDeltaUs(int64_t from, int64_t to) noexcept
+        {
+            if (to <= from) return 0;
+            return static_cast<uint64_t>((to - from) * 1000000ll / QpcFrequency);
+        }
+
+        // The one writer of every series. Overflow drops the sample and counts it rather than
+        // growing the array or blocking: a window with more than 1024 presents is a window
+        // whose percentiles the first 1024 already describe.
+        void RecordTimingSample(uint32_t series, uint64_t microseconds) noexcept
+        {
+            if (series >= TsCount) return;
+
+            // Only the owner may write. Before the owner exists the sample is taken: the FIRST
+            // present records its own token/tags/const scopes before it ever reaches
+            // NoteTimingFrame, and dropping those would cost the first window its first frame
+            // without telling anybody anything.
+            const uint32_t owner = timingOwnerThreadId.load(std::memory_order_relaxed);
+            if (owner != 0 && GetCurrentThreadId() != owner) {
+                timingForeignSamples.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+
+            TimingSeriesData& data = timingSeries[series];
+
+            const uint32_t index = data.count;
+            if (index >= TimingCapacity) { ++data.dropped; return; }
+
+            data.samples[index] = microseconds > 0xFFFFFFFFull
+                                ? 0xFFFFFFFFu
+                                : static_cast<uint32_t>(microseconds);
+            data.count = index + 1;
+        }
+
+        // Measures ONE call. Two QPC reads and one array store, and only while the switch is
+        // on - an off run pays a relaxed load per measured call and nothing else.
+        struct TimingScope
+        {
+            uint32_t series;
+            int64_t  start;
+
+            explicit TimingScope(uint32_t s) noexcept
+                : series(s)
+                , start(presentTimingEnabled.load(std::memory_order_relaxed) ? QpcNow() : 0)
+            {
+            }
+            ~TimingScope() noexcept
+            {
+                if (start != 0) RecordTimingSample(series, QpcDeltaUs(start, QpcNow()));
+            }
+
+            TimingScope(const TimingScope&) = delete;
+            TimingScope& operator=(const TimingScope&) = delete;
+        };
+
+        struct TimingStats
+        {
+            uint32_t n       = 0;
+            uint32_t dropped = 0;
+            uint32_t p50     = 0;
+            uint32_t p95     = 0;
+            uint32_t max     = 0;
+        };
+
+        // Consumes one series. std::nth_element on the used prefix only, in place, no
+        // allocation - the array is namespace scope and is reused every window.
+        TimingStats TakeTimingSeries(uint32_t series)
+        {
+            TimingSeriesData& data = timingSeries[series];
+
+            TimingStats stats{};
+            stats.n       = data.count;
+            stats.dropped = data.dropped;
+
+            if (data.count > 0) {
+                uint32_t* const first = data.samples;
+                uint32_t* const last  = data.samples + data.count;
+
+                const uint32_t median = data.count / 2;
+                std::nth_element(first, first + median, last);
+                stats.p50 = data.samples[median];
+
+                // 95th percentile by nearest rank, clamped so a window of one sample reports
+                // that sample rather than reading past the prefix.
+                const uint32_t rank = static_cast<uint32_t>(
+                    std::min<uint64_t>(data.count - 1, static_cast<uint64_t>(data.count) * 95 / 100));
+                std::nth_element(first, first + rank, last);
+                stats.p95 = data.samples[rank];
+
+                stats.max = *std::max_element(first, last);
+            }
+
+            data.count   = 0;
+            data.dropped = 0;
+            return stats;
+        }
+
+        // p50/p95/max, or "-" for a series that got no sample in this window (Reflex off, no
+        // options call, a second without a single evaluate behind it).
+        std::string TimingUs(const TimingStats& stats)
+        {
+            if (stats.n == 0) return "-";
+            return std::format("{}/{}/{}", stats.p50, stats.p95, stats.max);
+        }
+
+        // Two decimals, i.e. 10 us of resolution: the reference run is the one WITHOUT frame
+        // generation, where present and gap are the interesting pair and a tenth of a
+        // millisecond is coarse enough to hide the whole difference.
+        std::string TimingMs(const TimingStats& stats)
+        {
+            if (stats.n == 0) return "-";
+            return std::format("{:.2f}/{:.2f}/{:.2f}",
+                static_cast<double>(stats.p50) / 1000.0,
+                static_cast<double>(stats.p95) / 1000.0,
+                static_cast<double>(stats.max) / 1000.0);
+        }
+
+        // 'name[N] p50/p95/max us' for a sub-series. N is that series' own sample count for the
+        // window - see the note about n= in the section header.
+        std::string TimingSub(const char* name, const TimingStats& stats)
+        {
+            return std::format("{}[{}] {} us", name, stats.n, TimingUs(stats));
+        }
+
+        //
+        // ------------------------------------------------------------- CPU load, once a flush
+        //
+        // Why per-core and not process-wide: a present path that is starved does not look busy
+        // in a process total. One core pinned at 100 % while the others idle is the signature
+        // of a serialised pipeline, and it is invisible in every average.
+        //
+        // winternl.h declares NtQuerySystemInformation but not this structure, so it is
+        // spelled out here, in the documented layout: five 64-bit tick counters in 100 ns
+        // units plus the interrupt count. KernelTime INCLUDES IdleTime, hence
+        // busy = (Kernel - Idle) + User over total = Kernel + User.
+        //
+        // The entry point is resolved once through GetProcAddress - but NOT from the present
+        // path. GetModuleHandleW and GetProcAddress both take the loader lock, and the first
+        // present of the process is the single worst moment to do that: it is the frame in
+        // which the graphics stack, sl.interposer and its plugins are still loading DLLs on
+        // other threads. So ResolveCoreQuery() is called from DlssG::Configure (diagnostics
+        // thread, long before any of this matters) and the present path only ever loads the
+        // finished pointer. No pointer means the line drops its "core max" field - which is
+        // also what a run whose Configure has not happened yet gets - and a failure of the
+        // query itself degrades the same way, with one log line, never to a missing [FG-time]
+        // line.
+        //
+        struct ProcessorPerformanceInformation
+        {
+            LARGE_INTEGER IdleTime;
+            LARGE_INTEGER KernelTime;
+            LARGE_INTEGER UserTime;
+            LARGE_INTEGER DpcTime;
+            LARGE_INTEGER InterruptTime;
+            ULONG         InterruptCount;
+        };
+
+        using NtQuerySystemInformationFn = LONG(NTAPI*)(ULONG systemInformationClass,
+                                                        void* systemInformation,
+                                                        ULONG systemInformationLength,
+                                                        ULONG* returnLength);
+
+        constexpr ULONG    SystemProcessorPerformanceInformationClass = 8;
+        constexpr uint32_t MaxTimedCores = 128;
+        constexpr uint32_t HotCorePercent = 90;
+
+        // Written once by ResolveCoreQuery on the Configure thread, read by the present thread:
+        // the count goes out first and the pointer with a release store, so a non-null pointer
+        // always comes with a valid count. The present thread's own state (below) it never
+        // shares.
+        std::atomic<NtQuerySystemInformationFn> ntQuerySystemInformation{ nullptr };
+        std::atomic<uint32_t>                   timedCoreCount{ 0 };
+        bool coreQueryResolved = false;   // Configure thread only
+
+        bool corePrimed  = false;         // present thread only
+        bool coreQueryOff = false;        // present thread only: a failed query, switched off
+
+        ProcessorPerformanceInformation coreSample[MaxTimedCores]{};
+        uint64_t corePrevIdle[MaxTimedCores]{};
+        uint64_t corePrevTotal[MaxTimedCores]{};
+
+        struct CoreCpuResult
+        {
+            bool     have       = false;
+            uint32_t maxPercent = 0;
+            uint32_t maxIndex   = 0;
+            uint32_t hotCores   = 0;   // cores above HotCorePercent
+        };
+
+        // Called from DlssG::Configure ONLY - never from a present. See the loader-lock note in
+        // the section header above.
+        void ResolveCoreQuery()
+        {
+            if (coreQueryResolved) return;
+            coreQueryResolved = true;
+
+            SYSTEM_INFO info{};
+            GetSystemInfo(&info);
+            timedCoreCount.store(std::min<uint32_t>(MaxTimedCores,
+                                                    info.dwNumberOfProcessors == 0 ? 1u : info.dwNumberOfProcessors),
+                                 std::memory_order_relaxed);
+
+            NtQuerySystemInformationFn query = nullptr;
+            const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+            if (ntdll)
+                query = reinterpret_cast<NtQuerySystemInformationFn>(
+                    GetProcAddress(ntdll, "NtQuerySystemInformation"));
+
+            // Release, so the count above is visible to whoever sees the pointer.
+            ntQuerySystemInformation.store(query, std::memory_order_release);
+
+            if (!query)
+                LogDlssg("[FG-time] per-core CPU load is NOT available: ntdll.dll!NtQuerySystemInformation could not "
+                         "be resolved. The [FG-time] line drops its \"core max\" field; nothing else is affected. "
+                         "Logged once.");
+        }
+
+        // One query per flush (and one at the start of the first window, for the baseline).
+        // `result` is only filled when a previous sample exists to diff against.
+        void SampleCoreCpu(CoreCpuResult& result)
+        {
+            if (coreQueryOff) return;
+
+            // Acquire pairs with the release store in ResolveCoreQuery: a pointer implies a
+            // count. Nothing is resolved from here - a null pointer simply means Configure has
+            // not run yet, or ntdll did not give us the export.
+            const NtQuerySystemInformationFn query = ntQuerySystemInformation.load(std::memory_order_acquire);
+            const uint32_t coreCount = timedCoreCount.load(std::memory_order_relaxed);
+            if (!query || coreCount == 0) return;
+
+            const ULONG bytes = static_cast<ULONG>(coreCount * sizeof(ProcessorPerformanceInformation));
+            ULONG returned = 0;
+            const LONG status = query(
+                SystemProcessorPerformanceInformationClass, coreSample, bytes, &returned);
+
+            if (status < 0 || returned < bytes) {
+                coreQueryOff = true;
+                LogDlssg(std::format("[FG-time] per-core CPU load switched OFF: NtQuerySystemInformation"
+                                     "(SystemProcessorPerformanceInformation) returned status 0x{:08x} for {} core(s) "
+                                     "({} of {} bytes written). The line drops its \"core max\" field from here on. "
+                                     "Logged once.",
+                    static_cast<uint32_t>(status), coreCount, returned, bytes));
+                return;
+            }
+
+            for (uint32_t core = 0; core < coreCount; ++core) {
+                const uint64_t idle  = static_cast<uint64_t>(coreSample[core].IdleTime.QuadPart);
+                const uint64_t total = static_cast<uint64_t>(coreSample[core].KernelTime.QuadPart)
+                                     + static_cast<uint64_t>(coreSample[core].UserTime.QuadPart);
+
+                if (corePrimed && total > corePrevTotal[core]) {
+                    const uint64_t totalDelta = total - corePrevTotal[core];
+                    const uint64_t idleDelta  = idle > corePrevIdle[core] ? idle - corePrevIdle[core] : 0;
+                    const uint64_t busyDelta  = totalDelta > idleDelta ? totalDelta - idleDelta : 0;
+                    const uint32_t percent    = static_cast<uint32_t>(busyDelta * 100 / totalDelta);
+
+                    if (!result.have || percent > result.maxPercent) {
+                        result.maxPercent = percent;
+                        result.maxIndex   = core;
+                    }
+                    if (percent > HotCorePercent) ++result.hotCores;
+                    result.have = true;
+                }
+
+                corePrevIdle[core]  = idle;
+                corePrevTotal[core] = total;
+            }
+
+            corePrimed = true;
+        }
+
+        //
+        // The present thread's OWN cpu time, which is the one measurement that separates the
+        // two shapes of a slow present: a thread at ~100 % busy inside a 5 ms present is
+        // SPINNING (a Streamline/driver wait loop, a pacer burning the core), a thread near
+        // 0 % is BLOCKED on a fence or a vblank. Both look identical in the present series.
+        //
+        bool     threadCpuPrimed = false;
+        bool     threadCpuUsable = true;
+        uint64_t threadPrevBusy100ns = 0;
+
+        uint64_t FileTimeTo100ns(const FILETIME& value) noexcept
+        {
+            return (static_cast<uint64_t>(value.dwHighDateTime) << 32) | value.dwLowDateTime;
+        }
+
+        // Returns false while there is nothing to compare against yet (or the call failed).
+        bool SampleThreadCpu(uint64_t windowUs, uint32_t& percent)
+        {
+            if (!threadCpuUsable) return false;
+
+            FILETIME creation{}, exit{}, kernel{}, user{};
+            if (!GetThreadTimes(GetCurrentThread(), &creation, &exit, &kernel, &user)) {
+                threadCpuUsable = false;
+                LogDlssg(std::format("[FG-time] present-thread CPU time switched OFF: GetThreadTimes failed, "
+                                     "GetLastError = {}. The line drops its \"thread busy\" field. Logged once.",
+                    GetLastError()));
+                return false;
+            }
+
+            const uint64_t busy100ns = FileTimeTo100ns(kernel) + FileTimeTo100ns(user);
+            const bool     havePrev  = threadCpuPrimed && busy100ns >= threadPrevBusy100ns;
+            const uint64_t deltaUs   = havePrev ? (busy100ns - threadPrevBusy100ns) / 10 : 0;
+
+            threadPrevBusy100ns = busy100ns;
+            threadCpuPrimed     = true;
+
+            if (!havePrev || windowUs == 0) return false;
+
+            // Kernel+user time can exceed the wall clock by a tick of rounding; clamped so
+            // the field never reads above 100 %.
+            percent = static_cast<uint32_t>(std::min<uint64_t>(100, deltaUs * 100 / windowUs));
+            return true;
+        }
+
+        void ResetTimingWindow(int64_t now) noexcept
+        {
+            for (uint32_t series = 0; series < TsCount; ++series) {
+                timingSeries[series].count   = 0;
+                timingSeries[series].dropped = 0;
+            }
+            timingPresents    = 0;
+            timingWindowStart = now;
+        }
+
+        void TimingFlush(int64_t now)
+        {
+            const uint64_t windowUs = QpcDeltaUs(timingWindowStart, now);
+
+            // The budget is spent: the samples are still consumed (cheaply, without the
+            // percentile work) so the window keeps describing one second instead of drifting.
+            if (timingLines >= MaxTimingLines) {
+                timingEvaluates.exchange(0, std::memory_order_relaxed);
+                timingForeignSamples.exchange(0, std::memory_order_relaxed);
+                uint32_t unusedPercent = 0;
+                SampleThreadCpu(windowUs, unusedPercent);
+                ResetTimingWindow(now);
+                return;
+            }
+
+            const TimingStats gap       = TakeTimingSeries(TsGap);
+            const TimingStats submit    = TakeTimingSeries(TsSubmit);
+            const TimingStats present   = TakeTimingSeries(TsPresent);
+            const TimingStats post      = TakeTimingSeries(TsPost);
+            const TimingStats sleep     = TakeTimingSeries(TsSleep);
+            const TimingStats setOpts   = TakeTimingSeries(TsSetOptions);
+            const TimingStats tags      = TakeTimingSeries(TsTags);
+            const TimingStats constants = TakeTimingSeries(TsConstants);
+            const TimingStats token     = TakeTimingSeries(TsToken);
+
+            const uint32_t presents  = timingPresents;
+            const uint32_t evaluates = timingEvaluates.exchange(0, std::memory_order_relaxed);
+            const uint32_t foreign   = timingForeignSamples.exchange(0, std::memory_order_relaxed);
+
+            uint32_t threadPercent = 0;
+            const bool haveThread = SampleThreadCpu(windowUs, threadPercent);
+
+            CoreCpuResult cores{};
+            SampleCoreCpu(cores);
+
+            const uint32_t dropped = gap.dropped + submit.dropped + present.dropped + post.dropped
+                                   + sleep.dropped + setOpts.dropped + tags.dropped
+                                   + constants.dropped + token.dropped;
+
+            ++timingLines;
+            LogDlssg(std::format(
+                "[FG-time] n={} eval={} | gap {} ms | submit {} us | present {} ms | post {} us | {} | {} | {} | "
+                "{} | {} | thread busy {}{}{}{}{}",
+                presents, evaluates,
+                TimingMs(gap), TimingUs(submit), TimingMs(present), TimingUs(post),
+                TimingSub("sleep", sleep), TimingSub("setopt", setOpts), TimingSub("tags", tags),
+                TimingSub("const", constants), TimingSub("token", token),
+                haveThread ? std::format("{}%", threadPercent) : std::string("n/a"),
+                cores.have ? std::format(" | core max {}% (#{}), cores>{}%: {}",
+                                         cores.maxPercent, cores.maxIndex, HotCorePercent, cores.hotCores)
+                           : std::string(""),
+                dropped != 0 ? std::format(" | dropped {}", dropped) : std::string(""),
+                foreign != 0 ? std::format(" | foreign {}", foreign) : std::string(""),
+                timingLines == MaxTimingLines ? " [last [FG-time] line - the budget is used up]" : ""));
+
+            ResetTimingWindow(now);
+        }
+
+        // Called once per REAL present, from the Present detour, with that present's four
+        // stamps. The flush runs before this present's samples are recorded - the same order
+        // HeartbeatNotePresent uses - so a window never mixes two seconds.
+        void NoteTimingFrame(int64_t enter, int64_t beforeForward, int64_t afterForward, int64_t done)
+        {
+            // The owner check comes first, before a single piece of state is touched: a second
+            // hooked swapchain presenting on its own thread would otherwise interleave two
+            // present streams into one gap series and one thread-busy percentage.
+            const uint32_t thisThread = GetCurrentThreadId();
+            const uint32_t owner      = timingOwnerThreadId.load(std::memory_order_relaxed);
+            if (owner == 0) {
+                timingOwnerThreadId.store(thisThread, std::memory_order_relaxed);
+            }
+            else if (owner != thisThread) {
+                if (!timingForeignPresentLogged.exchange(true, std::memory_order_relaxed))
+                    LogDlssg(std::format("[FG-time] second present thread {} observed - its presents are not timed. "
+                                         "The line keeps describing thread {}, the one that took the first present; "
+                                         "mixing two present streams would make gap, thread busy and n= meaningless. "
+                                         "Logged once.",
+                        thisThread, owner));
+                return;
+            }
+
+            // A re-enable starts from scratch: no half-full window, no gap across the pause,
+            // and no evaluate or foreign-sample backlog from the off period either - the first
+            // line after the switch has to describe the second it covers, nothing else.
+            if (timingRestartPending.exchange(false, std::memory_order_relaxed)) {
+                ResetTimingWindow(0);
+                timingLastEnd = 0;
+                timingEvaluates.exchange(0, std::memory_order_relaxed);
+                timingForeignSamples.exchange(0, std::memory_order_relaxed);
+            }
+
+            if (timingWindowStart == 0) {
+                timingWindowStart = enter;
+                // Baselines for the two CPU measurements, so even the first line carries real
+                // percentages instead of "n/a".
+                uint32_t discard = 0;
+                SampleThreadCpu(0, discard);
+                CoreCpuResult prime{};
+                SampleCoreCpu(prime);
+            }
+            else if (QpcDeltaUs(timingWindowStart, enter) >= TimingWindowUs) {
+                TimingFlush(enter);
+            }
+
+            RecordTimingSample(TsSubmit,  QpcDeltaUs(enter,         beforeForward));
+            RecordTimingSample(TsPresent, QpcDeltaUs(beforeForward, afterForward));
+            RecordTimingSample(TsPost,    QpcDeltaUs(afterForward,  done));
+            if (timingLastEnd != 0)
+                RecordTimingSample(TsGap, QpcDeltaUs(timingLastEnd, enter));
+
+            ++timingPresents;
+
+            // The gap clock starts HERE, not at t3: everything above - and once a second the
+            // flush with its log mutex and its stream flush - is our cost, and a gap series that
+            // contained it would report one huge "the game stalled" sample per second that only
+            // ever described this function. One extra QPC read per present buys a gap series
+            // that means what it says.
+            timingLastEnd = QpcNow();
+        }
+
         // [DLSSG] OptionsEveryFrame / PresentMarkers / RequestVramEstimate (Addendum 20).
         std::atomic<bool> optionsEveryFrame{ true };
         std::atomic<bool> presentMarkersRequested{ true };
         std::atomic<bool> requestVramEstimate{ false };
+
+        // [DLSSG] RenderSubmitMarkers. The eRenderSubmitStart/End pair ReflexBeginFrame and
+        // ReflexEndFrame put around our own submission. They describe the RENDER submission of
+        // a frame, and on this port the "render submission" they bracket is the present-path
+        // payload, not the game's render pass - so the pair is an A/B candidate. Neither
+        // slReflexSleep nor the present markers are touched by this switch; those two are what
+        // sl.dlss_g's pacing actually reads.
+        std::atomic<bool> renderSubmitMarkers{ true };
 
         // The token of the frame currently between "submitted" and "presented". Written by
         // SubmitFromPresent (present thread, before the forward), consumed by
@@ -1215,7 +1811,14 @@ namespace DlssG
                     = wantRecomposition ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 
                 const sl::ViewportHandle viewport(ViewportId);
-                const sl::Result result = Sl.DlssgSetOptions(viewport, options);
+                sl::Result result = sl::Result::eOk;
+                {
+                    // [FG-time] setopt. THIS is the options call that matters for the frame
+                    // time: it goes out for every present while frame generation runs, while
+                    // the full call below happens on change only.
+                    TimingScope setOptionsTiming(TsSetOptions);
+                    result = Sl.DlssgSetOptions(viewport, options);
+                }
                 if (IsFatalResult(result, "the per-frame slDLSSGSetOptions repeat")) {
                     DisableSl(std::format("the per-frame slDLSSGSetOptions repeat returned {} ({})",
                         static_cast<int>(result), ResultName(result)));
@@ -1329,7 +1932,14 @@ namespace DlssG
                 = wantRecomposition ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 
             const sl::ViewportHandle viewport(ViewportId);
-            const sl::Result result = Sl.DlssgSetOptions(viewport, options);
+            sl::Result result = sl::Result::eOk;
+            {
+                // [FG-time] setopt, same series as the repeat above: an extent or flag change
+                // lands here, and this is the call that reconfigures DLSS-G rather than just
+                // re-stating the mode - so its cost belongs in the same distribution.
+                TimingScope setOptionsTiming(TsSetOptions);
+                result = Sl.DlssgSetOptions(viewport, options);
+            }
 
             LogDlssg(std::format("slDLSSGSetOptions [FULL] (viewport 0, mode eOn, generate {} ({}x, requested {}, "
                                  "driver max {}), flags 0x{:x}, uiRecomposition {}, queueParallelism "
@@ -1517,6 +2127,12 @@ namespace DlssG
         uint64_t   lastReleaseTick       = 0;
         std::string lastCloneLine;
         bool       swapchainVerdictWritten = false;
+        // The lock-free front door for the flag above. MaybeWriteSwapchainVerdict is called
+        // once per SL log line AND once per two-second report, and after the verdict is out
+        // every one of those calls used to take slWatchMutex only to read a bool that can
+        // never change again. Same semantics, no contention: the mutex still owns the
+        // decision (the store below happens under it), this only answers "already done?".
+        std::atomic<bool> swapchainVerdictDone{ false };
         uint64_t   configureTick           = 0;
 
         bool Contains(std::string_view haystack, std::string_view needle)
@@ -1529,6 +2145,9 @@ namespace DlssG
         // log cannot swallow the line.
         void MaybeWriteSwapchainVerdict(uint64_t now)
         {
+            // Before the lock, on purpose: see swapchainVerdictDone.
+            if (swapchainVerdictDone.load(std::memory_order_relaxed)) return;
+
             std::string verdict;
             std::string detail;
             std::string cloneLine;
@@ -1541,11 +2160,13 @@ namespace DlssG
                 if (cloneEntries == 0) {
                     if (configureTick == 0 || now - configureTick < SwapchainSilenceMs) return;
                     swapchainVerdictWritten = true;
+                    swapchainVerdictDone.store(true, std::memory_order_relaxed);
                     silence = true;
                 }
                 else {
                     if (now - lastCloneTick < SwapchainVerdictDelayMs) return;
                     swapchainVerdictWritten = true;
+                    swapchainVerdictDone.store(true, std::memory_order_relaxed);
 
                     const bool retained = (releasesSinceClone == 0);
                     verdict = retained ? "RETAINED" : "RELEASED AGAIN";
@@ -1892,14 +2513,21 @@ namespace DlssG
             // that is a single frame, not a lasting state.
             presentSleepOwed.store(!sleepHere, std::memory_order_release);
 
-            if (sleepHere)
+            if (sleepHere) {
+                // [FG-time] sleep. With the limiter on this call really BLOCKS, which is
+                // exactly what the series is here to show - a blocking sleep in front of the
+                // forward and a returning one behind it are the same call with two costs.
+                TimingScope sleepTiming(TsSleep);
                 if (Sl.ReflexSleep) Sl.ReflexSleep(token);
-            if (Sl.PclSetMarker) Sl.PclSetMarker(sl::PCLMarker::eRenderSubmitStart, token);
+            }
+            if (renderSubmitMarkers.load(std::memory_order_relaxed))
+                if (Sl.PclSetMarker) Sl.PclSetMarker(sl::PCLMarker::eRenderSubmitStart, token);
         }
 
         void ReflexEndFrame(sl::FrameToken& token)
         {
             if (!reflexRequested.load(std::memory_order_relaxed)) return;
+            if (!renderSubmitMarkers.load(std::memory_order_relaxed)) return;
             if (Sl.PclSetMarker) Sl.PclSetMarker(sl::PCLMarker::eRenderSubmitEnd, token);
         }
 
@@ -2843,10 +3471,16 @@ namespace DlssG
             sl::FrameToken* token  = nullptr;
             sl::Result      result = sl::Result::eOk;
 
+            // [FG-time] token, exactly as on the real submission path: this present pays for a
+            // frame token too, and it is measured per CALL rather than per branch so the log
+            // line's one-off fallback below cannot end up inside the measurement.
             if (wantAdvance) {
                 const uint32_t synthetic = lastRealTokenIndex.load(std::memory_order_relaxed)
                                          + static_cast<uint32_t>(priorRun) + 1u;
-                result = Sl.GetNewFrameToken(token, &synthetic);
+                {
+                    TimingScope tokenTiming(TsToken);
+                    result = Sl.GetNewFrameToken(token, &synthetic);
+                }
 
                 // Fail-safe: an explicit index Streamline does not accept must not cost us the
                 // heartbeat. Fall back to the old behaviour for the rest of the session and
@@ -2858,11 +3492,14 @@ namespace DlssG
                                          "{} ({}). The marker-only path falls back to frameIndex = nullptr for the "
                                          "rest of the session; the heartbeat itself keeps running.",
                         synthetic, static_cast<int>(result), ResultName(result)));
-                    token  = nullptr;
+                    token = nullptr;
+
+                    TimingScope tokenTiming(TsToken);
                     result = Sl.GetNewFrameToken(token, nullptr);
                 }
             }
             else {
+                TimingScope tokenTiming(TsToken);
                 result = Sl.GetNewFrameToken(token, nullptr);
             }
 
@@ -2963,8 +3600,12 @@ namespace DlssG
             pendingPresentToken.store(token, std::memory_order_release);
             presentSleepOwed.store(!sleepHere, std::memory_order_release);
 
-            if (sleepHere)
+            if (sleepHere) {
+                // [FG-time] sleep, same series as the real path: a drought must not be able to
+                // hide a blocking sleep just because it carries no frame.
+                TimingScope sleepTiming(TsSleep);
                 if (Sl.ReflexSleep) Sl.ReflexSleep(*token);
+            }
 
             // ePresentEnd and, when it is owed, the sleep follow in OnPresentCompleted - the
             // same consumer the real path uses, which is why nothing else is needed here.
@@ -3095,12 +3736,18 @@ namespace DlssG
 
             sl::FrameToken* token = nullptr;
             sl::Result result;
-            if (useOwnFrameToken.load(std::memory_order_relaxed)) {
-                const uint32_t frameIndex = ++frameCounter;
-                result = Sl.GetNewFrameToken(token, &frameIndex);
-            }
-            else {
-                result = Sl.GetNewFrameToken(token, nullptr);
+            {
+                // [FG-time] token. Both branches are the same single Streamline call; it is
+                // measured because it is the FIRST SL call of every present and sl.common does
+                // its frame bookkeeping inside it.
+                TimingScope tokenTiming(TsToken);
+                if (useOwnFrameToken.load(std::memory_order_relaxed)) {
+                    const uint32_t frameIndex = ++frameCounter;
+                    result = Sl.GetNewFrameToken(token, &frameIndex);
+                }
+                else {
+                    result = Sl.GetNewFrameToken(token, nullptr);
+                }
             }
             if (IsFatalResult(result, "slGetNewFrameToken (present)") || !token) {
                 DisableSl(std::format("slGetNewFrameToken returned {} ({})",
@@ -3183,7 +3830,13 @@ namespace DlssG
                     : "is NOT tagged (switch off, or no usable NGX Output resource)"));
             }
 
-            result = SubmitTags("present", *token, viewport, tags, tagCount, nullptr, dump);
+            {
+                // [FG-time] tags. The one-off dump above is inside the window for exactly one
+                // frame; the retry path below is not measured because it happens at most once
+                // per session and would only widen the distribution with a log write.
+                TimingScope tagsTiming(TsTags);
+                result = SubmitTags("present", *token, viewport, tags, tagCount, nullptr, dump);
+            }
 
             if (IsFatalResult(result, "slSetTagForFrame (present)") && withNullTags) {
                 LogDlssg(std::format("slSetTagForFrame with the two nullptr tags returned {} ({}) - dropping them "
@@ -3204,7 +3857,11 @@ namespace DlssG
             tagsPerCall = tagCount;
             if (frame.hudLessUsable) ++hudLessTags;
 
-            result = Sl.SetConstants(frame.constants, *token, viewport);
+            {
+                // [FG-time] const. One call per present with a real frame behind it.
+                TimingScope constantsTiming(TsConstants);
+                result = Sl.SetConstants(frame.constants, *token, viewport);
+            }
             if (IsFatalResult(result, "slSetConstants (present)")) {
                 DisableSl(std::format("slSetConstants returned {} ({})",
                     static_cast<int>(result), ResultName(result)));
@@ -3315,8 +3972,14 @@ namespace DlssG
         optionsEveryFrame.store(settings.optionsEveryFrame, std::memory_order_release);
         presentMarkersRequested.store(settings.presentMarkers, std::memory_order_release);
         requestVramEstimate.store(settings.requestVramEstimate, std::memory_order_release);
-        // Not part of Settings: this key is owned by this module (see markerOnlyAdvanceItem).
+        // The initial state of the two nullptr tags. The self-disabling on a rejected tag list
+        // (TagCore) is untouched by this and can still take them out mid-session.
+        nullTagsEnabled.store(settings.nullTags, std::memory_order_release);
+        renderSubmitMarkers.store(settings.renderSubmitMarkers, std::memory_order_release);
+        // Not part of Settings: these keys are owned by this module (see markerOnlyAdvanceItem
+        // and presentTimingItem).
         markerOnlyAdvance.store(markerOnlyAdvanceItem.Get(), std::memory_order_release);
+        presentTimingEnabled.store(presentTimingItem.Get(), std::memory_order_release);
         statePollWindowMs.store(static_cast<uint64_t>(settings.statePollSeconds < 0 ? 0 : settings.statePollSeconds) * 1000ull,
                                 std::memory_order_release);
 
@@ -3341,6 +4004,30 @@ namespace DlssG
                 : "The old order: everything is submitted from the NGX EvaluateFeature detour, a whole render pass "
                   "before the frame is presented. Kept for the A/B comparison; DLSS-G reads tags and constants back "
                   "at present time, so this is the order under which it never generated a frame."));
+
+        if (!settings.nullTags)
+            LogDlssg("[DLSSG] NullTags = false: kBufferTypeBackbuffer and kBufferTypeUIColorAndAlpha are NOT tagged at "
+                     "all instead of being tagged with a null resource. Streamline registers both as REQUIRED for "
+                     "kFeatureDLSS_G, so this is the A/B counter-test of \"an explicit null is better than silence\".");
+        if (!settings.renderSubmitMarkers)
+            LogDlssg("[DLSSG] RenderSubmitMarkers = false: no eRenderSubmitStart/End pair is sent around our own "
+                     "submission. slReflexSleep and the ePresentStart/End pair are unaffected - only the marker pair "
+                     "that describes a RENDER submission we do not actually own is dropped.");
+        LogDlssg(std::format("[DLSSG] PresentTimingLog = {}. {}", presentTimingItem.Get() ? "true" : "false",
+            presentTimingItem.Get()
+                ? "One [FG-time] line per second, from the Present detour: p50/p95/max of the four phases of a present "
+                  "(gap, submit, present, post), of the single Streamline calls inside them (sleep, setopt, tags, "
+                  "const, token), the present thread's own busy percentage and the busiest CPU core. It costs four "
+                  "QueryPerformanceCounter reads per present and no Streamline, D3D or engine call at all, and it is "
+                  "written whether or not frame generation is running so A/B runs stay comparable."
+                : "No [FG-time] line; the timing hooks return on a single relaxed load."));
+
+        // Here and nowhere else: the per-core query needs GetModuleHandleW + GetProcAddress, and
+        // those take the loader lock. This runs on the diagnostics thread while the game is
+        // still starting up, which is the exact opposite of "inside the first present, next to a
+        // graphics stack that is still loading its DLLs". Unconditional on purpose - the switch
+        // can be turned on later by an INI reload, and this side must not depend on it.
+        ResolveCoreQuery();
 
         LogDlssg(std::format("[DLSSG] Enable = {}. {}", enableFrameGeneration ? "true" : "false",
             enableFrameGeneration
@@ -3602,11 +4289,43 @@ namespace DlssG
             // a frame behind sl.dlss_g's presents, so ReflexBeginFrame already took this
             // frame's sleep at the frame start and left the flag clear. Either way it is
             // exactly one slReflexSleep per frame.
-            if (presentSleepOwed.exchange(false, std::memory_order_acq_rel))
+            if (presentSleepOwed.exchange(false, std::memory_order_acq_rel)) {
+                // [FG-time] sleep. This is the placement the "post" phase is dominated by
+                // whenever it is wide, so the sleep has to be separable from the markers.
+                TimingScope sleepTiming(TsSleep);
                 if (Sl.ReflexSleep) Sl.ReflexSleep(*token);
+            }
         }
         catch (...) {
             DisableSl("the post-present marker/sleep raised a C++ exception");
+        }
+    }
+
+    bool PresentTimingActive() noexcept
+    {
+        return presentTimingEnabled.load(std::memory_order_relaxed);
+    }
+
+    void NotePresentTiming(int64_t enter, int64_t beforeForward, int64_t afterForward, int64_t done) noexcept
+    {
+        // One relaxed load and out when the switch is off. Deliberately NOT gated on armed(),
+        // SubmitFromPresent or the frame-generation state: the whole point of the line is to be
+        // comparable across A/B runs, including runs in which nothing is submitted at all.
+        if (!presentTimingEnabled.load(std::memory_order_relaxed)) return;
+
+        try {
+            NoteTimingFrame(enter, beforeForward, afterForward, done);
+        }
+        catch (...) {
+            // Only the once-per-second flush can throw at all (std::format allocates). It is a
+            // diagnostic, so it switches ITSELF off instead of touching the feeding pipeline.
+            presentTimingEnabled.store(false, std::memory_order_relaxed);
+            try {
+                LogDlssg("[FG-time] switched OFF: the per-second aggregation raised a C++ exception. Nothing else is "
+                         "affected - no Streamline call is made from this path.");
+            }
+            catch (...) {
+            }
         }
     }
 
@@ -3840,6 +4559,21 @@ namespace DlssG
                     wanted ? "true" : "false",
                     wanted ? "numbers itself and sends an eSimulationStart/End pair"
                            : "goes back to frameIndex = nullptr"));
+            }
+        }
+
+        // Same for PresentTimingLog: a diagnostic switch with no setter and no overlay entry,
+        // read once per present. A re-enable asks the present thread for a clean restart rather
+        // than resetting its state from here - see timingRestartPending.
+        {
+            const bool wanted   = presentTimingItem.Get();
+            const bool previous = presentTimingEnabled.exchange(wanted, std::memory_order_relaxed);
+            if (previous != wanted) {
+                if (wanted) timingRestartPending.store(true, std::memory_order_relaxed);
+                LogDlssg(std::format("[DLSSG] PresentTimingLog is now {} - the [FG-time] line {}.",
+                    wanted ? "true" : "false",
+                    wanted ? "resumes with the next present, on a fresh window"
+                           : "stops; nothing is collected any more"));
             }
         }
 

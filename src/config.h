@@ -410,6 +410,33 @@ namespace Config
     // NGX, not through SL; neither reference loads sl.dlss, and in our process the OTA-2.11
     // sl.dlss was the one plugin never replaced by a 2.12 version.
     inline Item<bool> DlssgSlLoadDlssFeature { "DLSSG", "SlLoadDlssFeature", false };
+    // sl::Preferences::logLevel - "off" | "info" | "verbose". Verbose is what every session so
+    // far ran with and stays the default; it is also the only level at which Streamline writes
+    // the cloneFakeBuffers / fake-swapchain-buffer lines the FG swapchain verdict is read from.
+    // "off" is a performance A/B: SL's log callback formats and hands over strings from inside
+    // the present path. Takes effect on the next game start (slInit runs once).
+    inline Item<std::string> DlssgSlLogLevel { "DLSSG", "SlLogLevel", "verbose" };
+    // sl::Preferences::applicationId, decimal or 0x-hex; "0" (default) keeps the engine
+    // identity (eUnreal + our projectId). A non-zero id REPLACES that identity, because
+    // sl_core_types.h presents the two as alternatives and because replicating OptiScaler's
+    // proxy exactly is the point: it sends 0x0F71CA1E and no engine identity, and on this GPU
+    // it was answered with MultiFrameCountMax = 5 and a six-buffer FG chain where we get 1 and
+    // two buffers (Addendum 21). Takes effect on the next game start.
+    inline Item<std::string> DlssgSlApplicationId { "DLSSG", "SlApplicationId", "0" };
+    // slSetFeatureLoaded(kFeatureDLSS_G, true) immediately before every swapchain creation is
+    // forwarded, the way OptiScaler's DLSS-G backend does it. Off by default: an extra
+    // Streamline call in the creation path, and sl_core_api.h requires that no other DXGI/D3D
+    // call runs in parallel with it.
+    inline Item<bool> DlssgSlSetFeatureLoaded { "DLSSG", "SlSetFeatureLoaded", false };
+    // Whether the two buffers we do not have (kBufferTypeBackbuffer, kBufferTypeUIColorAndAlpha)
+    // are tagged with a null resource - the explicit "not provided" for two tags Streamline
+    // registers as REQUIRED. true is the behaviour every session so far ran with; false drops
+    // them from the tag list entirely.
+    inline Item<bool> DlssgNullTags { "DLSSG", "NullTags", true };
+    // The eRenderSubmitStart/End PCL pair around our own submission. That pair describes a
+    // RENDER submission, and what it brackets on this port is the present-path payload - so it
+    // is an A/B candidate. slReflexSleep and the present markers are unaffected.
+    inline Item<bool> DlssgRenderSubmitMarkers { "DLSSG", "RenderSubmitMarkers", true };
 
     // The generic engine console-variable injector: a comma separated list of "name=value"
     // pairs written to the engine console once a world exists, e.g.

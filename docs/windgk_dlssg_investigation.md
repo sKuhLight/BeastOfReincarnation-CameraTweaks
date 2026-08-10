@@ -1593,3 +1593,137 @@ Zustand nach erstem Engagement), auch 46 = Verdächtiger liegt vor dem FG-Start.
 9–12 ms ohne FG → 20–25 ms mit FG ist der erwartete Preis der Interpolation: DLSS-G hält
 den echten Frame zurück, bis der generierte dazwischengeschoben ist (~ein Frametime-Aufschlag
 plus Pacing). Reflex holt davon bereits das Meiste zurück; weniger geht mit 2x-FG nicht.
+
+## Addendum 22: Warum FG nicht skaliert — Pipeline-Modell, Kandidaten-Rangliste, [FG-time]-Instrumentierung (2026-08-10)
+
+Ausgangsfrage (docs/fg-performance-investigation-prompt.md): Mit FG werden ~80–118 fps
+presented bei GPU 75–85 % und CPU-Gesamt ~30 % — nichts ist gesättigt, trotzdem skaliert
+es nicht. Die Base-Rate fällt mit FG um 25–40 %. Dieses Addendum ist die statische
+Analyse (fünf parallele Quell-/Log-/Referenz-Reviews, kreuzverifiziert); die Feldmessung
+dazu beschreibt `docs/fg-measurement-playbook.md`.
+
+### 22.1 Das Pipeline-Modell: ein Thread trägt alles, und der Present blockiert ihn
+
+Drei log-belegte Tatsachen ergeben zusammen das Modell:
+
+1. **Alles läuft auf EINEM Thread.** EvaluateFeature (Upscale), unsere SL-Submission,
+   `slDLSSGSetOptions`, der State-Poll UND sl.dlss_g's `presentCommon` melden dieselbe
+   Thread-Id (Erfolgslauf: 45076; aktueller Feldlauf: 32896 — `dlfgPresent.cpp:800`
+   und unsere Query-Zeile). Es gibt keinen Overlap zwischen „Frame produzieren" und
+   „Frame präsentieren".
+2. **Unser Present-Hook sitzt auf der SL-Proxy-Swapchain** (gfxinit.cpp: Upgrade first,
+   hook second). Der „Original-Present", den der Detour forwarded (swapchain.cpp:306),
+   IST sl.dlss_g: Composition des generierten Frames, beide echten Presents und das
+   Flip-Metering-Pacing laufen **synchron innerhalb dieses Aufrufs**.
+3. **`eBlockPresentingClientQueue` ist alternativlos.** sl_dlss_g.h:57–64: die
+   präsentierende Client-Queue wird blockiert, bis die DLSSG-Workload fertig ist;
+   `eBlockNoClientQueues` ist Vulkan-only und fällt auf D3D12 zurück. OptiScaler fährt
+   denselben Modus.
+
+Base-Rate = 1 / (CPU-Frame-Produktion + Present-Block). Wächst der Present-Block, fällt
+die Base-Rate, ohne dass GPU oder CPU gesättigt erscheinen — exakt die Feldsignatur.
+Die Arithmetik der Feldwerte zeigt außerdem: presented = exakt 2 × rendered
+(118 = 2×59; 124 = 2×62). **FG lässt keine Frames aus** — stille
+shouldInterpolate-Aussetzer (20.3) sind als Ursache des stationären Verlusts widerlegt;
+der komplette Verlust sitzt in der Base-Rate.
+
+### 22.2 Der härteste neue Befund: 2 statt 6 interne FG-Puffer (NGX-Identität)
+
+Log-Diff Erfolgslauf vs. OptiScaler-Referenz (beide Snippet 310.7.0, dieselbe 4070 Ti,
+dieselbe Spielanforderung BufferCount 3 / Flags 0x802):
+
+| | wir | OptiScaler-Referenz |
+|---|---|---|
+| `slOnPluginStartup` | „Multi-frame **not** supported, max generated frames **1** (SL Plugin supports 5, NGX feature supports **1**)" | „Multi-frame supported, max generated frames **5** (… NGX feature supports **5**)" |
+| `linkSwapchainToCmdQueue` | „buffers **2** (requested 3)" | „buffers **6** (requested 3)" |
+| `cloneFakeBuffers` | bufferCount=**2** | bufferCount=**6** |
+| Dynamic MFG | not supported | supported |
+| NGX-App-Id | 86AA7B4 | 2A2D8352 |
+
+Die Puffer-Formel ist seit Addendum 20.1 disassembliert: `buffers =
+min(maxNumFramesToGenerate + 1, 6)`, gespeist allein aus der NGX-Capability
+`DLSSG.MultiFrameCountMax`. Unsere Identität (applicationId 0 + eUnreal + projectId,
+streamline.cpp:705–708) bekommt vom Treiber 1; OptiScalers Streamline-Proxy meldet sich
+mit `applicationId = 0x0F71CA1E` (OptiScaler/proxies/Streamline_Proxy.h:301) und bekommt 5.
+Addendum 19/20 hat belegt, dass die Pufferzahl kein FUNKTIONS-Gate ist (FG generiert mit 2).
+Für die PERFORMANCE ist sie aber genau der Vorlauf, den das Pacing hat: beide Läufe heben
+bei FG-Ein `SetMaximumFrameLatency` auf 2 (`throttleFlipQueue`), und eine Latenzgrenze 2
+gegen einen 2er-Ring heißt: der präsentierende (= alles tragende) Thread wartet im Present
+auf freie Flip-Slots. Die Referenz puffert dasselbe Warten in einem 6er-Ring.
+→ A/B-Schalter `[DLSSG] SlApplicationId` (Messplan M3). Erfolgskriterium ist eine einzige
+Log-Zeile: kippt „buffers 2 (requested 3)" auf 6 und „NGX feature supports 1" auf 5?
+
+### 22.3 Kandidaten-Rangliste (Beweisstand nach der statischen Runde)
+
+1. **Present-Block durch synchrone FG-Arbeit + Pacing im Present-Call** (22.1) —
+   strukturell sicher, Größe unbekannt. Quantifizierung: `[FG-time]` present-Bucket.
+   Nicht abschaltbar; Milderung nur über 2./3./6.
+2. **2er-Puffer-Ring wegen NGX-Identität** (22.2) — härtester behebbarer Kandidat.
+   Test: M3 (`SlApplicationId = 0x0F71CA1E`), ggf. + M4 (`SlSetFeatureLoaded`).
+3. **HUDLessColor-Zusatzpfad**: Wir taggen per Default HUDLess (NGX-Output, 5120×1440
+   R16G16B16A16F) + zwei nullptr-Tags; die Referenz lief nachweislich mit GENAU ZWEI Tags
+   (Depth, MVecs — OptiScalers FGHUDFix ist default false). Jede HUDLess-Rekomposition ist
+   GPU-Arbeit im geblockten Fenster. Test: M2 (`TagHudLess = false`), M6 (`NullTags = false`).
+4. **Reflex-Limiter/Sleep-Interaktion unter FG**: Der aktuelle Feldlauf (13:49) fuhr
+   `ReflexFpsLimit = 115` + `ReflexBoost = true`. Vor FG-Start rendert er frei 129–142 fps
+   (Limiter nachweislich nicht bindend: erlaubt wären 230 Presents/s), nach FG-Start rastet
+   die Rate brettflach auf 61,7–62,2 fps mit Evaluate-Abständen in einem engen
+   15,1–17,3-ms-Band ein — eine Pacer-Signatur, kein Last-Rauschen. Ob der Frame-Start-Sleep
+   (bei Limit > 0 blockiert er wirklich, 78c441c) oder das Present-Pacing die 16 ms setzt,
+   trennt `[FG-time]` (sleep- vs. present-Bucket). Tests: M0 (Limit 0, Boost aus) vs. M8.
+5. **Eigenanteil des Mods** (~10 SL-Roundtrips pro Present inkl. `slDLSSGSetOptions` jede
+   Frame): erwartet < 100 µs, war aber nie gemessen. `[FG-time]` submit/setopt/tags/const/
+   token-Buckets beziffern ihn; darüber A/B M5 (`RenderSubmitMarkers = false`).
+6. **Ressourcen-Lifecycle**: Wir taggen eValidUntilPresent + null-CmdList aus dem Present;
+   OptiScaler taggt Depth/MVecs mit eOnlyValidNow + Spiel-CmdList aus dem Render-Pass
+   (Streamline kopiert dann selbst). Folge-Experiment NUR falls 2.+3. nichts erklären —
+   größerer Umbau, Overlap-Gewinn unklar, weil die Client-Queue ohnehin geblockt wird.
+7. **Versteckter gesättigter Kern**: CPU-Gesamt 30 % kann einen 100-%-Kern verstecken.
+   `[FG-time]` loggt pro Sekunde max-Kern-% und Present-Thread-Busy-% (Spin vs. Block).
+
+**Widerlegt in dieser Runde** (nicht erneut verfolgen):
+- SL-eVerbose-Logging als Dauerkosten: im Steady-State ist SL praktisch still
+  (6 Zeilen in 70 s); es bleibt nur Hitch-Quelle bei Zeilen-Bündeln. (Schalter
+  `SlLogLevel` existiert jetzt trotzdem für saubere A/Bs.)
+- Stille FG-Aussetzer als Ursache des stationären Verlusts (presented = exakt 2×rendered).
+- Flip-Metering-Renegotiation IM FG-Fenster: nicht belegbar; die einzige WARN
+  („FC feedback: 1") lag 22 s NACH dem FG-Aus. Auf Ada läuft Metering über NvAPI
+  SetFlipConfig V2, beide Läufe erreichen 'good'.
+- `numFramesActuallyPresented` als Ratenmaß: sättigt bei 2 pro Sample. Sauberes Maß in
+  derselben Zeile: der `inputsFence`-Wert tickt einmal pro FG-verarbeitetem Realframe.
+
+### 22.4 Die [FG-time]-Instrumentierung
+
+Pro Sekunde eine Zeile (Schalter `[DLSSG] PresentTimingLog`, Default true, Budget 900
+Zeilen), unabhängig von FG-Zustand und SubmitFromPresent. Zerlegung jedes realen Presents
+mit QPC (µs):
+
+- `gap` — Detour-Eintritt minus Ende des Vorframes: Zeit, die das Spiel braucht, um den
+  nächsten Frame zu produzieren (Simulation + Render + Upscale).
+- `submit` — unsere komplette Vorarbeit (Token, Marker, Tags, Constants, Options, ggf.
+  Frame-Start-Sleep) bis unmittelbar vor dem Forward.
+- `present` — der Forward selbst = sl.dlss_g-Composition + Pacing + beide echten Presents
+  (+ ReShade + DXGI darunter). **Der Verdachts-Bucket.**
+- `post` — ePresentEnd + ggf. Post-Present-Sleep + ViewState::BeginFrame.
+- Subserien: `sleep`, `setopt`, `tags`, `const`, `token` (einzeln getimte SL-Calls).
+- Pro Fenster: Present-Thread-Busy-% (GetThreadTimes: hoch = Spin, niedrig = Block) und
+  max-Kern-% über alle Kerne (NtQuerySystemInformation).
+
+Lesarten: `present p95 >> submit p95` → der Verlust liegt in sl.dlss_g, nicht bei uns.
+`sleep` im ms-Bereich → Limiter/Reflex-Pacing. `gap p95 ≈ Frametime` bei kleinem
+`present` → das Spiel selbst liefert nicht schneller. Frametime der Base-Rate ≈
+gap + submit + present + post (Konsistenzcheck; die Summe liegt ein paar µs unter der
+echten Frametime, weil die gap-Uhr erst NACH der Aggregator-Arbeit — inkl. des
+Sekunden-Flushs — startet, damit die Messung sich nicht selbst in die gap-Serie bucht).
+
+### 22.5 Offene Enden aus der statischen Runde
+
+- Der ~46-fps-Pacer (21.3) ist weiterhin nie nachgemessen; der aktuelle Feldlauf zeigt
+  mit Limit 115 ein strukturell gleiches Plateau bei 62. M0 vs. M8 im Playbook deckt ihn ab.
+- Warum dieselbe GPU derselben Snippet-Version je nach App-Id 1 vs. 5 meldet
+  (Treiber-Profil? DRS?), bleibt offen — für uns zählt nur, ob der Schalter die
+  Puffer-Zeile kippt.
+- Ob sl.reflex unsere eRenderSubmit-Marker bei `useMarkersToOptimize = false` überhaupt
+  auswertet, ist aus den Headern nicht belegbar (M5 misst es).
+- NGX-Descriptor-Heap-Wraparound (3× im FG-Fenster, je ~10–18 s Abstand, in der Referenz
+  nie) bleibt als Hitch-Verdächtiger notiert, erklärt aber keine Dauerrate.

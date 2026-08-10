@@ -83,6 +83,13 @@ namespace SwapChainFix
         // swapchain is windowed. This is what lets frame generation run uncapped on a
         // fixed-refresh display instead of being paced down to the refresh rate.
         bool allowTearing = false;
+
+        // [DLSSG] SlSetFeatureLoaded. Calls slSetFeatureLoaded(kFeatureDLSS_G, true)
+        // immediately before a swapchain creation is forwarded, which is where OptiScaler's
+        // DLSS-G backend calls it (DLSSG_Dx12.cpp:210). Off by default: it is an extra
+        // Streamline call in the creation path of every swapchain, and sl_core_api.h warns
+        // that no other DXGI/D3D call may run in parallel with it.
+        bool setDlssgFeatureLoaded = false;
     };
 
     // "[BoR][SC]". Must be called before OnFactoryCreated to have any effect.

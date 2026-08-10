@@ -9,6 +9,7 @@
 #include <dxgi.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -76,6 +77,7 @@ namespace Streamline
             PFun_slSetD3DDevice*           SetD3DDevice           = nullptr;
             PFun_slGetNewFrameToken*       GetNewFrameToken       = nullptr;
             PFun_slUpgradeInterface*       UpgradeInterface       = nullptr;
+            PFun_slSetFeatureLoaded*       SetFeatureLoaded       = nullptr;
         };
 
         SlApi Sl{};
@@ -97,6 +99,7 @@ namespace Streamline
             { "slSetD3DDevice",           reinterpret_cast<void**>(&Sl.SetD3DDevice),           "hands the D3D12 device to SL (P3) - resolved only" },
             { "slGetNewFrameToken",       reinterpret_cast<void**>(&Sl.GetNewFrameToken),       "frame token for tagging and constants (P4) - resolved only" },
             { "slUpgradeInterface",       reinterpret_cast<void**>(&Sl.UpgradeInterface),       "turns a real DXGI object into an SL proxy in place (P6, FactoryMode = upgrade)" },
+            { "slSetFeatureLoaded",       reinterpret_cast<void**>(&Sl.SetFeatureLoaded),       "marks a feature loaded before swapchain creation ([DLSSG] SlSetFeatureLoaded)" },
         };
 
         HMODULE interposerModule = nullptr;
@@ -650,6 +653,62 @@ namespace Streamline
             }
         }
 
+        // [DLSSG] SlLogLevel. Case-insensitive; an unrecognised value keeps verbose and says
+        // so, because a silently lowered log level takes the swapchain-buffer verdict, the
+        // DLSS-G capability answers and sl.dlss_g's own Reflex complaints with it - the three
+        // things every finding of this port so far was read out of.
+        sl::LogLevel ParseLogLevel(const LogSink& log, const std::string& value, const char*& name)
+        {
+            std::string lower = value;
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                           [](unsigned char c) { return static_cast<char>(::tolower(c)); });
+
+            if (lower == "off")  { name = "eOff";     return sl::LogLevel::eOff; }
+            if (lower == "info") { name = "eDefault"; return sl::LogLevel::eDefault; }
+
+            if (lower != "verbose")
+                log(std::format("[DLSSG] SlLogLevel = \"{}\" is not one of \"off\" / \"info\" / \"verbose\" - "
+                                "falling back to \"verbose\".", value));
+
+            name = "eVerbose";
+            return sl::LogLevel::eVerbose;
+        }
+
+        // [DLSSG] SlApplicationId. strtoull with base 0, so "0x0F71CA1E" and "259115550" are
+        // the same value. 0 = keep the engine identity. A non-numeric value parses to 0 and is
+        // reported rather than guessed at; nothing here can fail in a way that stops slInit.
+        //
+        // 64-bit on purpose, even though the field is 32: unsigned long is 32 bits on MSVC, so
+        // strtoul saturates at 0xFFFFFFFF and the range check below could never fire - a typo
+        // with one digit too many would have gone out as 4294967295. strtoull saturates a full
+        // 32 bits higher, which makes the check the real guard it was meant to be. A leading '-'
+        // is rejected before the parse: strtoull is specified to WRAP a negative literal, so
+        // "-1" would arrive as a value that looks perfectly plausible in the log.
+        uint32_t ParseApplicationId(const LogSink& log, const std::string& value)
+        {
+            if (value.empty()) return 0;
+
+            const size_t firstChar = value.find_first_not_of(" \t");
+            if (firstChar != std::string::npos && value[firstChar] == '-') {
+                log(std::format("[DLSSG] SlApplicationId = \"{}\" is negative - an application id is unsigned, so "
+                                "this is treated as 0, i.e. the engine identity is kept.", value));
+                return 0;
+            }
+
+            const unsigned long long parsed = std::strtoull(value.c_str(), nullptr, 0);
+            if (parsed == 0 && value != "0" && value != "0x0" && value != "0X0") {
+                log(std::format("[DLSSG] SlApplicationId = \"{}\" does not parse as a number (decimal or 0x-hex) - "
+                                "treated as 0, i.e. the engine identity is kept.", value));
+                return 0;
+            }
+            if (parsed > 0xFFFFFFFFull) {
+                log(std::format("[DLSSG] SlApplicationId = \"{}\" does not fit in the 32-bit field - treated as 0.",
+                    value));
+                return 0;
+            }
+            return static_cast<uint32_t>(parsed);
+        }
+
         // Fills sl::Preferences exactly as sl_core_types.h declares it and logs every
         // single field, so the log alone is enough to judge whether the call was right.
         sl::Preferences BuildPreferences(const LogSink& log, const std::filesystem::path& payloadDirectory)
@@ -657,9 +716,12 @@ namespace Streamline
             pluginPathStorage = payloadDirectory.wstring();
             pluginPathList[0] = pluginPathStorage.c_str();
 
+            const char*        logLevelName = "eVerbose";
+            const sl::LogLevel logLevel     = ParseLogLevel(log, tuning.logLevel, logLevelName);
+
             sl::Preferences preferences{};
             preferences.showConsole        = false;
-            preferences.logLevel           = sl::LogLevel::eVerbose;
+            preferences.logLevel           = logLevel;
             preferences.pathsToPlugins     = pluginPathList;
             preferences.numPathsToPlugins  = 1;
             preferences.pathToLogsAndData  = nullptr;   // no file logging by SL itself
@@ -702,16 +764,45 @@ namespace Streamline
 
             preferences.featuresToLoad     = FeaturesToLoad().data();
             preferences.numFeaturesToLoad  = static_cast<uint32_t>(FeaturesToLoad().size());
-            preferences.applicationId      = 0;         // we have no NVIDIA app id -> engine/project identify us
-            preferences.engine             = sl::EngineType::eUnreal;
-            preferences.engineVersion      = EngineVersion;
-            preferences.projectId          = ProjectId;
+
+            //
+            // WHO WE SAY WE ARE - and why it is one or the other, never both.
+            //
+            // sl_core_types.h documents the two fields as alternatives: applicationId is
+            // "Optional - Id provided by NVIDIA, if not specified then engine type and version
+            // are required", and engine is "Optional - Type of the rendering engine used, if
+            // not specified then applicationId is required". Nothing in the header forbids
+            // sending both, but the point of [DLSSG] SlApplicationId is to replicate
+            // OptiScaler's Streamline proxy EXACTLY - it passes 0x0F71CA1E
+            // (OptiScaler/proxies/Streamline_Proxy.h:301) and no engine identity at all - so an
+            // id set here replaces the identity instead of joining it. On the same GPU that
+            // proxy was answered with MultiFrameCountMax = 5 and a six-buffer FG chain, while
+            // our engine identity gets 1 and two buffers (Addendum 21); which of the two
+            // identities the driver profile keys on is precisely what this switch tests.
+            //
+            const uint32_t applicationId = ParseApplicationId(log, tuning.applicationId);
+            if (applicationId != 0) {
+                preferences.applicationId = applicationId;
+                // engine stays eCustom (the header default) and engineVersion/projectId stay
+                // nullptr - see above.
+            }
+            else {
+                preferences.applicationId = 0;
+                preferences.engine        = sl::EngineType::eUnreal;
+                preferences.engineVersion = EngineVersion;
+                preferences.projectId     = ProjectId;
+            }
             preferences.renderAPI          = sl::RenderAPI::eD3D12;
 
             log("sl::Preferences (official 2.12.0 layout, every field explicit):");
             log(std::format("  structType/structVersion = {{1CA10965-BF8E-432B-8DA1-6716D879FB14}} / {}", preferences.structVersion));
             log(std::format("  showConsole        = false"));
-            log(std::format("  logLevel           = eVerbose ({})", static_cast<uint32_t>(preferences.logLevel)));
+            log(std::format("  logLevel           = {} ({}) - [DLSSG] SlLogLevel = \"{}\"{}",
+                logLevelName, static_cast<uint32_t>(preferences.logLevel), tuning.logLevel,
+                preferences.logLevel == sl::LogLevel::eVerbose
+                    ? ""
+                    : ". Below eVerbose Streamline stops writing the cloneFakeBuffers / fake-swapchain-buffer lines,"
+                      " so the \"FG swapchain buffers:\" verdict will report NO VERDICT"));
             log(std::format("  pathsToPlugins[0]  = {}", WideToUtf8(pluginPathStorage)));
             log(std::format("  numPathsToPlugins  = {}", preferences.numPathsToPlugins));
             log("  pathToLogsAndData  = nullptr (SL writes no log file of its own; everything arrives through the callback)");
@@ -738,10 +829,23 @@ namespace Streamline
                                               " NGX, not through SL - [DLSSG] SlLoadDlssFeature)"));
             for (const sl::Feature feature : FeaturesToLoad())
                 log(std::format("    feature {:<5} {}", feature, FeatureName(feature)));
-            log(std::format("  applicationId      = {} (none; engine + projectId identify this integration)", preferences.applicationId));
-            log(std::format("  engine             = eUnreal ({}), engineVersion = \"{}\"",
-                static_cast<uint32_t>(preferences.engine), EngineVersion));
-            log(std::format("  projectId          = {} (our own id, NOT the one of the Nexus proxy)", ProjectId));
+            if (applicationId != 0) {
+                log(std::format("  applicationId      = {} (0x{:08X}) - [DLSSG] SlApplicationId. This REPLACES the "
+                                "engine identity: sl_core_types.h calls the two alternatives (\"if not specified then "
+                                "engine type and version are required\" / \"...then applicationId is required\"), and "
+                                "OptiScaler's Streamline proxy sends an id and nothing else.",
+                    preferences.applicationId, preferences.applicationId));
+                log(std::format("  engine             = eCustom ({}), engineVersion = nullptr, projectId = nullptr "
+                                "(deliberately unset - the id above identifies us)",
+                    static_cast<uint32_t>(preferences.engine)));
+            }
+            else {
+                log(std::format("  applicationId      = {} (none; engine + projectId identify this integration - set "
+                                "[DLSSG] SlApplicationId to send an id instead)", preferences.applicationId));
+                log(std::format("  engine             = eUnreal ({}), engineVersion = \"{}\"",
+                    static_cast<uint32_t>(preferences.engine), EngineVersion));
+                log(std::format("  projectId          = {} (our own id, NOT the one of the Nexus proxy)", ProjectId));
+            }
             log(std::format("  renderAPI          = eD3D12 ({})", static_cast<uint32_t>(preferences.renderAPI)));
 
             return preferences;
@@ -1064,6 +1168,21 @@ namespace Streamline
     void* Device()
     {
         return deviceForSl.load(std::memory_order_acquire);
+    }
+
+    bool SetDlssgFeatureLoaded(bool loaded, int& resultCode, const char*& resultName)
+    {
+        // Fail-closed on both preconditions: without an initialised SDK there is no feature
+        // manager to talk to, and without the export there is nothing to call. The caller
+        // logs the refusal once - see the note in the header about the two conditions
+        // sl_core_api.h attaches to this entry point.
+        if (!Sl.SetFeatureLoaded || !IsInitialised())
+            return false;
+
+        const sl::Result result = Sl.SetFeatureLoaded(sl::kFeatureDLSS_G, loaded);
+        resultCode = static_cast<int>(result);
+        resultName = ResultName(result);
+        return true;
     }
 
     bool UpgradeInterface(void** object, int& resultCode, const char*& resultName)
