@@ -667,20 +667,34 @@ namespace GfxInit
             const auto start = std::chrono::steady_clock::now();
 
             bool ok = false;
+            bool busy = false;
             try {
-                ok = Streamline::EnsureInitialised();
+                ok = Streamline::EnsureInitialised(&busy);
             }
             catch (...) {
                 ok = false;
+                busy = false;
             }
 
             const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - start).count();
 
             Log(std::format("{}: Streamline::EnsureInitialised() = {} after {} ms  <== that is the startup hitch this "
-                            "wrapper costs, measured.", who, ok ? "OK" : "FAILED", elapsed));
+                            "wrapper costs, measured.", who, ok ? "OK" : (busy ? "BUSY" : "FAILED"), elapsed));
 
             if (!ok) {
+                // BUSY says nothing about whether Streamline works: the SDK is mid-init, either
+                // on this very thread (slInit calling back into our dxgi export) or on another
+                // one. Tripping the emergency brake for that is what killed frame generation for
+                // the whole first dxgi-proxy session. Serve THIS call without Streamline and
+                // stay armed.
+                if (busy) {
+                    Log(std::format("{}: Streamline is busy initialising - this ONE call is served without it and the "
+                                    "redirection STAYS ARMED. Nothing is broken; the next call gets the initialised "
+                                    "SDK.", who));
+                    return false;
+                }
+
                 DisableRedirect(std::format("Streamline could not be initialised when {} needed it", who));
                 return false;
             }
@@ -1092,9 +1106,47 @@ namespace GfxInit
             return address;
         }
 
-        HRESULT CreateFactoryCommon(const char* name, WrapperTarget& slot, UINT flags, bool hasFlags,
-                                    REFIID riid, void** ppFactory)
+        // Did this factory call come out of Streamline itself? Two independent answers, because
+        // there are two ways it can happen and only the first one is on the init thread.
+        bool CallerIsStreamline(const void* returnAddress)
         {
+            if (!returnAddress) return false;
+            return IsStreamlineModule(AddressOwnerFile(returnAddress));
+        }
+
+        HRESULT CreateFactoryCommon(const char* name, WrapperTarget& slot, UINT flags, bool hasFlags,
+                                    REFIID riid, void** ppFactory, const void* returnAddress)
+        {
+            //
+            // Streamline calling back into us. sl.common.dll STATICALLY IMPORTS
+            // dxgi.dll!CreateDXGIFactory, so in dxgi.dll proxy mode that import binds to our own
+            // export and slInit's own adapter enumeration arrives HERE - on the init thread,
+            // while slInit is still running. Interposing Streamline's own bring-up call is
+            // meaningless (it would hand SL a proxy of itself) and asking EnsureStreamlineReady
+            // about it re-enters slInit, which is exactly what tripped the emergency brake and
+            // killed frame generation for the whole first proxy-mode session.
+            //
+            // Such a call gets the plain system factory: nothing is upgraded, no swapchain hook
+            // is installed on it, and the redirection state is not touched.
+            //
+            if (Streamline::InitialisingOnThisThread() || CallerIsStreamline(returnAddress)) {
+                void* direct = FromSystem(KindDxgi, name);
+
+                if (RecordAndAskToLog(std::format("slbypass!{}", name))) {
+                    Log(std::format("{}: BYPASS - the caller is Streamline itself ({}). Forwarding to the real "
+                                    "dxgi.dll at 0x{:016x} unchanged: no upgrade, no swapchain hook, redirection "
+                                    "left armed. sl.common.dll imports dxgi.dll!CreateDXGIFactory, so in proxy mode "
+                                    "this is expected, not a problem.",
+                        name, DescribeAddressOwner(returnAddress), reinterpret_cast<uintptr_t>(direct)));
+                }
+
+                if (!direct) return E_FAIL;
+
+                return hasFlags
+                    ? reinterpret_cast<HRESULT (WINAPI*)(UINT, REFIID, void**)>(direct)(flags, riid, ppFactory)
+                    : reinterpret_cast<HRESULT (WINAPI*)(REFIID, void**)>(direct)(riid, ppFactory);
+            }
+
             EnsureStreamlineReady(name);
 
             // In upgrade mode the call must NOT go through the interposer: the whole point is
@@ -1379,19 +1431,25 @@ namespace GfxInit
             return hr;
         }
 
+        // _ReturnAddress() has to be taken HERE, in the frame the caller actually returns to -
+        // one level deeper it would only ever name this module. It is the only way to tell a
+        // factory call made by the game apart from one made by Streamline.
         HRESULT WINAPI CreateDXGIFactory_Hook(REFIID riid, void** ppFactory)
         {
-            return CreateFactoryCommon("CreateDXGIFactory", targetCreateDXGIFactory, 0, false, riid, ppFactory);
+            const void* caller = _ReturnAddress();
+            return CreateFactoryCommon("CreateDXGIFactory", targetCreateDXGIFactory, 0, false, riid, ppFactory, caller);
         }
 
         HRESULT WINAPI CreateDXGIFactory1_Hook(REFIID riid, void** ppFactory)
         {
-            return CreateFactoryCommon("CreateDXGIFactory1", targetCreateDXGIFactory1, 0, false, riid, ppFactory);
+            const void* caller = _ReturnAddress();
+            return CreateFactoryCommon("CreateDXGIFactory1", targetCreateDXGIFactory1, 0, false, riid, ppFactory, caller);
         }
 
         HRESULT WINAPI CreateDXGIFactory2_Hook(UINT flags, REFIID riid, void** ppFactory)
         {
-            return CreateFactoryCommon("CreateDXGIFactory2", targetCreateDXGIFactory2, flags, true, riid, ppFactory);
+            const void* caller = _ReturnAddress();
+            return CreateFactoryCommon("CreateDXGIFactory2", targetCreateDXGIFactory2, flags, true, riid, ppFactory, caller);
         }
 
         //
@@ -2309,7 +2367,28 @@ namespace GfxInit
         realDxgi.store(reinterpret_cast<uintptr_t>(module), std::memory_order_relaxed);
     }
 
-    bool ProxyCreateFactory(int version, unsigned int flags, const void* riid, void** ppFactory, long* result)
+    int RedirectionState()
+    {
+        if (redirectDisabled.load(std::memory_order_relaxed)) return 2;
+        return redirectArmed.load(std::memory_order_acquire) ? 1 : 0;
+    }
+
+    const char* RedirectionStateText()
+    {
+        switch (RedirectionState()) {
+        case 1:  return "armed";
+        case 2:  return "switched off permanently by an earlier failure";
+        default: return "not armed yet";
+        }
+    }
+
+    bool FactoryCallIsFromStreamline(const void* returnAddress)
+    {
+        return Streamline::InitialisingOnThisThread() || CallerIsStreamline(returnAddress);
+    }
+
+    bool ProxyCreateFactory(int version, unsigned int flags, const void* riid, void** ppFactory, long* result,
+                            const void* returnAddress)
     {
         if (!result || !riid) return false;
 
@@ -2324,13 +2403,16 @@ namespace GfxInit
 
         switch (version) {
         case 0:
-            *result = CreateFactoryCommon("CreateDXGIFactory", targetCreateDXGIFactory, 0, false, iid, ppFactory);
+            *result = CreateFactoryCommon("CreateDXGIFactory", targetCreateDXGIFactory, 0, false, iid, ppFactory,
+                                          returnAddress);
             return true;
         case 1:
-            *result = CreateFactoryCommon("CreateDXGIFactory1", targetCreateDXGIFactory1, 0, false, iid, ppFactory);
+            *result = CreateFactoryCommon("CreateDXGIFactory1", targetCreateDXGIFactory1, 0, false, iid, ppFactory,
+                                          returnAddress);
             return true;
         case 2:
-            *result = CreateFactoryCommon("CreateDXGIFactory2", targetCreateDXGIFactory2, flags, true, iid, ppFactory);
+            *result = CreateFactoryCommon("CreateDXGIFactory2", targetCreateDXGIFactory2, flags, true, iid, ppFactory,
+                                          returnAddress);
             return true;
         default:
             return false;

@@ -68,7 +68,24 @@ namespace Streamline
     // This is the function the graphics wrappers use: the redirection can be armed at
     // process start and the expensive initialisation still happens exactly when the game
     // first needs a redirected entry point.
-    bool EnsureInitialised();
+    //
+    // `busy`, when given, distinguishes the two outcomes that say NOTHING about whether
+    // Streamline works: the call came from the thread that is already inside slInit, or
+    // another thread's initialisation did not finish inside the wait window. A caller must
+    // degrade that ONE call and stay armed - treating it as an SDK failure is what killed
+    // frame generation for a whole session in the first dxgi-proxy run (see the comment on
+    // InitialisingOnThisThread below).
+    bool EnsureInitialised(bool* busy = nullptr);
+
+    // True when the calling thread is the one currently inside slInit.
+    //
+    // Why this is not a theoretical case: sl.common.dll STATICALLY IMPORTS
+    // dxgi.dll!CreateDXGIFactory (checked in its import table). In dxgi.dll proxy mode that
+    // import binds to our own export, so slInit's own adapter enumeration
+    // (commonInterface.cpp getSystemCaps) calls straight back into us, on the init thread,
+    // while slInit is still running. Such a call must get the plain system factory and must
+    // never be interposed.
+    bool InitialisingOnThisThread();
 
     // EnsureInitialised() plus the full diagnostic narration: payload inventory, adapter
     // enumeration, per-feature support/version/requirement queries. There is only one

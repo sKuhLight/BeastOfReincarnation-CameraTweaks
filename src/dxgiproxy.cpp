@@ -64,6 +64,17 @@ namespace DxgiProxy
     static std::atomic<HMODULE> reshadeModule{ nullptr };
     static std::atomic<bool>    attachRan{ false };
 
+    // [DLSSG] Enable, read straight out of the INI at attach time. Config::DlssgEnable would
+    // answer with its default until the Main thread has parsed the file, and this decides
+    // whether a pass-through is a harmless note or the one warning that says frame generation
+    // is dead for this session.
+    static std::atomic<bool> dlssgEnabledInIni{ false };
+
+    // Set at the very end of OnProcessAttach. Until then our own DllMain still holds the loader
+    // lock and no export may block on anything.
+    static std::atomic<bool> attachFinished{ false };
+    static std::atomic<bool> armWaitLogged{ false };
+
     // The three factory entry points are the only ones where a call arriving before the
     // redirection is armed changes anything, so they get one log line each the first time it
     // happens. Frame generation is lost for the session if that fires.
@@ -89,7 +100,7 @@ namespace DxgiProxy
     }
 
     static HMODULE EnsureSystemDxgi();
-    static HRESULT ForwardFactory(int version, UINT flags, REFIID riid, void** ppFactory);
+    static HRESULT ForwardFactory(int version, UINT flags, REFIID riid, void** ppFactory, const void* returnAddress);
 }
 
 // The section has to be declared at file scope. Only read and execute: MSVC refuses to combine
@@ -201,31 +212,33 @@ namespace DxgiProxy
         // ---------------------------------------------------------- the ReShade chainload
         //
 
-        // One key, read with one Win32 call instead of through Config: Config::Init runs on the
-        // Main thread, which is started after the loader has already resolved the game's dxgi
-        // imports, and the chainload has to be finished before that. Pulling the INI parser in
-        // here would also mean running it from DllMain.
-        bool LoadReShadeWanted()
+        // Single keys, read with one Win32 call each instead of through Config: Config::Init
+        // runs on the Main thread, which is started after the loader has already resolved the
+        // game's dxgi imports, and the chainload has to be finished before that. Pulling the INI
+        // parser in here would also mean running it from DllMain.
+        bool ReadIniBool(const wchar_t* section, const wchar_t* key, bool fallback)
         {
             wchar_t value[16]{};
             try {
                 const std::wstring iniPath = (FixPath / (FixName + ".ini")).wstring();
-                GetPrivateProfileStringW(L"Compat", L"LoadReShade", L"true", value,
+                GetPrivateProfileStringW(section, key, fallback ? L"true" : L"false", value,
                                          static_cast<DWORD>(std::size(value)), iniPath.c_str());
             }
             catch (...) {
-                return true;   // the documented default
+                return fallback;
             }
 
             for (wchar_t& c : value)
                 c = static_cast<wchar_t>(::towlower(c));
 
-            return wcscmp(value, L"false") != 0 && wcscmp(value, L"0") != 0;
+            if (wcscmp(value, L"true") == 0 || wcscmp(value, L"1") == 0)  return true;
+            if (wcscmp(value, L"false") == 0 || wcscmp(value, L"0") == 0) return false;
+            return fallback;
         }
 
         void ChainloadReShade()
         {
-            if (!LoadReShadeWanted()) {
+            if (!ReadIniBool(L"Compat", L"LoadReShade", true)) {
                 Note("[Compat] LoadReShade = false - ReShade is not loaded by us. Note that a ReShade dxgi.dll in the "
                      "game folder has been REPLACED by this file, so this really means no ReShade at all.");
                 return;
@@ -374,26 +387,90 @@ namespace DxgiProxy
         return module;
     }
 
-    // Shared body of the three exported factory entry points. `version` is 0, 1 or 2.
-    static HRESULT ForwardFactory(int version, UINT flags, REFIID riid, void** ppFactory)
+    //
+    // The startup barrier.
+    //
+    // In proxy mode the exports are live from the moment the loader resolves the game's dxgi
+    // imports, while the redirection is armed a little later from the Main thread's diagnostics
+    // worker. The measured margin is comfortable (arming lands in the same millisecond the mod
+    // starts, the game's first DXGI activity about 1.4 s later), but "comfortable" is not
+    // "guaranteed" - and getting it wrong costs the whole session's frame generation. So a
+    // factory call that arrives too early waits for the arming instead of silently going through
+    // unredirected.
+    //
+    // Three conditions keep this from ever being able to hang:
+    //   - only while [DLSSG] Enable is true. With frame generation off there is nothing to wait
+    //     for and the pass-through is the correct answer.
+    //   - never for a call that comes out of Streamline (see GfxInit::FactoryCallIsFromStreamline):
+    //     that could be the very thread which still has to do the arming.
+    //   - never before the attach path has finished, i.e. never while the loader lock is held by
+    //     our own DllMain. ReShade's initialisation runs in there.
+    // Plus a hard cap: on timeout the call proceeds unredirected and says so.
+    //
+    constexpr int ArmWaitMs     = 3000;
+    constexpr int ArmPollStepMs = 5;
+
+    static void WaitForArmingIfWorthIt(const void* returnAddress)
+    {
+        if (!dlssgEnabledInIni.load(std::memory_order_relaxed)) return;
+        if (!attachFinished.load(std::memory_order_acquire))    return;
+        if (GfxInit::RedirectionState() != 0)                   return;   // armed or already off
+        if (GfxInit::FactoryCallIsFromStreamline(returnAddress)) return;
+
+        for (int waited = 0; waited < ArmWaitMs; waited += ArmPollStepMs) {
+            Sleep(ArmPollStepMs);
+            if (GfxInit::RedirectionState() == 0) continue;
+
+            if (!armWaitLogged.exchange(true)) {
+                LOG_INFO("Dxgi Proxy: a factory call arrived {} ms before the graphics redirection was armed and "
+                         "waited for it. Frame generation is intact; this is the startup barrier doing its job.",
+                         waited + ArmPollStepMs);
+            }
+            return;
+        }
+
+        if (!armWaitLogged.exchange(true)) {
+            LOG_WARN("Dxgi Proxy: !! waited {} ms for the graphics redirection to be armed and it never happened. "
+                     "This factory call goes through unredirected - frame generation will not attach. Look for the "
+                     "\"P3a mode 2 (redirection)\" lines in the diag log; the arming itself must have failed.",
+                     ArmWaitMs);
+        }
+    }
+
+    // Shared body of the three exported factory entry points. `version` is 0, 1 or 2 and
+    // `returnAddress` is the _ReturnAddress() captured in the export itself.
+    static HRESULT ForwardFactory(int version, UINT flags, REFIID riid, void** ppFactory, const void* returnAddress)
     {
         EnsureSystemDxgi();
+
+        WaitForArmingIfWorthIt(returnAddress);
 
         // First choice: the existing redirection. It is the very same wrapper the IAT and
         // GetProcAddress routes use, so proxy mode does not introduce a second, differently
         // behaving code path - Streamline, the factory upgrade, the swapchain hook and the whole
-        // DLSS-G bring-up happen exactly as in ASI mode.
+        // DLSS-G bring-up happen exactly as in ASI mode. It also owns the decision about calls
+        // that come out of Streamline itself, which is why the return address is handed down.
         long result = 0;
-        if (GfxInit::ProxyCreateFactory(version, flags, &riid, ppFactory, &result))
+        if (GfxInit::ProxyCreateFactory(version, flags, &riid, ppFactory, &result, returnAddress))
             return static_cast<HRESULT>(result);
 
-        // Pass-through. Either frame generation is off (then this is the correct answer) or the
-        // call arrived before the redirection was armed, and then the log has to say so.
+        // Pass-through. With frame generation off this is simply the correct answer; with
+        // [DLSSG] Enable = true it is the ONE line that says frame generation is dead for this
+        // session, so it goes out as a warning and names the reason.
+        const char* suffix = (version == 0) ? "" : ((version == 1) ? "1" : "2");
         if (version >= 0 && version < 3 && !passThroughLogged[version].exchange(true)) {
-            LOG_INFO("Dxgi Proxy: CreateDXGIFactory{} forwarded straight to System32\\dxgi.dll - the graphics "
-                     "redirection was not armed at that moment. Expected while frame generation is off; if [DLSSG] "
-                     "Enable is true, this call was too early and DLSS-G will not attach this session.",
-                     version == 0 ? "" : (version == 1 ? "1" : "2"));
+            if (dlssgEnabledInIni.load(std::memory_order_relaxed)) {
+                LOG_WARN("Dxgi Proxy: !! FRAME GENERATION LOST - CreateDXGIFactory{} was forwarded straight to "
+                         "System32\\dxgi.dll because the graphics redirection is {}. [DLSSG] Enable is true, so this "
+                         "factory is NOT a Streamline proxy and DLSS-G cannot attach to any swapchain made from it. "
+                         "The [BoR][GfxInit] lines in the diag log say why the redirection is in that state.",
+                         suffix, GfxInit::RedirectionStateText());
+            }
+            else {
+                LOG_INFO("Dxgi Proxy: CreateDXGIFactory{} forwarded straight to System32\\dxgi.dll - the graphics "
+                         "redirection is {}. Expected while frame generation is off.",
+                         suffix, GfxInit::RedirectionStateText());
+            }
         }
 
         if (version == 2) {
@@ -437,8 +514,11 @@ namespace DxgiProxy
             }
 
             active.store(true, std::memory_order_release);
-            Note("mode ACTIVE: this module is deployed as dxgi.dll, so the game's DXGI calls arrive through our "
-                 "exports.");
+            dlssgEnabledInIni.store(ReadIniBool(L"DLSSG", L"Enable", false), std::memory_order_relaxed);
+
+            Note(std::format("mode ACTIVE: this module is deployed as dxgi.dll, so every DXGI call in the process "
+                             "arrives through our exports - the game's, ReShade's and Streamline's. [DLSSG] Enable "
+                             "reads {} in the INI.", dlssgEnabledInIni.load(std::memory_order_relaxed)));
 
             // Order matters. The system DLL goes in first so our own forwarding pointers exist
             // whatever ReShade does; ReShade goes in second, and its hooks land on that same
@@ -451,6 +531,10 @@ namespace DxgiProxy
             // A throwing attach path must never take the game's module load down with it.
             Note("the attach path raised an exception - the mode is degraded to whatever was set up until then.");
         }
+
+        // Last, and outside the try: from here on the exports are allowed to block on the
+        // startup barrier, because our DllMain is about to return and release the loader lock.
+        attachFinished.store(true, std::memory_order_release);
     }
 
     void ReportStartup()
@@ -481,19 +565,28 @@ namespace DxgiProxy
 // link line pulls in dxgi.lib, so a function literally called CreateDXGIFactory would collide
 // with the import thunk of the same name.
 //
+// _ReturnAddress() is taken in the exported function itself, which is the only frame where it
+// names the real caller. Everything downstream needs it to tell the game's factory calls apart
+// from Streamline's own (sl.common.dll imports dxgi.dll!CreateDXGIFactory and in this mode that
+// import is us).
+#pragma intrinsic(_ReturnAddress)
+
 extern "C" HRESULT WINAPI BoRCreateDXGIFactory(REFIID riid, void** ppFactory)
 {
-    return DxgiProxy::ForwardFactory(0, 0, riid, ppFactory);
+    const void* caller = _ReturnAddress();
+    return DxgiProxy::ForwardFactory(0, 0, riid, ppFactory, caller);
 }
 
 extern "C" HRESULT WINAPI BoRCreateDXGIFactory1(REFIID riid, void** ppFactory)
 {
-    return DxgiProxy::ForwardFactory(1, 0, riid, ppFactory);
+    const void* caller = _ReturnAddress();
+    return DxgiProxy::ForwardFactory(1, 0, riid, ppFactory, caller);
 }
 
 extern "C" HRESULT WINAPI BoRCreateDXGIFactory2(UINT Flags, REFIID riid, void** ppFactory)
 {
-    return DxgiProxy::ForwardFactory(2, Flags, riid, ppFactory);
+    const void* caller = _ReturnAddress();
+    return DxgiProxy::ForwardFactory(2, Flags, riid, ppFactory, caller);
 }
 
 extern "C" HRESULT WINAPI BoRDXGIGetDebugInterface1(UINT Flags, REFIID riid, void** pDebug)

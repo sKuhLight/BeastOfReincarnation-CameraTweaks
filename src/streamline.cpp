@@ -934,23 +934,34 @@ namespace Streamline
         tuning = newTuning;
     }
 
-    bool EnsureInitialised()
+    bool InitialisingOnThisThread()
     {
+        return initThread.load(std::memory_order_acquire) == GetCurrentThreadId();
+    }
+
+    bool EnsureInitialised(bool* busy)
+    {
+        if (busy) *busy = false;
+
         if (initialised.load(std::memory_order_acquire)) return true;
         if (initFailed.load(std::memory_order_acquire))  return false;
 
         const unsigned long self = GetCurrentThreadId();
         if (initThread.load(std::memory_order_acquire) == self) {
-            // Can only happen if slInit itself came back through one of our wrappers. It
-            // must not deadlock and it must not recurse, so it degrades on the spot.
-            probeLog("!! EnsureInitialised was re-entered on the thread that is already initialising - "
-                     "returning failure instead of deadlocking.");
+            // slInit came back through one of our wrappers - sl.common.dll imports
+            // dxgi.dll!CreateDXGIFactory and in dxgi.dll proxy mode that is us. It must not
+            // deadlock and it must not recurse, so it degrades on the spot. This is BUSY, not
+            // a failure: the SDK is mid-initialisation and will very likely succeed.
+            probeLog("!! EnsureInitialised was re-entered on the thread that is already initialising - returning "
+                     "\"busy\" instead of deadlocking. The caller has to serve this one call without Streamline.");
+            if (busy) *busy = true;
             return false;
         }
 
         if (!initMutex.try_lock_for(std::chrono::seconds(InitWaitSeconds))) {
             probeLog(std::format("!! EnsureInitialised gave up after {} s waiting for another thread's initialisation. "
                                  "This call degrades to the real system function.", InitWaitSeconds));
+            if (busy) *busy = true;
             return false;
         }
 

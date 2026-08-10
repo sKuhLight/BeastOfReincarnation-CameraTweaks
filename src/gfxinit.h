@@ -62,13 +62,32 @@ namespace GfxInit
     // (L"dxgi.dll") answers with US and every wrapper would forward into its own export.
     void SetSystemDxgiModule(void* module);
 
-    // The game called one of our exported CreateDXGIFactory* entry points. `version` is 0, 1
+    // Somebody called one of our exported CreateDXGIFactory* entry points. `version` is 0, 1
     // or 2 (matching CreateDXGIFactory / ...1 / ...2), `flags` only means anything for 2, and
     // `riid` is the caller's REFIID passed as an opaque pointer so this header stays free of
     // the COM/Direct3D headers.
     //
+    // `returnAddress` MUST be the _ReturnAddress() of the exported function itself, i.e. the
+    // address the real caller returns to. It is what separates a factory call made by the game
+    // from one made by Streamline: sl.common.dll statically imports dxgi.dll!CreateDXGIFactory,
+    // so in proxy mode Streamline's own calls land on our export too and must not be interposed.
+    //
     // Returns true when the call was handled (the HRESULT is in `result`), false when the
     // redirection is not armed or has been switched off - the caller then forwards to the
     // system dxgi.dll itself, which is the pass-through the proxy mode degrades to.
-    bool ProxyCreateFactory(int version, unsigned int flags, const void* riid, void** ppFactory, long* result);
+    bool ProxyCreateFactory(int version, unsigned int flags, const void* riid, void** ppFactory, long* result,
+                            const void* returnAddress);
+
+    // 0 = not armed yet, 1 = armed, 2 = switched off permanently by an earlier failure. "Not
+    // armed yet" is the only one worth waiting for; the other two are final answers.
+    int RedirectionState();
+
+    // Why ProxyCreateFactory said no, in words, for the log line the proxy writes.
+    const char* RedirectionStateText();
+
+    // True when this factory call comes out of Streamline itself - either off the thread that
+    // is inside slInit right now, or from an sl.*.dll return address. Such a call must never be
+    // interposed AND must never be made to wait for the redirection to be armed: it can be the
+    // very thread that is supposed to arm it.
+    bool FactoryCallIsFromStreamline(const void* returnAddress);
 }
