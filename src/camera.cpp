@@ -3593,6 +3593,456 @@ namespace Camera
             }
         }
 
+        // ---- [Engine] CVars - survey and generic console-variable injector ---------------
+        //
+        // Two halves that share one mechanism (the game-thread console bridge above) and one
+        // trigger (the first UWorld).
+        //
+        // The SURVEY is read-only and always runs, once per session: a fixed candidate list
+        // of UE5 RHI/parallel-rendering variables is asked for its stringified value, and
+        // every name that answers is written to the log with that value. An unregistered
+        // variable answers with an EMPTY string, which is what makes this a pure read - no
+        // sentinel write, nothing to restore, nothing left behind. The point is a factual
+        // basis: which of these names exist in THIS Shipping build, and what are their
+        // defaults, before anything is changed.
+        //
+        // The INJECTOR is the [Engine] CVars key. It is deliberately dumb: it does not know
+        // what any of these variables mean, it does not validate ranges, and it does not
+        // interpret values - the text right of the "=" is handed to the console verbatim.
+        // What it does provide is the safety net around that: existence check before the
+        // write, the game's own value captured once per name, a readback that turns a
+        // swallowed write into a log line instead of a silent lie, and a restore of every
+        // name that disappears from the list on an F5 reload. A wrong value can still glitch
+        // or hang the game - that is the nature of a raw console write into a render-thread
+        // configuration variable, and the INI says so.
+        //
+        // Everything below is per-entry isolated: a name that does not exist, a write that
+        // is refused, a restore that fails - each costs one log line and leaves the other
+        // entries alone.
+
+        // The performance candidates. UE5 renamed and added several of these across 5.0-5.5
+        // (r.RenderCommandPipe*, r.SceneCulling* are recent; r.RHICmd* go back to UE4), and
+        // the game executable cannot be read from disk on a Game Pass install - so which of
+        // them this build registers can only be found out from inside the process.
+        constexpr const wchar_t* const EngineSurveyVariables[] = {
+            L"r.RHICmdBypass",
+            L"r.RHICmdWidth",
+            L"r.RHICmdUseDeferredContexts",
+            L"r.RHICmdUseParallelAlgorithms",
+            L"r.RHICmdMergeSmallDeferredContexts",
+            L"r.RHICmdMinCmdlistForParallelSubmit",
+            L"r.RHICmdMinDrawsPerParallelCmdList",
+            L"r.RHIThread.Enable",
+            L"r.ParallelBasePass",
+            L"r.ParallelPrePass",
+            L"r.ParallelShadows",
+            L"r.ParallelGatherShadowPrimitives",
+            L"r.ParallelInitDynamicShadows",
+            L"r.ParallelSingleLayerWaterPass",
+            L"r.ParallelTranslucency",
+            L"r.ParallelVelocity",
+            L"r.ParallelShadowsNonWholeScene",
+            L"r.RenderCommandPipeMode",
+            L"r.RenderCommandPipe.SkeletalMesh",
+            L"r.RenderCommandPipe.NiagaraDynamicData",
+            L"r.SceneCulling",
+            L"r.SceneCulling.Async.Query",
+            L"r.SceneCulling.Async.Update",
+            L"r.SceneRenderCleanUpMode",
+            L"a.ParallelAnimEvaluation",
+            L"a.ParallelAnimInterpolation",
+            L"a.ParallelAnimUpdate",
+            L"a.ParallelBlendPhysics",
+            L"a.LerpBoneTransforms.ISPC",
+            L"a.SkinnedAsset.ISPC",
+            L"r.RHICmdFlushRenderThreadTasks",
+            L"r.GTSyncType",
+            L"r.OneFrameThreadLag",
+            L"t.MaxFPS",
+        };
+
+        // Same idea as NgxNegativeControl: a name that cannot possibly be registered. If the
+        // existence test reports a value for it, the test measures something other than
+        // registration - every positive result from the same survey is worthless, and the
+        // injector must not write anything on the strength of it.
+        constexpr const wchar_t* EngineNegativeControl = L"r.BoR.DefinitelyNotRegistered";
+
+        // A readback rarely comes back spelled the way it was written: an int variable
+        // stringifies "8" as "8", a float one as "8.000000". Comparing as text would report
+        // a refusal for a write that landed perfectly, so numbers are compared as numbers -
+        // relative, because these values range from 0 to a frame-time cap.
+        constexpr double ConsoleValueEpsilon = 1e-6;
+
+        // What the game had before our first write, one entry per name we have touched.
+        // Captured ONCE: after the first write the variable holds OUR value, and reading it
+        // again would make the mod's own setting the "original". A handful of entries at
+        // most, so a vector with a linear scan is the whole data structure.
+        struct EngineCVarCapture
+        {
+            std::string key;        // lowercased name, for the case-insensitive lookup
+            std::string name;       // as written in the INI, for the log
+            std::string original;
+        };
+
+        std::vector<EngineCVarCapture> EngineCVarOriginals;
+
+        // One parsed "name=value" pair.
+        struct EngineCVarRequest
+        {
+            std::string key;
+            std::string name;
+            std::string value;
+        };
+
+        bool        EngineSurveyDone = false;
+        bool        EngineConsoleUsable = false;   // survey ran AND the existence test is trustworthy
+        bool        EngineSpecKnown = false;       // a list has been processed at least once
+        std::string EngineSpecApplied;             // the list string that produced the current state
+
+        // The reverse of NarrowAscii. Variable names and their values are ASCII by
+        // construction here - the names are compiled in, and a value is rejected below
+        // unless every character is printable ASCII - so widening is a cast per character.
+        std::wstring WidenAscii(std::string_view text)
+        {
+            std::wstring out;
+            out.reserve(text.size());
+            for (const char c : text)
+                out.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
+            return out;
+        }
+
+        char LowerAsciiChar(char c)
+        {
+            return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+        }
+
+        std::string LowerAscii(std::string_view text)
+        {
+            std::string out;
+            out.reserve(text.size());
+            for (const char c : text)
+                out.push_back(LowerAsciiChar(c));
+            return out;
+        }
+
+        bool EqualsAsciiNoCase(std::string_view a, std::string_view b)
+        {
+            if (a.size() != b.size())
+                return false;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (LowerAsciiChar(a[i]) != LowerAsciiChar(b[i]))
+                    return false;
+            }
+            return true;
+        }
+
+        std::string_view TrimAscii(std::string_view text)
+        {
+            const auto isSpace = [](char c) {
+                return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+            };
+            while (!text.empty() && isSpace(text.front()))
+                text.remove_prefix(1);
+            while (!text.empty() && isSpace(text.back()))
+                text.remove_suffix(1);
+            return text;
+        }
+
+        // Whole-string parse only: "8" and "-1" and "0.500000" are numbers, "8x" and "auto"
+        // are not, and a partially parsed value must not be treated as one.
+        bool ParseConsoleNumber(std::string_view text, double& out)
+        {
+            if (text.empty())
+                return false;
+            const char* last = text.data() + text.size();
+            const auto result = std::from_chars(text.data(), last, out);
+            return result.ec == std::errc{} && result.ptr == last;
+        }
+
+        bool ConsoleValuesEqual(std::string_view a, std::string_view b)
+        {
+            double x = 0.0;
+            double y = 0.0;
+            if (ParseConsoleNumber(a, x) && ParseConsoleNumber(b, y)) {
+                const double magnitude = std::fabs(x) > 1.0 ? std::fabs(x) : 1.0;
+                return std::fabs(x - y) <= ConsoleValueEpsilon * magnitude;
+            }
+            return EqualsAsciiNoCase(a, b);
+        }
+
+        // Empty means "not registered on this build" - see ConsoleVariableExists.
+        std::string ReadConsoleVariable(const wchar_t* name)
+        {
+            return SDK::UKismetSystemLibrary::GetConsoleVariableStringValue(SDK::FString(name)).ToString();
+        }
+
+        // The string twin of the int/float SetConsoleVariable overloads above. Deliberately
+        // named apart from them: the value must NOT go through a numeric round trip, because
+        // that is exactly how "-1" turns into "-1.000000" and a string-valued variable turns
+        // into garbage. Given a separate name so no implicit conversion can pick it by
+        // accident either.
+        void SetConsoleVariableRaw(SDK::UObject* world, const wchar_t* name, const std::string& value)
+        {
+            const std::wstring command = std::format(L"{} {}", name, WidenAscii(value));
+            SDK::UKismetSystemLibrary::ExecuteConsoleCommand(world, SDK::FString(command.c_str()), nullptr);
+        }
+
+        void SurveyEngineConsoleVariables()
+        {
+            EngineSurveyDone = true;
+
+            // Dumper-7's wrappers null-dereference a UFunction that is not in this build, so
+            // the three console functions are resolved by hand before any of them is called.
+            if (!KismetConsoleFunctionsResolved()) {
+                LOG_INFO("Engine CVars: UKismetSystemLibrary does not expose all three console functions on this "
+                         "build - the survey is skipped and [Engine] CVars stays inert.");
+                return;
+            }
+
+            if (ConsoleVariableExists(EngineNegativeControl)) {
+                LOG_INFO("Engine CVars: the survey's negative control reported a value - the existence test does not "
+                         "mean what it should on this build. The survey and [Engine] CVars stay off.");
+                return;
+            }
+
+            EngineConsoleUsable = true;
+
+            LOG_INFO("Engine CVars: read-only survey of {} performance candidates - what THIS build registers, and "
+                     "with which current value:", std::size(EngineSurveyVariables));
+
+            int         found = 0;
+            int         absent = 0;
+            std::string missing;
+
+            for (const wchar_t* name : EngineSurveyVariables) {
+                const std::string value = ReadConsoleVariable(name);
+                if (value.empty()) {
+                    ++absent;
+                    if (!missing.empty())
+                        missing += ", ";
+                    missing += NarrowAscii(name);
+                    continue;
+                }
+
+                ++found;
+                LOG_INFO("Engine CVars:   {} = {}", NarrowAscii(name), value);
+            }
+
+            if (found == 0)
+                LOG_INFO("Engine CVars:   (none of them)");
+
+            LOG_INFO("Engine CVars: not registered on this build ({} of {}): [{}]",
+                     absent, std::size(EngineSurveyVariables), missing.empty() ? "none" : missing);
+        }
+
+        // Splits the INI string into pairs and drops everything that cannot be a console
+        // write. The rejects are logged individually, because a silently ignored entry is
+        // indistinguishable from a variable that had no effect.
+        std::vector<EngineCVarRequest> ParseEngineCVarSpec(const std::string& spec)
+        {
+            std::vector<EngineCVarRequest> requests;
+
+            // A console command is one line of space separated tokens, so a name or value
+            // carrying whitespace or a control character would smuggle extra tokens into the
+            // command. Names additionally have to look like names.
+            const auto isPrintableValue = [](std::string_view text) {
+                for (const char c : text) {
+                    const auto byte = static_cast<unsigned char>(c);
+                    if (byte <= ' ' || byte > '~')
+                        return false;
+                }
+                return true;
+            };
+            const auto isVariableName = [](std::string_view text) {
+                for (const char c : text) {
+                    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                        || (c >= '0' && c <= '9') || c == '.' || c == '_';
+                    if (!ok)
+                        return false;
+                }
+                return true;
+            };
+
+            size_t start = 0;
+            while (start <= spec.size()) {
+                const size_t comma = spec.find(',', start);
+                const std::string_view entry =
+                    TrimAscii(std::string_view(spec).substr(start, (comma == std::string::npos ? spec.size() : comma) - start));
+                start = (comma == std::string::npos) ? spec.size() + 1 : comma + 1;
+
+                if (entry.empty())
+                    continue;   // trailing comma or "a=1,,b=2" - not worth a warning
+
+                const size_t equals = entry.find('=');
+                if (equals == std::string_view::npos) {
+                    LOG_WARN("Engine CVars: \"{}\" is not a name=value pair - skipped.", entry);
+                    continue;
+                }
+
+                const std::string_view name = TrimAscii(entry.substr(0, equals));
+                const std::string_view value = TrimAscii(entry.substr(equals + 1));
+
+                if (name.empty() || !isVariableName(name)) {
+                    LOG_WARN("Engine CVars: \"{}\" is not a usable console variable name - skipped.", entry);
+                    continue;
+                }
+                if (value.empty() || !isPrintableValue(value)) {
+                    LOG_WARN("Engine CVars: \"{}\" has no single-token value - skipped. A value may not contain "
+                             "spaces; one console write is one variable.", entry);
+                    continue;
+                }
+
+                EngineCVarRequest request{ LowerAscii(name), std::string(name), std::string(value) };
+
+                // A name listed twice would capture its own first write as the "original".
+                const auto duplicate = std::find_if(requests.begin(), requests.end(),
+                    [&](const EngineCVarRequest& other) { return other.key == request.key; });
+                if (duplicate != requests.end()) {
+                    LOG_WARN("Engine CVars: {} is listed more than once; the later value {} is ignored, {} stands.",
+                             request.name, request.value, duplicate->value);
+                    continue;
+                }
+
+                requests.push_back(std::move(request));
+            }
+
+            return requests;
+        }
+
+        void RestoreEngineCVar(SDK::UObject* world, const EngineCVarCapture& capture)
+        {
+            // Cannot happen while the capture is only taken after a positive existence test,
+            // but writing an empty value would be a console command with no argument - which
+            // PRINTS the variable rather than setting it, and would look like a success.
+            if (capture.original.empty()) {
+                LOG_WARN("Engine CVars: {} has no captured original value; it keeps the mod's value until the game "
+                         "is restarted.", capture.name);
+                return;
+            }
+
+            SetConsoleVariableRaw(world, WidenAscii(capture.name).c_str(), capture.original);
+
+            const std::string after = ReadConsoleVariable(WidenAscii(capture.name).c_str());
+            if (ConsoleValuesEqual(after, capture.original))
+                LOG_INFO("Engine CVars: removed from the list - {} restored to {}.", capture.name, capture.original);
+            else
+                LOG_WARN("Engine CVars: {} could NOT be restored to {} (readback {}); it keeps that value until the "
+                         "game is restarted.", capture.name, capture.original, after);
+        }
+
+        void ApplyEngineCVar(SDK::UObject* world, const EngineCVarRequest& request)
+        {
+            const std::wstring wideName = WidenAscii(request.name);
+
+            if (!ConsoleVariableExists(wideName.c_str())) {
+                LOG_WARN("Engine CVars: {} is not registered on this build - skipped. The survey block above lists "
+                         "what is.", request.name);
+                return;
+            }
+
+            const auto captured = std::find_if(EngineCVarOriginals.begin(), EngineCVarOriginals.end(),
+                [&](const EngineCVarCapture& entry) { return entry.key == request.key; });
+
+            std::string original;
+            if (captured != EngineCVarOriginals.end()) {
+                original = captured->original;
+            }
+            else {
+                original = ReadConsoleVariable(wideName.c_str());
+                EngineCVarOriginals.push_back(EngineCVarCapture{ request.key, request.name, original });
+            }
+
+            const std::string before = ReadConsoleVariable(wideName.c_str());
+            if (ConsoleValuesEqual(before, request.value)) {
+                LOG_INFO("Engine CVars: {} already reads {} - left alone (original {}).",
+                         request.name, before, original);
+                return;
+            }
+
+            SetConsoleVariableRaw(world, wideName.c_str(), request.value);
+
+            // Proof, not hope. A Shipping build refuses cheat-flagged variables outright, a
+            // render-thread variable can be guarded, and a value out of range is clamped -
+            // all three are swallowed without an error, so the readback is the only verdict.
+            const std::string after = ReadConsoleVariable(wideName.c_str());
+            if (!ConsoleValuesEqual(after, request.value)) {
+                LOG_WARN("Engine CVars: {} REFUSED {} (readback {}, original {}). A Shipping build rejects "
+                         "cheat-flagged variables outright and clamps out-of-range values.",
+                         request.name, request.value, after, original);
+
+                // The variable did not move at all, so there is nothing to restore later and
+                // keeping the capture would only produce a pointless write on the next
+                // reload. A CLAMPED write did move it, and that capture is kept.
+                if (ConsoleValuesEqual(after, original)) {
+                    const auto stale = std::find_if(EngineCVarOriginals.begin(), EngineCVarOriginals.end(),
+                        [&](const EngineCVarCapture& entry) { return entry.key == request.key; });
+                    if (stale != EngineCVarOriginals.end())
+                        EngineCVarOriginals.erase(stale);
+                }
+                return;
+            }
+
+            LOG_INFO("Engine CVars: applied {}: {} -> {}", request.name, original, after);
+        }
+
+        void ApplyEngineCVarSpec(SDK::UObject* world, const std::string& spec)
+        {
+            // Recorded before the work, not after: a list that somehow throws must not be
+            // retried on every single tick.
+            EngineSpecApplied = spec;
+            EngineSpecKnown = true;
+
+            const std::vector<EngineCVarRequest> wanted = ParseEngineCVarSpec(spec);
+
+            if (!EngineConsoleUsable) {
+                if (!wanted.empty())
+                    LOG_WARN("Engine CVars: [Engine] CVars lists {} entries, but the console bridge is unusable on "
+                             "this build - nothing is applied.", wanted.size());
+                return;
+            }
+
+            // Restore FIRST. An entry that disappeared from the list has to go back before a
+            // new entry is written, and if the same variable is both removed and re-added
+            // with a different value, the restore must not undo the fresh write.
+            for (size_t i = EngineCVarOriginals.size(); i > 0; --i) {
+                const EngineCVarCapture& capture = EngineCVarOriginals[i - 1];
+                const bool stillWanted = std::any_of(wanted.begin(), wanted.end(),
+                    [&](const EngineCVarRequest& request) { return request.key == capture.key; });
+                if (stillWanted)
+                    continue;
+
+                RestoreEngineCVar(world, capture);
+                EngineCVarOriginals.erase(EngineCVarOriginals.begin() + static_cast<ptrdiff_t>(i - 1));
+            }
+
+            for (const EngineCVarRequest& request : wanted)
+                ApplyEngineCVar(world, request);
+        }
+
+        void UpdateEngineCVars()
+        {
+            const std::string spec = Config::EngineCVars.Get();
+            const bool specChanged = !EngineSpecKnown || spec != EngineSpecApplied;
+
+            // The steady state of an untouched INI: two comparisons and out, no engine call
+            // at all. The survey has run, the list is empty, and there is nothing to watch -
+            // this deliberately does NOT re-assert its values, because a variable the engine
+            // takes back is the engine's decision and fighting it would be a console command
+            // per second for the rest of the session.
+            if (EngineSurveyDone && !specChanged)
+                return;
+
+            auto* world = SDK::UWorld::GetWorld();
+            if (!world)
+                return;   // no world yet - the survey and the apply both wait for one
+
+            if (!EngineSurveyDone)
+                SurveyEngineConsoleVariables();
+
+            if (specChanged)
+                ApplyEngineCVarSpec(world, spec);
+        }
+
         bool HandleHotkeys(bool gameWindowForeground)
         {
             if (!Config::CameraHotkeys || !gameWindowForeground) {
@@ -4191,6 +4641,7 @@ namespace Camera
         SyncOverlayRequests();
         UpdateTonemapperSharpen();
         UpdateDlssFeatureRebuild();
+        UpdateEngineCVars();
         UpdateVehicleInteriorState();
         UpdateGaugePredictions();
         UpdateMouseSmoothingOverride();

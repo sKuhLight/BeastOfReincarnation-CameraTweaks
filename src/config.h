@@ -399,6 +399,19 @@ namespace Config
     // sl.dlss was the one plugin never replaced by a 2.12 version.
     inline Item<bool> DlssgSlLoadDlssFeature { "DLSSG", "SlLoadDlssFeature", false };
 
+    // The generic engine console-variable injector: a comma separated list of "name=value"
+    // pairs written to the engine console once a world exists, e.g.
+    // "r.RHICmdWidth=8,r.ParallelTranslucency=1". Values are passed through VERBATIM - the
+    // mod never interprets them - and an entry removed from the list is restored to the
+    // value the game had before the first write. Empty (the default) makes the whole
+    // feature inert: not one console command is issued.
+    //
+    // What this build actually registers, and with which defaults, is in the log: the
+    // read-only survey block ("Engine CVars:") is written once per session regardless of
+    // this key. Nothing here is validated against a whitelist, so a wrong value is the
+    // engine's problem - see the warning in the INI.
+    inline Item<std::string> EngineCVars { "Engine", "CVars", "" };
+
     inline Item<bool>  AdjustFinisherCamera { "Finisher Camera Adjustments", "Enabled", true };
     inline Item<bool>  FinisherUseGameplayValues { "Finisher Camera Adjustments", "UseGameplayValues", true };
     inline Item<float> FinisherFOVOffset { "Finisher Camera Adjustments", "FOVOffset", 0.0f, -60.0f, 60.0f };
