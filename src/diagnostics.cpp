@@ -20,6 +20,7 @@
 #include "gfxinit.h"
 #include "swapchain.h"
 #include "dlssg.h"
+#include "dlssupgrade.h"
 
 // Read-only diagnostics for the DLSS-G runtime port (docs/windgk_dlssg_investigation.md
 // §6/§10). Nothing here changes engine behaviour; the only write is the console-variable
@@ -58,6 +59,7 @@ namespace Diagnostics
         // answer - how many back buffers does the swapchain actually end up with - is the one
         // Addendum 6 stopped on, and it has to be greppable on its own.
         constexpr const char* TagSwapChain  = "[BoR][SC]";
+        constexpr const char* TagUpscaler   = "[BoR][Upscaler]";
 
         constexpr size_t MaxLoggedHits = 16;
         constexpr size_t HexDumpBytes = 0x1A0;
@@ -2419,6 +2421,26 @@ namespace Diagnostics
         const GfxInit::LogSink GfxInitSink  = [](std::string_view message) { Emit(TagGfxInit, message); };
         const GfxInit::LogSink SlStateSink  = [](std::string_view message) { Emit(TagSlState, message); };
 
+        // The only sink that writes to both files. The [Upscaler] package is on by default
+        // and therefore runs for players who never enable diagnostics; its lines have to be
+        // in the normal mod log, where those players actually look. They stay in the diag
+        // log too, because there they carry a timestamp relative to process start, which is
+        // what makes "was the redirect in place before NGX asked?" answerable.
+        const DlssUpgrade::LogSink UpscalerSink = [](std::string_view message) {
+            Emit(TagUpscaler, message);
+            LOG_INFO("Upscaler: {}", message);
+        };
+
+        // Which of the four [Upscaler] features need the machinery this thread installs.
+        // Sharpness is deliberately absent: it is a console variable applied from the game
+        // thread in camera.cpp and needs neither the loader detours nor NGX.
+        bool UpscalerUpgradeWanted()
+        {
+            return Config::UpgradeDLSS
+                || DlssUpgrade::ParseQuality(Config::UpscalerQuality.Get()) >= 0
+                || DlssUpgrade::ParsePreset(Config::UpscalerPreset.Get()) != 0;
+        }
+
         DWORD __stdcall Run(void*)
         {
             Emit(TagPE, std::format("{} v{} diagnostics, exe {} at 0x{:016x}, timestamp {}",
@@ -2453,7 +2475,11 @@ namespace Diagnostics
             // stay meaningful as dev overrides for bringing up single pieces in
             // isolation (e.g. the data pipeline without FG).
             const bool fgWanted          = Config::DlssgEnable;
-            const bool observeGraphics   = Config::DiagObserveGraphicsInit  || fgWanted;
+            // The [Upscaler] package rides on the loader detours (DLL override) and on the
+            // GetProcAddress detour (the NGX parameter factories), i.e. on mode 1 alone. It
+            // deliberately does NOT pull in the redirection: nothing it does needs Streamline.
+            const bool upscalerWanted    = UpscalerUpgradeWanted();
+            const bool observeGraphics   = Config::DiagObserveGraphicsInit  || fgWanted || upscalerWanted;
             const bool redirectGraphics  = Config::DiagRedirectGraphicsInit || fgWanted;
             const bool streamlineProbe   = Config::DiagStreamlineProbe      || fgWanted;
             const bool collectViewState  = Config::DiagCollectViewState     || fgWanted;
@@ -2506,6 +2532,37 @@ namespace Diagnostics
                     [](std::string_view message) { Emit(TagSwapChain, message); },
                     swapChainSettings);
             }
+            // Armed before the loader detours go in, for the same reason DlssG is: the
+            // redirection decision is made inside those detours, and _nvngx.dll can be
+            // loaded at any moment after they exist.
+            if (upscalerWanted) {
+                DlssUpgrade::Settings upscaler{};
+                upscaler.upgradeDll = Config::UpgradeDLSS;
+                upscaler.quality    = DlssUpgrade::ParseQuality(Config::UpscalerQuality.Get());
+                upscaler.preset     = DlssUpgrade::ParsePreset(Config::UpscalerPreset.Get());
+
+                // An unreadable name would otherwise silently mean "off", which is the one
+                // outcome a user who typed something is not expecting.
+                const std::string qualityRaw = ToLower(Config::UpscalerQuality.Get());
+                const std::string presetRaw  = ToLower(Config::UpscalerPreset.Get());
+                const bool qualityMeansOff = qualityRaw.empty() || qualityRaw == "off"
+                                          || qualityRaw == "game" || qualityRaw == "default";
+                const bool presetMeansOff  = presetRaw.empty() || presetRaw == "default" || presetRaw == "off";
+
+                if (upscaler.quality < 0 && !qualityMeansOff) {
+                    UpscalerSink(std::format("[Upscaler] QualityMode = \"{}\" is not a known value; the game's own "
+                        "choice is used. Valid: Off, DLAA, Quality, Balanced, Performance, UltraPerformance.",
+                        Config::UpscalerQuality.Get()));
+                }
+                if (upscaler.preset == 0 && !presetMeansOff) {
+                    UpscalerSink(std::format("[Upscaler] RenderPreset = \"{}\" is not a known value; the game's own "
+                        "preset is used. Valid: Default, A, B, C, D, E, F, J, K.",
+                        Config::UpscalerPreset.Get()));
+                }
+
+                DlssUpgrade::Configure(UpscalerSink, upscaler);
+            }
+
             if (observeGraphics)
                 GfxInit::Observe(GfxInitSink);
 
@@ -2596,20 +2653,29 @@ namespace Diagnostics
         // thread below, and a user who sets [DLSSG] Enable = true has asked for exactly
         // that. The diag log stays on for those runs - it is where the Streamline and
         // DLSS-G lines go, and an FG problem without it is undebuggable.
-        if (!Config::DiagEnabled && !Config::DlssgEnable) return;
-
-        const std::filesystem::path diagPath = FixPath / (FixName + ".diag.log");
-
-        diagFile.open(diagPath, std::ios::trunc);
-        if (!diagFile.is_open()) {
-            LOG_ERROR("Diagnostics: Could not open {}.", diagPath.string());
-            return;
-        }
+        //
+        // The [Upscaler] package is the third reason to start the thread, and the only one
+        // that is on by DEFAULT. It therefore must NOT drag the diag log in with it: the
+        // file is opened only for the two switches that ask for it, Emit() is a no-op while
+        // it is closed, and the upscaler's own sink writes to the normal mod log as well.
+        const bool wantDiagFile = Config::DiagEnabled || Config::DlssgEnable;
+        if (!wantDiagFile && !UpscalerUpgradeWanted()) return;
 
         startTick = GetTickCount64();
-        LOG_INFO("{} -> {}",
-            Config::DiagEnabled ? "Diagnostics enabled" : "Frame generation runtime (diagnostics off)",
-            diagPath.string());
+
+        if (wantDiagFile) {
+            const std::filesystem::path diagPath = FixPath / (FixName + ".diag.log");
+
+            diagFile.open(diagPath, std::ios::trunc);
+            if (!diagFile.is_open()) {
+                LOG_ERROR("Diagnostics: Could not open {}.", diagPath.string());
+                return;
+            }
+
+            LOG_INFO("{} -> {}",
+                Config::DiagEnabled ? "Diagnostics enabled" : "Frame generation runtime (diagnostics off)",
+                diagPath.string());
+        }
 
         HANDLE thread = CreateThread(nullptr, 0, Run, nullptr, 0, nullptr);
         if (thread)

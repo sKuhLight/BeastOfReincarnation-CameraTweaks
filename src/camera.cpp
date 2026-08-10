@@ -2873,6 +2873,63 @@ namespace Camera
                 SaveRuntimeSettings();
         }
 
+        // [Upscaler] Sharpness.
+        //
+        // NGX has ignored its own "Sharpness" parameter since DLSS 2.5.1 and the 310.x
+        // runtime carries no sharpener at all, so the only place a DLSS image can still be
+        // sharpened on this build is the engine's own tonemapper. r.Tonemapper.Sharpen is
+        // reached through UKismetSystemLibrary, i.e. through a UObject call, and UObject
+        // calls belong on the game thread - which is why this lives next to the other
+        // overlay-driven engine work instead of in the overlay or in a render detour.
+        constexpr const wchar_t* SharpenVariable = L"r.Tonemapper.Sharpen";
+        constexpr ULONGLONG SharpenApplyIntervalMs = 150;
+
+        float     LastAppliedSharpness = -1.0f;
+        bool      SharpenOriginalKnown = false;
+        float     SharpenOriginal = 0.0f;
+        ULONGLONG LastSharpenApply = 0;
+
+        void UpdateTonemapperSharpen()
+        {
+            const float wanted = Config::UpscalerSharpness.Get();
+            if (wanted == LastAppliedSharpness)
+                return;
+
+            // Dragging the overlay slider changes the value on every frame; a console
+            // command per frame would be pointless traffic through ProcessEvent.
+            const ULONGLONG now = GetTickCount64();
+            if (LastSharpenApply != 0 && now - LastSharpenApply < SharpenApplyIntervalMs)
+                return;
+
+            auto* world = SDK::UWorld::GetWorld();
+            if (!world)
+                return;   // no world yet - retry on the next tick, nothing is applied
+
+            const SDK::FString variable(SharpenVariable);
+
+            // Captured on the first write, never later: after that the variable holds OUR
+            // value and reading it back would make the mod's own setting the "original".
+            if (!SharpenOriginalKnown) {
+                SharpenOriginal = SDK::UKismetSystemLibrary::GetConsoleVariableFloatValue(variable);
+                SharpenOriginalKnown = true;
+            }
+
+            // 0 means "do not touch". Returning to it restores whatever the game had, so
+            // the slider's zero position is a real undo and not a forced 0.0 sharpen.
+            const float applied = (wanted == 0.0f) ? SharpenOriginal : wanted;
+
+            const std::wstring command = std::format(L"{} {:g}", SharpenVariable, applied);
+            SDK::UKismetSystemLibrary::ExecuteConsoleCommand(world, SDK::FString(command.c_str()), nullptr);
+
+            LastAppliedSharpness = wanted;
+            LastSharpenApply = now;
+
+            if (wanted == 0.0f)
+                LOG_INFO("Upscaler Sharpness: off; r.Tonemapper.Sharpen restored to {:g}.", SharpenOriginal);
+            else
+                LOG_INFO("Upscaler Sharpness: r.Tonemapper.Sharpen set to {:g}.", applied);
+        }
+
         bool HandleHotkeys(bool gameWindowForeground)
         {
             if (!Config::CameraHotkeys || !gameWindowForeground) {
@@ -3469,6 +3526,7 @@ namespace Camera
         LogInputDiagnostics();
         HandleConfigHotkeys(gameWindowForeground);
         SyncOverlayRequests();
+        UpdateTonemapperSharpen();
         UpdateVehicleInteriorState();
         UpdateGaugePredictions();
         UpdateMouseSmoothingOverride();

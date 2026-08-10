@@ -4,6 +4,7 @@
 #include "gfxinit.h"
 #include "streamline.h"
 #include "dlssg.h"
+#include "dlssupgrade.h"
 #include "swapchain.h"
 
 // The Direct3D headers are confined to this translation unit (see gfxinit.h). Nothing here
@@ -1375,15 +1376,77 @@ namespace GfxInit
         //
         using PFN_NgxEvaluateFeature = unsigned int (__cdecl*)(void*, const void*, const void*, void*);
 
+        // The three entry points the [Upscaler] package needs on top of EvaluateFeature.
+        // Same reasoning as above: NVSDK_CONV is __cdecl and every argument is a pointer or
+        // an int-sized enum, so these signatures are ABI identical to the header ones
+        // without dragging the NGX headers into this translation unit.
+        using PFN_NgxGetParameters   = unsigned int (__cdecl*)(void**);
+        using PFN_NgxCreateFeature   = unsigned int (__cdecl*)(void*, unsigned int, void*, void**);
+
         std::atomic<void*> ngxEvaluateOriginal { nullptr };
         std::atomic<void*> ngxEvaluateOriginalC{ nullptr };
+        std::atomic<void*> ngxAllocateParametersOriginal  { nullptr };
+        std::atomic<void*> ngxCapabilityParametersOriginal{ nullptr };
+        std::atomic<void*> ngxGetParametersOriginal       { nullptr };
+        std::atomic<void*> ngxCreateFeatureOriginal       { nullptr };
 
         constexpr unsigned int NgxResultFail = 0xBAD00000u;
+        constexpr unsigned int NgxResultSuccess = 1u;
+
+        // The three parameter factories differ only in which original they forward to and in
+        // the name the log gets; the wrapper body is identical, so it lives here once.
+        unsigned int NgxParametersCommon(std::atomic<void*>& slot, const char* name, void** outParameters)
+        {
+            const auto original = reinterpret_cast<PFN_NgxGetParameters>(slot.load(std::memory_order_acquire));
+            if (!original) return NgxResultFail;
+
+            const unsigned int result = original(outParameters);
+
+            // Only a successful call has produced an object to work on, and only the object
+            // itself is touched - the result is forwarded exactly as it came back.
+            if (result == NgxResultSuccess && outParameters && *outParameters)
+                DlssUpgrade::OnParametersCreated(*outParameters, name);
+
+            return result;
+        }
+
+        unsigned int __cdecl NgxAllocateParameters_Hook(void** outParameters)
+        {
+            return NgxParametersCommon(ngxAllocateParametersOriginal,
+                                       "NVSDK_NGX_D3D12_AllocateParameters", outParameters);
+        }
+
+        unsigned int __cdecl NgxGetCapabilityParameters_Hook(void** outParameters)
+        {
+            return NgxParametersCommon(ngxCapabilityParametersOriginal,
+                                       "NVSDK_NGX_D3D12_GetCapabilityParameters", outParameters);
+        }
+
+        unsigned int __cdecl NgxGetParameters_Hook(void** outParameters)
+        {
+            return NgxParametersCommon(ngxGetParametersOriginal,
+                                       "NVSDK_NGX_D3D12_GetParameters", outParameters);
+        }
+
+        // The only place the render presets are ever read, and the last moment at which the
+        // quality mode can still be corrected to match the resolution the engine rendered at.
+        unsigned int __cdecl NgxCreateFeature_Hook(void* commandList, unsigned int featureId,
+                                                   void* parameters, void** outHandle)
+        {
+            DlssUpgrade::OnCreateFeature(parameters);
+
+            const auto original = reinterpret_cast<PFN_NgxCreateFeature>(
+                ngxCreateFeatureOriginal.load(std::memory_order_acquire));
+            if (!original) return NgxResultFail;
+
+            return original(commandList, featureId, parameters, outHandle);
+        }
 
         unsigned int __cdecl NgxEvaluateFeature_Hook(void* commandList, const void* featureHandle,
                                                      const void* parameters, void* callback)
         {
             DlssG::OnEvaluateFeature(commandList, parameters);
+            DlssUpgrade::OnEvaluateFeature(const_cast<void*>(parameters));
 
             const auto original = reinterpret_cast<PFN_NgxEvaluateFeature>(
                 ngxEvaluateOriginal.load(std::memory_order_acquire));
@@ -1404,6 +1467,7 @@ namespace GfxInit
                                                        const void* parameters, void* callback)
         {
             DlssG::OnEvaluateFeature(commandList, parameters);
+            DlssUpgrade::OnEvaluateFeature(const_cast<void*>(parameters));
 
             const auto original = reinterpret_cast<PFN_NgxEvaluateFeature>(
                 ngxEvaluateOriginalC.load(std::memory_order_acquire));
@@ -1414,22 +1478,47 @@ namespace GfxInit
             return result;
         }
 
-        // Returns our wrapper for the two EvaluateFeature entry points and remembers the
+        // Returns our wrapper for the NGX entry points we take over and remembers the
         // original the caller would have received. Everything else is passed through.
+        //
+        // Two independent consumers, each with its own arming: DlssG needs EvaluateFeature
+        // for the frame-generation payload, DlssUpgrade needs the parameter factories and
+        // CreateFeature for the quality and preset overrides. A name is only taken over when
+        // the consumer that wants it is actually armed, so a build with one of the two
+        // switched off hands out exactly the original addresses for the other's entry points.
         void* NgxRedirectionFor(const char* name, FARPROC original)
         {
-            if (!DlssG::Armed() || !original) return nullptr;
+            if (!original) return nullptr;
+
+            const bool wantEvaluate = DlssG::Armed() || DlssUpgrade::Armed();
+            const bool wantUpgrade  = DlssUpgrade::Armed();
 
             std::atomic<void*>* slot = nullptr;
             void*               hook = nullptr;
 
-            if (strcmp(name, "NVSDK_NGX_D3D12_EvaluateFeature") == 0) {
+            if (wantEvaluate && strcmp(name, "NVSDK_NGX_D3D12_EvaluateFeature") == 0) {
                 slot = &ngxEvaluateOriginal;
                 hook = reinterpret_cast<void*>(&NgxEvaluateFeature_Hook);
             }
-            else if (strcmp(name, "NVSDK_NGX_D3D12_EvaluateFeature_C") == 0) {
+            else if (wantEvaluate && strcmp(name, "NVSDK_NGX_D3D12_EvaluateFeature_C") == 0) {
                 slot = &ngxEvaluateOriginalC;
                 hook = reinterpret_cast<void*>(&NgxEvaluateFeature_C_Hook);
+            }
+            else if (wantUpgrade && strcmp(name, "NVSDK_NGX_D3D12_AllocateParameters") == 0) {
+                slot = &ngxAllocateParametersOriginal;
+                hook = reinterpret_cast<void*>(&NgxAllocateParameters_Hook);
+            }
+            else if (wantUpgrade && strcmp(name, "NVSDK_NGX_D3D12_GetCapabilityParameters") == 0) {
+                slot = &ngxCapabilityParametersOriginal;
+                hook = reinterpret_cast<void*>(&NgxGetCapabilityParameters_Hook);
+            }
+            else if (wantUpgrade && strcmp(name, "NVSDK_NGX_D3D12_GetParameters") == 0) {
+                slot = &ngxGetParametersOriginal;
+                hook = reinterpret_cast<void*>(&NgxGetParameters_Hook);
+            }
+            else if (wantUpgrade && strcmp(name, "NVSDK_NGX_D3D12_CreateFeature") == 0) {
+                slot = &ngxCreateFeatureOriginal;
+                hook = reinterpret_cast<void*>(&NgxCreateFeature_Hook);
             }
             else {
                 return nullptr;
@@ -1639,24 +1728,78 @@ namespace GfxInit
                 reinterpret_cast<uintptr_t>(result), result ? "" : "   (FAILED)"));
         }
 
+        // Defined next to InstallLoaderHooks; declared here because the detours below are
+        // what notices that the NGX core has arrived.
+        void ExtendLoaderHooksTo(HMODULE module, const char* label);
+
+        // Where the DLL override actually lands. The game itself never loads
+        // nvngx_dlss.dll - it loads the driver's _nvngx.dll and lets NGX pull the snippet in
+        // from its search paths - so the moment the NGX core becomes resident its import
+        // table gets the same four detours the executable already has. Without that step the
+        // snippet load happens entirely inside a module we do not observe.
+        void NoteLoadedModule(const std::wstring& request, HMODULE result)
+        {
+            if (!result) return;
+
+            DlssUpgrade::OnLibraryLoaded(request.c_str(), result);
+
+            // Once the detours live in a third party module they are entered from C code
+            // that has no idea what a C++ exception is, so nothing may escape from here.
+            try {
+                const std::string lower = ToLower(WideToUtf8(request.c_str()));
+                const size_t slash = lower.find_last_of("\\/");
+                const std::string file = (slash == std::string::npos) ? lower : lower.substr(slash + 1);
+
+                if (file == "_nvngx.dll" || file == "nvngx.dll")
+                    ExtendLoaderHooksTo(result, file.c_str());
+            }
+            catch (...) {
+            }
+        }
+
+        // The redirection has to happen BEFORE the call is forwarded, which is the one place
+        // in this module where a detour does more than observe. It is name driven and only
+        // ever answers nvngx_dlss.dll; anything else keeps the caller's own path.
         HMODULE WINAPI LoadLibraryW_Detour(LPCWSTR fileName)
         {
-            const HMODULE result = OrigLoadLibraryW(fileName);
+            const wchar_t* effective = DlssUpgrade::RedirectLibraryLoad(fileName);
+            const HMODULE result = OrigLoadLibraryW(effective ? effective : fileName);
             LogLibraryLoad("LoadLibraryW", WideToUtf8(fileName), result);
+            NoteLoadedModule(effective ? effective : (fileName ? fileName : L""), result);
             return result;
+        }
+
+        // The ANSI pair is observation only. NGX and Unreal both load by wide path, so
+        // redirecting here would be untested code on a path that never runs - but if it ever
+        // does run, the log says so instead of silently doing nothing.
+        std::atomic<bool> ansiDlssLoadLogged{ false };
+
+        void NoteAnsiLoad(const char* api, const char* fileName)
+        {
+            if (!fileName || ansiDlssLoadLogged.load(std::memory_order_relaxed)) return;
+
+            const std::string lower = ToLower(fileName);
+            if (lower.find("nvngx_dlss.dll") == std::string::npos) return;
+            if (ansiDlssLoadLogged.exchange(true)) return;
+
+            Log(std::format("NOTE: nvngx_dlss.dll was requested through {}(\"{}\"). The DLL override only answers the "
+                            "wide-character loader entry points, so this load was NOT redirected.", api, fileName));
         }
 
         HMODULE WINAPI LoadLibraryA_Detour(LPCSTR fileName)
         {
             const HMODULE result = OrigLoadLibraryA(fileName);
             LogLibraryLoad("LoadLibraryA", fileName ? fileName : "<null>", result);
+            NoteAnsiLoad("LoadLibraryA", fileName);
             return result;
         }
 
         HMODULE WINAPI LoadLibraryExW_Detour(LPCWSTR fileName, HANDLE file, DWORD flags)
         {
-            const HMODULE result = OrigLoadLibraryExW(fileName, file, flags);
+            const wchar_t* effective = DlssUpgrade::RedirectLibraryLoad(fileName);
+            const HMODULE result = OrigLoadLibraryExW(effective ? effective : fileName, file, flags);
             LogLibraryLoad("LoadLibraryExW", WideToUtf8(fileName), result);
+            NoteLoadedModule(effective ? effective : (fileName ? fileName : L""), result);
             return result;
         }
 
@@ -1664,6 +1807,7 @@ namespace GfxInit
         {
             const HMODULE result = OrigLoadLibraryExA(fileName, file, flags);
             LogLibraryLoad("LoadLibraryExA", fileName ? fileName : "<null>", result);
+            NoteAnsiLoad("LoadLibraryExA", fileName);
             return result;
         }
 
@@ -1937,6 +2081,65 @@ namespace GfxInit
 
             Log(std::format("{} of {} loader detours installed. They pass every call through unchanged and only log.",
                 installed, std::size(hooks)));
+
+            // The NGX core may already be resident when we get here (another mod, an OTA
+            // updater, a previous graphics init). Loads it did before this point are gone,
+            // but everything from now on is covered.
+            for (const wchar_t* name : { L"_nvngx.dll", L"nvngx.dll" }) {
+                if (const HMODULE module = GetModuleHandleW(name))
+                    ExtendLoaderHooksTo(module, WideToUtf8(name).c_str());
+            }
+        }
+
+        // The four LoadLibrary detours, installed into a SECOND module's import table.
+        //
+        // Only the loader functions, never GetProcAddress: the point of this is the DLL
+        // override, and the NGX entry points the game itself resolves are already covered by
+        // the executable's own detour. Forwarding stays on the Orig* pointers captured from
+        // the executable - both chains end in the same kernel32 entry point, and using one
+        // set of forwarding pointers keeps the two tables from disagreeing about it.
+        std::mutex extendedMutex;
+        std::vector<HMODULE> extendedModules;
+
+        void ExtendLoaderHooksTo(HMODULE module, const char* label)
+        {
+            if (!module) return;
+
+            {
+                std::lock_guard<std::mutex> lock(extendedMutex);
+                for (HMODULE known : extendedModules)
+                    if (known == module) return;
+                extendedModules.push_back(module);
+            }
+
+            const LoaderHook hooks[] = {
+                { "LoadLibraryW",   reinterpret_cast<void*>(&LoadLibraryW_Detour),   nullptr },
+                { "LoadLibraryExW", reinterpret_cast<void*>(&LoadLibraryExW_Detour), nullptr },
+                { "LoadLibraryA",   reinterpret_cast<void*>(&LoadLibraryA_Detour),   nullptr },
+                { "LoadLibraryExA", reinterpret_cast<void*>(&LoadLibraryExA_Detour), nullptr },
+            };
+
+            size_t installed = 0;
+            for (const LoaderHook& hook : hooks) {
+                void*       previous = nullptr;
+                const char* matched  = nullptr;
+
+                if (!Hook::HookIATByName(module, nullptr, hook.name, hook.detour, &previous, &matched))
+                    continue;
+
+                ++installed;
+                Log(std::format("hook {:<15} extended into the IAT of {} (slot held 0x{:016x}, descriptor {})",
+                    hook.name, label, reinterpret_cast<uintptr_t>(previous), matched ? matched : "?"));
+            }
+
+            if (installed == 0) {
+                Log(std::format("{} imports none of the four LoadLibrary entry points by name - the DLL override "
+                                "cannot see the loads it makes. nvngx_dlss.dll stays whatever NGX finds itself.", label));
+            }
+            else {
+                Log(std::format("{} of 4 loader detours extended into {}. A nvngx_dlss.dll load from there is now "
+                                "visible and can be answered with the upgraded copy.", installed, label));
+            }
         }
 
         DWORD __stdcall SummaryThread(void*)

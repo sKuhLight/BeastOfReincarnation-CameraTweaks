@@ -4,6 +4,7 @@
 #include "config.h"
 #include "camera.h"
 #include "dlssg.h"
+#include "dlssupgrade.h"
 #include "swapchain.h"
 
 #include <d3d12.h>
@@ -590,10 +591,114 @@ namespace Overlay
             ImGui::SeparatorText("Behaviour");
 
             FeatureCheckbox("Keep Running When Unfocused", Config::KeepRunningWhenUnfocused);
-            FeatureCheckbox("Fix DLSS Startup", Config::FixDLSSStartup);
-            Hint("(next game start)");
             FeatureCheckbox("Developer Console", Config::EnableConsole);
             Hint("(requires restart)");
+
+            ImGui::SeparatorText("Upscaler (DLSS Super Resolution)");
+
+            // Everything in here acts on the game's OWN DLSS, not on frame generation. The
+            // two checkboxes are read once during start-up and therefore say so; the two
+            // combos and the slider are live, with the one caveat that DLSS only reads a
+            // quality mode and a preset while it BUILDS its feature.
+            {
+                const DlssUpgrade::Status up = DlssUpgrade::GetStatus();
+
+                FeatureCheckbox("Fix DLSS Startup", Config::FixDLSSStartup);
+                Hint("(next game start)");
+                FeatureCheckbox("Upgrade DLSS DLL", Config::UpgradeDLSS);
+                Hint("(next game start)");
+
+                if (!up.armed) {
+                    ImGui::TextColored(HintGray,
+                        "Not armed. Enable [Upscaler] UpgradeDLSS, QualityMode or RenderPreset in the INI and restart.");
+                }
+                else {
+                    if (!up.upgradeRequested) {
+                        ImGui::TextColored(HintGray, "DLL override off - the game's own nvngx_dlss.dll is used.");
+                    }
+                    else if (!up.replacementPresent) {
+                        ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.45f, 1.0f),
+                            "NativeDLSSG_Streamline\\nvngx_dlss.dll is missing - the game's own copy is used.");
+                    }
+                    else {
+                        ImGui::TextColored(up.redirected ? ActiveGreen : HintGray,
+                            "DLL override: %s (our copy is %s)",
+                            up.redirected ? "answered at least one load" : "armed, no load intercepted yet",
+                            up.replacementVersion.c_str());
+                    }
+
+                    // The number that settles the argument: whatever the game asked for,
+                    // this is the DLSS runtime that is actually mapped into the process.
+                    if (up.loadedVersion.empty())
+                        ImGui::TextColored(HintGray, "DLSS runtime: not loaded yet (select DLSS in the graphics menu).");
+                    else
+                        ImGui::TextColored(ActiveGreen, "DLSS runtime in use: %s", up.loadedVersion.c_str());
+
+                    if (!up.loadedPath.empty())
+                        ImGui::TextWrapped("%s", up.loadedPath.c_str());
+                }
+
+                ImGui::Indent();
+
+                // Quality. The wrapper around NGX's optimal-settings callback is what makes
+                // this a real override: the engine renders at the resolution we answer with.
+                {
+                    static const char* const qualityLabels[] = {
+                        "Off (game decides)", "DLAA", "Quality", "Balanced", "Performance", "Ultra Performance" };
+                    static const char* const qualityValues[] = {
+                        "Off", "DLAA", "Quality", "Balanced", "Performance", "UltraPerformance" };
+
+                    int index = 0;
+                    for (int i = 1; i < static_cast<int>(std::size(qualityValues)); ++i)
+                        if (DlssUpgrade::ParseQuality(qualityValues[i]) == up.quality) index = i;
+
+                    ImGui::SetNextItemWidth(200.0f);
+                    if (ImGui::Combo("Quality", &index, qualityLabels, static_cast<int>(std::size(qualityLabels))))
+                        DlssUpgrade::SetQuality(DlssUpgrade::ParseQuality(qualityValues[index]));
+                    Hint("applies on the next resolution or menu change");
+
+                    if (up.quality >= 0 && !up.callbackHooked) {
+                        ImGui::TextColored(HintGray,
+                            "Waiting for the game to ask NGX for its optimal settings - nothing is overridden yet.");
+                    }
+                    if (up.lastRenderWidth > 0) {
+                        ImGui::TextColored(HintGray, "Last answer: render %ux%u for display %ux%u (%llu queries).",
+                            up.lastRenderWidth, up.lastRenderHeight, up.lastDisplayWidth, up.lastDisplayHeight,
+                            static_cast<unsigned long long>(up.callbackCalls));
+                    }
+                }
+
+                // Preset. Read exactly once per feature creation, which is why this one
+                // cannot be made to apply on the next frame no matter where it is written.
+                {
+                    static const char* const presetLabels[] = {
+                        "Default", "A", "B", "C", "D", "E", "F", "J", "K (transformer)" };
+                    static const char* const presetValues[] = {
+                        "Default", "A", "B", "C", "D", "E", "F", "J", "K" };
+
+                    int index = 0;
+                    for (int i = 1; i < static_cast<int>(std::size(presetValues)); ++i)
+                        if (DlssUpgrade::ParsePreset(presetValues[i]) == up.preset) index = i;
+
+                    ImGui::SetNextItemWidth(200.0f);
+                    if (ImGui::Combo("Render Preset", &index, presetLabels, static_cast<int>(std::size(presetLabels))))
+                        DlssUpgrade::SetPreset(DlssUpgrade::ParsePreset(presetValues[index]));
+                    Hint("only read when DLSS rebuilds");
+
+                    ImGui::TextColored(HintGray,
+                        "A preset change shows after a resolution or DLSS-mode switch, or a restart. "
+                        "K is the transformer model of the 310.x runtime; %llu DLSS feature(s) built so far.",
+                        static_cast<unsigned long long>(up.featuresCreated));
+                }
+
+                // Sharpness. Not an NGX setting at all - see the INI comment.
+                SliderFloatItem("Sharpness", Config::UpscalerSharpness, 0.0f, 2.0f);
+                ImGui::TextColored(HintGray,
+                    "Engine tonemapper sharpening (r.Tonemapper.Sharpen). DLSS has had no sharpener of its own "
+                    "since 2.5.1. 0 restores the game's value.");
+
+                ImGui::Unindent();
+            }
 
             ImGui::SeparatorText("DLSS Frame Generation");
 

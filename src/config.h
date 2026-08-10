@@ -136,6 +136,27 @@ namespace Config
     inline Item<bool>  OverlayFreeze            { "Overlay", "FreezeOnF12", true };
 
     inline Item<bool>  FixDLSSStartup           { "Upscaler", "FixDLSSStartup", true };
+    // Loads the nvngx_dlss.dll shipped in NativeDLSSG_Streamline (310.7) instead of the
+    // 3.7.20 the game's DLSS plugin carries. The swap happens at load time - no file in
+    // the game folder is touched - so a game update cannot undo it and cannot break it.
+    // Falls back to the game's own DLL, with a log line, whenever ours is missing.
+    inline Item<bool>  UpgradeDLSS              { "Upscaler", "UpgradeDLSS", true };
+    // Forces a DLSS quality mode regardless of what the graphics menu offers:
+    // "Off" (the game decides), "DLAA", "Quality", "Balanced", "Performance",
+    // "UltraPerformance". Applied by wrapping the optimal-settings callback NGX stores
+    // in the parameter object, so the ENGINE renders at the overridden resolution -
+    // this is not a post-hoc rescale.
+    inline Item<std::string> UpscalerQuality    { "Upscaler", "QualityMode", "Off" };
+    // The DLSS render preset (the AI model): "Default" leaves the game's choice alone,
+    // "A".."F", "J", "K" force one. "K" is the transformer preset of the 310.x runtime
+    // and the reason to upgrade the DLL in the first place. Presets are read when the
+    // DLSS feature is CREATED, so a change applies on the next resolution/quality switch
+    // or the next game start.
+    inline Item<std::string> UpscalerPreset     { "Upscaler", "RenderPreset", "Default" };
+    // Sharpening strength, 0 = do not touch anything. NGX's own "Sharpness" parameter has
+    // been ignored since DLSS 2.5.1 and 310.x has no built-in sharpener at all, so this
+    // drives the engine instead: r.Tonemapper.Sharpen, set from the game thread.
+    inline Item<float> UpscalerSharpness        { "Upscaler", "Sharpness", 0.0f, 0.0f, 2.0f };
 
     inline Item<bool>  DisableCameraLag   { "Camera Smoothing",         "DisableCameraLag", false };
     inline Item<bool>  DisableMouseSmoothing { "Camera Smoothing",      "DisableMouseSmoothing", false };
