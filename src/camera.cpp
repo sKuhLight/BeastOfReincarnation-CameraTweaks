@@ -215,9 +215,13 @@ namespace Camera
 
         bool IsUsableObject(const SDK::UObject* object, int expectedIndex)
         {
-            if (!object || expectedIndex < 0 || object->Index != expectedIndex)
+            if (!object || expectedIndex < 0)
                 return false;
 
+            // The object array decides whether the pointer may be touched at
+            // all: a freed object's page can already be returned to the OS,
+            // so reading anything through a stale pointer access-violates
+            // (cutscene crash in the subtitle registry compaction).
             if (SDK::UObject::GObjects->GetByIndex(expectedIndex) != object)
                 return false;
 
