@@ -744,6 +744,14 @@ namespace DlssG
         std::atomic<uint64_t> presentSubmissions{ 0 };
         std::atomic<uint64_t> presentsWithoutFrame{ 0 };
 
+        // Of those presents without a new NGX frame, how many still carried the Reflex/PCL
+        // marker pair (see SubmitPresentMarkersOnly). markerOnlyDisabled is the local
+        // fail-safe: a broken gap filler switches ITSELF off and never calls DisableSl,
+        // because the real submissions must survive it.
+        std::atomic<uint64_t> markerOnlyPresents{ 0 };
+        std::atomic<bool>     markerOnlyDisabled{ false };
+        std::atomic<bool>     markerOnlyExplained{ false };
+
         // [DLSSG] OptionsEveryFrame / PresentMarkers / RequestVramEstimate (Addendum 20).
         std::atomic<bool> optionsEveryFrame{ true };
         std::atomic<bool> presentMarkersRequested{ true };
@@ -1992,14 +2000,25 @@ namespace DlssG
                 // "options" counts every accepted slDLSSGSetOptions since the last line.
                 // With [DLSSG] OptionsEveryFrame it has to track "tagged"; a value of 0 or 1
                 // here while frames are tagged is exactly the pre-Addendum-20 failure mode.
+                // "no-frame presents" and "marker-only" are session totals, not per-line
+                // deltas: they count on the PRESENT path, which keeps running exactly while
+                // this NGX path is stalled, and the gap between two lines is the interesting
+                // number. Their difference is how many presents dropped out of the Reflex
+                // chain entirely (marker-only presents deliberately do NOT raise the frame
+                // token counter above, so "evaluates == frame tokens" stays the invariant it
+                // was meant to be).
                 LogNgx(std::format("jitter {: .4f}/{: .4f} | mvscale {: .3f}/{: .3f} | subrect {}x{} | depth {}x{} fmt {} | "
                                    "mvec {}x{} fmt {} | reset {} | evaluates since last line {} | frame tokens {} | "
-                                   "tagged {} ({} tags/call, hudless {}) constants {} options {} | skipped: view {} prev {} data {}",
+                                   "tagged {} ({} tags/call, hudless {}) constants {} options {} | skipped: view {} prev {} data {} | "
+                                   "no-frame presents {} (marker-only {}{})",
                     raw.jitterX, raw.jitterY, raw.mvScaleX, raw.mvScaleY, renderW, renderH,
                     depthInfo.width, depthInfo.height, depthInfo.format,
                     mvecInfo.width, mvecInfo.height, mvecInfo.format, raw.reset,
                     callsSinceLine, tokensSinceLine, taggedFrames, tagsPerCall, hudLessTags, constantsFrames,
-                    optionsSinceLine, skippedNoView, skippedNoPrev, skippedBadData));
+                    optionsSinceLine, skippedNoView, skippedNoPrev, skippedBadData,
+                    presentsWithoutFrame.load(std::memory_order_relaxed),
+                    markerOnlyPresents.load(std::memory_order_relaxed),
+                    markerOnlyDisabled.load(std::memory_order_relaxed) ? ", OFF" : ""));
                 callsSinceLine = 0;
                 tokensSinceLine = 0;
                 taggedFrames = 0;
@@ -2282,6 +2301,88 @@ namespace DlssG
         }
 
         //
+        // ------------------------------------------------- the marker-only present
+        //
+        // What this fixes: our whole submission hangs off the last NGX EvaluateFeature, so a
+        // present WITHOUT a new stashed frame used to do nothing at all. The game, however,
+        // stalls its evaluates for 200-650 ms at a time (streaming and shader hitches; in
+        // menus for seconds) while the swapchain keeps presenting. The Reflex/PCL chain then
+        // simply stops: sl.dlss_g compares the last Reflex frame against the frame it is
+        // presenting on EVERY present, finds them apart ("sl.reflex must be enabled and
+        // active 5790 != 5791"), raises eDLSSGStatusFailReflexNotDetectedAtRuntime and takes
+        // a visible while to resume interpolating afterwards - the periodic flicker, and it
+        // lasts longer with ReShade in the present path because that path is slower.
+        //
+        // So a present with no new frame still advances the chain: a fresh frame token, the
+        // present markers around the forwarded Present and that frame's single slReflexSleep.
+        // Deliberately NOTHING else - no tags, no constants, no slDLSSGSetOptions. There is
+        // no new camera, no new depth and no new motion vector for this present, and feeding
+        // the previous frame's payload again under a new token would be a lie DLSS-G would
+        // interpolate on. This path keeps the heartbeat, it does not fake a frame.
+        //
+        void SubmitPresentMarkersOnly()
+        {
+            if (markerOnlyDisabled.load(std::memory_order_relaxed)) return;
+            if (slDisabled.load(std::memory_order_relaxed)) return;
+            if (!presentMarkersRequested.load(std::memory_order_relaxed)) return;
+            if (!reflexRequested.load(std::memory_order_relaxed)) return;
+
+            // At least one REAL submission must have gone out. Before the first DLSS frame
+            // there is no chain to keep alive, and the idle stretch between start-up and the
+            // first evaluate has to behave exactly as it did before this path existed.
+            if (presentSubmissions.load(std::memory_order_relaxed) == 0) return;
+
+            if (!EnsureSlResolved()) return;
+            if (!Streamline::Device()) return;
+            if (!EnsureFeatureFunctions() || !Sl.PclSetMarker) return;
+
+            // ALWAYS frameIndex = nullptr, even with [DLSSG] FrameTokenMode = own: our own
+            // counter is bumped by the evaluate path, and this path runs precisely when that
+            // path is not running. Letting Streamline count is the only source that stays
+            // consistent with what sl.dlss_g sees at present time.
+            sl::FrameToken*  token  = nullptr;
+            const sl::Result result = Sl.GetNewFrameToken(token, nullptr);
+            if (IsFatalResult(result, "slGetNewFrameToken (marker-only present)") || !token) {
+                markerOnlyDisabled.store(true, std::memory_order_relaxed);
+                LogDlssg(std::format("slGetNewFrameToken returned {} ({}) on a marker-only present - that path is "
+                                     "switched OFF for this session. Streamline feeding as a whole stays up on "
+                                     "purpose: the real per-frame submission gets its token from its own call, and "
+                                     "a gap filler must never be able to take the main path down.",
+                    static_cast<int>(result), ResultName(result)));
+                return;
+            }
+
+            if (!markerOnlyExplained.exchange(true, std::memory_order_relaxed)) {
+                LogDlssg("FIRST MARKER-ONLY PRESENT: this present has no new NGX evaluate behind it, so it carries "
+                         "the frame token, ePresentStart/ePresentEnd and slReflexSleep - and nothing else. Reason: "
+                         "the game's evaluates break off for hundreds of milliseconds (streaming/shader hitches, "
+                         "seconds in menus) while presents continue. A Reflex chain that stops there makes sl.dlss_g "
+                         "report eDLSSGStatusFailReflexNotDetectedAtRuntime once per present and resume "
+                         "interpolation only slowly afterwards. No tags, no constants and no slDLSSGSetOptions go "
+                         "out here - there is no new frame data to send.");
+            }
+
+            // Same placement decision ReflexBeginFrame makes for a real frame, taken locally
+            // because there is no ReflexBeginFrame on this path: markers are on (gated above),
+            // so the sleep belongs after the Present while the limiter is off, and in front of
+            // the Present as soon as [DLSSG] ReflexFpsLimit turns it into a real block.
+            const uint32_t limitUs   = reflexFrameLimitUs.load(std::memory_order_relaxed);
+            const bool     sleepHere = limitUs > 0;
+
+            // Order mirrors the real path, where ePresentStart also precedes the sleep.
+            Sl.PclSetMarker(sl::PCLMarker::ePresentStart, *token);
+            pendingPresentToken.store(token, std::memory_order_release);
+            presentSleepOwed.store(!sleepHere, std::memory_order_release);
+
+            if (sleepHere)
+                if (Sl.ReflexSleep) Sl.ReflexSleep(*token);
+
+            // ePresentEnd and, when it is owed, the sleep follow in OnPresentCompleted - the
+            // same consumer the real path uses, which is why nothing else is needed here.
+            markerOnlyPresents.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        //
         // The whole Streamline submission for one frame, out of the Present detour.
         //
         // This is the order OptiScaler's working DLSS-G backend uses: its Present() ends with
@@ -2296,15 +2397,24 @@ namespace DlssG
         void SubmitFromPresent()
         {
             PendingFrame frame{};
+            bool haveFrame = false;
             {
                 std::scoped_lock lock(pendingFrameMutex);
-                if (!pendingFrame.valid) {
-                    presentsWithoutFrame.fetch_add(1, std::memory_order_relaxed);
-                    return;
+                if (pendingFrame.valid) {
+                    frame = pendingFrame;
+                    pendingFrame.valid = false; // one shot: a present without a new NGX
+                    haveFrame = true;           // evaluate must not replay the last frame
                 }
-                frame = pendingFrame;
-                pendingFrame.valid = false;     // one shot: a present without a new NGX
-            }                                   // evaluate must not replay the last frame
+            }
+
+            // No new frame: the payload is NOT replayed, but the Reflex/PCL chain still has
+            // to advance or sl.dlss_g declares Reflex missing for every present of the hitch.
+            // Outside the lock - the marker-only path calls into Streamline.
+            if (!haveFrame) {
+                presentsWithoutFrame.fetch_add(1, std::memory_order_relaxed);
+                SubmitPresentMarkersOnly();
+                return;
+            }
 
             if (slDisabled.load(std::memory_order_relaxed)) return;
             if (!EnsureSlResolved()) return;

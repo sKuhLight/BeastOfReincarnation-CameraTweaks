@@ -292,13 +292,17 @@ namespace DlssG
     // Called from the Present detour on the proxy swapchain (src/swapchain.cpp), on the
     // present thread, BEFORE the call is forwarded. With [DLSSG] SubmitFromPresent this is
     // where the frame token, the buffer tags, the constants and slDLSSGSetOptions go out,
-    // using what the last NGX evaluate stashed. A present without a new evaluate submits
-    // nothing rather than replaying the previous frame. Never throws.
+    // using what the last NGX evaluate stashed. A present without a new evaluate never
+    // replays the previous frame's payload; it only keeps the Reflex/PCL chain alive with a
+    // fresh frame token, the present markers and that frame's slReflexSleep, because the
+    // game's evaluates break off for hundreds of milliseconds at a time and a broken chain
+    // makes sl.dlss_g stop interpolating. Never throws.
     void OnPresent() noexcept;
 
     // Called from the same detour immediately AFTER the original Present returned, on the
     // same thread. With [DLSSG] PresentMarkers this sends ePresentEnd for the token OnPresent
-    // stashed; without a stashed token (no new NGX frame, markers off) it is a no-op. The
+    // stashed - from the full submission or from the marker-only path; without a stashed
+    // token (markers off, Reflex off, nothing submitted yet) it is a no-op. The
     // frame's single slReflexSleep follows here only when [DLSSG] ReflexFpsLimit is 0 - with
     // a limit the sleep blocks, and the frame already took it at its start. Never throws.
     void OnPresentCompleted() noexcept;

@@ -91,6 +91,16 @@ namespace Overlay
         FrameContext Frames[FramesInFlight]{};
         int FrameIndex = 0;
 
+        // Presents that were handed through without an overlay draw because the
+        // frame context we were about to reuse had not retired yet. Purely a
+        // diagnostic; the skip itself is the feature, not a failure.
+        std::atomic<std::uint64_t> SkippedPresents{0};
+        // Consecutive skips (StateMutex). A busy context is normal; a context
+        // that never frees again means the queue we submit on is dead, and only
+        // THEN is a teardown warranted. 600 presents is ~5 s even at 120 fps.
+        int BusyContextStreak = 0;
+        constexpr int MaxBusyContextStreak = 600;
+
         bool ImGuiInitialized = false;
         bool PermanentFailure = false;
         bool QueueMismatchLogged = false;
@@ -194,12 +204,21 @@ namespace Overlay
                 SrvSlotUsed[index] = false;
         }
 
-        // Never INFINITE: a fence on a queue that turns out to be stalled (or
-        // fence-waiting on the very present this code runs inside of) would
-        // otherwise hang the presentation thread and freeze the game.
+        // True when this frame context's last submission has retired, i.e. its
+        // allocator may be reset. Cheap, never blocks - this is the only fence
+        // test the per-present path is allowed to use.
+        bool IsFrameContextFree(const FrameContext& frame)
+        {
+            return !frame.Fence || frame.Fence->GetCompletedValue() >= frame.FenceValue;
+        }
+
+        // ONLY for the paths that do not run per present (ResizeBuffers and
+        // teardown). Never INFINITE: a fence on a queue that turns out to be
+        // stalled (or fence-waiting on the very present this code runs inside
+        // of) would otherwise hang the presentation thread and freeze the game.
         bool WaitForFrame(FrameContext& frame)
         {
-            if (!frame.Fence || frame.Fence->GetCompletedValue() >= frame.FenceValue)
+            if (IsFrameContextFree(frame))
                 return true;
             frame.Fence->SetEventOnCompletion(frame.FenceValue, FenceEvent);
             return WaitForSingleObject(FenceEvent, 2000) == WAIT_OBJECT_0;
@@ -246,6 +265,7 @@ namespace Overlay
             RtvFormat = DXGI_FORMAT_UNKNOWN;
             FrameIndex = 0;
             ForeignPresentStreak = 0;
+            BusyContextStreak = 0;
             RendererReady.store(false, std::memory_order_release);
             WantCaptureMouse.store(false, std::memory_order_relaxed);
             WantCaptureKeyboard.store(false, std::memory_order_relaxed);
@@ -599,7 +619,10 @@ namespace Overlay
             // Everything in here acts on the game's OWN DLSS, not on frame generation. The
             // two checkboxes are read once during start-up and therefore say so; the two
             // combos and the slider are live, with the one caveat that DLSS only reads a
-            // quality mode and a preset while it BUILDS its feature.
+            // quality mode and a preset while it BUILDS its feature - which is why the
+            // preset applies within a fifth of a second once the engine bridge exists, while
+            // the quality mode (a different render resolution) waits for a reconfiguration
+            // in which the engine asks NGX for its optimal settings again.
             {
                 const DlssUpgrade::Status up = DlssUpgrade::GetStatus();
 
@@ -655,7 +678,15 @@ namespace Overlay
                     ImGui::SetNextItemWidth(200.0f);
                     if (ImGui::Combo("Quality", &index, qualityLabels, static_cast<int>(std::size(qualityLabels))))
                         DlssUpgrade::SetQuality(DlssUpgrade::ParseQuality(qualityValues[index]));
-                    Hint(up.rebuildAvailable ? "applies immediately" : "applies on the next resolution or menu change");
+                    // Deliberately NOT "applies immediately" even with the bridge available: a
+                    // quality change is a different RENDER RESOLUTION, and the engine only
+                    // picks one up where it asks NGX for its optimal settings again. The
+                    // console-variable nudge makes the DLSS plugin rebuild its feature, which
+                    // carries our preset and quality HINTS - whether the same rebuild also
+                    // re-queries the optimal settings is build-specific, so the honest hint is
+                    // the pessimistic one. The log line after the first nudge says which of
+                    // the two this build does.
+                    Hint("applies on the next resolution/mode change");
 
                     if (up.quality >= 0 && !up.callbackHooked) {
                         ImGui::TextColored(HintGray,
@@ -698,7 +729,11 @@ namespace Overlay
                     ImGui::SetNextItemWidth(200.0f);
                     if (ImGui::Combo("Render Preset", &index, presetLabels, static_cast<int>(std::size(presetLabels))))
                         DlssUpgrade::SetPreset(DlssUpgrade::ParsePreset(presetValues[index]));
-                    Hint(up.rebuildAvailable ? "applies immediately" : "only read when DLSS rebuilds");
+                    // A preset IS live once the bridge exists: the nudge makes the plugin
+                    // rebuild the feature, and our CreateFeature hook writes the preset hints
+                    // onto the very parameter object of that rebuild. ~0.2 s is the nudge plus
+                    // the 120 ms the plugin is given before the value is put back.
+                    Hint(up.rebuildAvailable ? "applies live (~0.2 s)" : "only read when DLSS rebuilds");
 
                     if (retired) {
                         ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.45f, 1.0f),
@@ -724,6 +759,12 @@ namespace Overlay
                         up.rebuildVariable.c_str(),
                         static_cast<unsigned long long>(up.rebuildsRequested),
                         static_cast<unsigned long long>(up.rebuildsPerformed));
+                    ImGui::TextWrapped(
+                        "Moving that variable and putting it back makes the DLSS plugin re-create its feature; our "
+                        "hooks inject the preset AND the quality hint into that creation, so a PRESET change lands "
+                        "live. A QUALITY change is a different render resolution and additionally needs the engine to "
+                        "re-query the optimal settings - the diag log records after the first nudge whether this build "
+                        "does that too.");
                 }
                 else {
                     ImGui::TextColored(HintGray,
@@ -992,6 +1033,16 @@ namespace Overlay
                 "Same as F11 / F5; runs on the game thread. Save writes every setting on this window - "
                 "camera, upscaler and frame generation - so they survive a restart.");
 
+            // The price of never blocking the present thread: when the GPU has
+            // not retired the overlay's previous submission the frame is handed
+            // through without a draw. A slowly climbing number is healthy (the
+            // UI simply refreshes below the presented rate); a number that
+            // climbs as fast as the frame rate means the overlay is starved.
+            if (Config::DiagEnabled) {
+                ImGui::TextColored(HintGray, "Overlay frames skipped (GPU still busy): %llu",
+                    static_cast<unsigned long long>(SkippedPresents.load(std::memory_order_relaxed)));
+            }
+
             if (ImGui::CollapsingHeader("Hotkey Reference")) {
                 ImGui::TextUnformatted(
                     "F5   Reload INI\n"
@@ -1034,17 +1085,13 @@ namespace Overlay
                 return;
 
             FrameContext& frame = Frames[FrameIndex];
-            if (!WaitForFrame(frame)) {
-                // The queue never executed our submission: wrong queue (idle,
-                // or fence-waiting on this very present). Drop it and rebuild
-                // against the next one instead of hanging the present thread.
-                LOG_WARN(
-                    "Overlay: Fence timeout on command queue 0x{:X}; discarding it and rebuilding.",
-                    reinterpret_cast<std::uintptr_t>(queue)
-                );
+            // The caller already established that this context is free and
+            // holds StateMutex throughout, so this cannot normally trip; it
+            // stays as a guard because resetting an allocator whose commands
+            // are still executing is undefined behaviour, and skipping is
+            // always the cheaper answer than waiting on the present thread.
+            if (!IsFrameContextFree(frame)) {
                 backBuffer->Release();
-                BlockQueue(queue);
-                TeardownRenderer("stalled command queue");
                 return;
             }
             frame.Allocator->Reset();
@@ -1124,6 +1171,41 @@ namespace Overlay
                 return;
             }
             ForeignPresentStreak = 0;
+
+            // Skip, never wait. This runs on the present thread, inside a stack
+            // that contains DLSS frame generation: DLSS-G paces its interpolated
+            // present against the Reflex frame markers and rejects a present
+            // that arrives out of step ("sl.reflex must be enabled and active
+            // <n> != <n+1>"), at which point it stops interpolating and the
+            // image flickers. Blocking here for a frame context that is still in
+            // flight produced exactly that jitter, so a busy context now means
+            // the overlay sits this present out and the frame is handed through
+            // untouched. The check happens BEFORE ImGui_ImplDX12_NewFrame so no
+            // ImGui frame is started that would then have to be discarded, and
+            // the backend's own frame-resource index stays in lockstep with
+            // FrameIndex (both advance only when a frame is really drawn).
+            //
+            // Queued key/wheel messages are left in their queue and replayed on
+            // the next drawn frame; mouse position and buttons are polled, so a
+            // skipped frame loses no input.
+            if (!IsFrameContextFree(Frames[FrameIndex])) {
+                SkippedPresents.fetch_add(1, std::memory_order_relaxed);
+                if (++BusyContextStreak > MaxBusyContextStreak) {
+                    // Not jitter any more: this queue has not retired our work
+                    // in ~600 presents, so it is the wrong queue (idle, or
+                    // fence-waiting on the very present we run inside of).
+                    // Drop it and rebuild against whichever queue presents next.
+                    LOG_WARN(
+                        "Overlay: Command queue 0x{:X} did not retire the overlay's work in {} presents; "
+                        "discarding it and rebuilding.",
+                        reinterpret_cast<std::uintptr_t>(BoundQueue), MaxBusyContextStreak
+                    );
+                    BlockQueue(BoundQueue);
+                    TeardownRenderer("command queue never retires our work");
+                }
+                return;
+            }
+            BusyContextStreak = 0;
 
             ImGuiIO& io = ImGui::GetIO();
             io.MouseDrawCursor = true; // the game hides/warps the OS cursor

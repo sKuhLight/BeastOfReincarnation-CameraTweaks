@@ -781,8 +781,12 @@ namespace DlssUpgrade
         RequestRebuild();
 
         try {
-            Log(std::format("quality override set to {}. A DLSS rebuild was requested so it applies now; without one it "
-                            "would wait for the next resolution or in-game DLSS-mode change.", QualityName(quality)));
+            // Careful with the promise: a quality mode is a render RESOLUTION, and the
+            // rebuild only carries it if the engine re-queries the optimal settings during
+            // that rebuild. camera.cpp logs after its first nudge whether this build does.
+            Log(std::format("quality override set to {}. A DLSS rebuild was requested; it applies as soon as the engine "
+                            "asks NGX for its optimal settings again, i.e. at the latest on the next resolution or "
+                            "in-game DLSS-mode change.", QualityName(quality)));
         }
         catch (...) {
         }
@@ -796,8 +800,12 @@ namespace DlssUpgrade
         RequestRebuild();
 
         try {
+            // A preset needs nothing from the engine beyond the rebuild itself: the hints
+            // are written onto the parameter object of that very creation, so this is the
+            // one of the two knobs that is genuinely live once the bridge exists.
             Log(std::format("render preset set to {}. Presets are read when the DLSS feature is BUILT, so a rebuild was "
-                            "requested; without one this would wait for a resolution or quality change.",
+                            "requested; with the engine bridge available it applies within about a fifth of a second, "
+                            "without one it waits for a resolution or quality change.",
                             PresetName(preset)));
             LogRetiredPresetOnce(preset);
         }

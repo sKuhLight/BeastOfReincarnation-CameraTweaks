@@ -286,8 +286,12 @@ namespace SwapChainFix
             const bool realPresent = (flags & DXGI_PRESENT_TEST) == 0;
 
             // Before the forward, never after: this is the last moment at which a tag or a
-            // constant can still reach the frame that is about to be presented.
-            DlssG::OnPresent();
+            // constant can still reach the frame that is about to be presented. Occlusion
+            // probes (DXGI_PRESENT_TEST) are not presents: since the marker-only gap filler
+            // they would produce ePresentStart/End pairs for frames that never reach the
+            // screen and skew sl.dlss_g's pacing, so they bypass the DLSS-G hand-over.
+            if (realPresent)
+                DlssG::OnPresent();
             ApplyForceVsync(self, syncInterval, flags);
 
             if (!LoggedFirstPresent.exchange(true, std::memory_order_relaxed)) {
@@ -300,7 +304,8 @@ namespace SwapChainFix
             // ePresentEnd + slReflexSleep belong AFTER the original call ([DLSSG]
             // PresentMarkers, Addendum 20). No-op when OnPresent stashed no token.
             const HRESULT hr = SwapChain.present.original<PresentFn>()(self, syncInterval, flags);
-            DlssG::OnPresentCompleted();
+            if (realPresent)
+                DlssG::OnPresentCompleted();
 
             // The frame boundary for the camera snapshot pair. This is the hand-over the
             // viewstate module documents as "the Present hook will do that once it
@@ -322,7 +327,9 @@ namespace SwapChainFix
 
             const bool realPresent = (flags & DXGI_PRESENT_TEST) == 0;
 
-            DlssG::OnPresent();
+            // Same PRESENT_TEST bypass as Present_Detour - see the comment there.
+            if (realPresent)
+                DlssG::OnPresent();
             ApplyForceVsync(self, syncInterval, flags);
 
             if (!LoggedFirstPresent.exchange(true, std::memory_order_relaxed)) {
@@ -331,7 +338,8 @@ namespace SwapChainFix
             }
 
             const HRESULT hr = SwapChain.present1.original<Present1Fn>()(self, syncInterval, flags, parameters);
-            DlssG::OnPresentCompleted();
+            if (realPresent)
+                DlssG::OnPresentCompleted();
 
             // Same frame boundary as in Present_Detour - see the comment there.
             if (realPresent)

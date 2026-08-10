@@ -2976,17 +2976,40 @@ namespace Camera
         // reconfigure its upscaler - which runs straight through our optimal-settings wrapper
         // and our CreateFeature hook.
         //
-        // The value is moved and put back, so the plugin's own quality enum never has to be
+        // The value is moved and put back, so the plugin's own enum never has to be
         // interpreted. That matters: the numbering behind r.NGX.DLSS.Quality differs between
         // DLSS plugin versions, and guessing it wrong would leave the game in a mode nobody
         // asked for. What the rebuild renders is decided by OUR wrapper, not by the number.
+        //
+        // WHAT THE NUDGE ACTUALLY BUYS - and what it does not:
+        //   * It triggers the plugin's FEATURE RE-CREATION. Our CreateFeature hook writes the
+        //     render preset AND the quality hint onto the parameters of that very creation,
+        //     so a PRESET change is live, within the nudge plus the restore delay below.
+        //   * A QUALITY change is a different RENDER RESOLUTION. Only the engine can change
+        //     that, and only where it asks NGX for its optimal settings again. Whether a
+        //     preset-triggered rebuild also re-queries those settings is build-specific, so
+        //     the quality change is still advertised as "next resolution/mode change". The
+        //     one-shot delta log after the first nudge (see below) records which of the two
+        //     this build does, without anyone having to guess.
         //
         // Everything here is defensive. A build without the variable, a build that refuses
         // the write (a shipping build rejects cheat-flagged variables outright), or an
         // existence test that cannot be trusted all end in "log it once, never try again",
         // and the settings then behave exactly as they did before - they apply at the game's
         // own next upscaler reconfiguration.
-        constexpr const wchar_t* DlssRebuildVariable = L"r.NGX.DLSS.Quality";
+        //
+        // The trigger is the first of these that this build actually registers. THIS build
+        // has no r.NGX.DLSS.Quality (the survey lists Preset but not Quality), which is what
+        // the second entry is for; the order stays quality-first because where both exist the
+        // quality variable is the one whose change the plugin reacts to most directly.
+        constexpr const wchar_t* const DlssRebuildCandidates[] = {
+            L"r.NGX.DLSS.Quality",
+            L"r.NGX.DLSS.Preset",
+        };
+
+        // Resolved by the survey to one of the entries above, or left null when none of them
+        // exists on this build. Never dereferenced while DlssRebuildUsable is false.
+        const wchar_t* DlssRebuildVariable = nullptr;
 
         // Names surveyed once for the log and the overlay. This is deliberately generous:
         // NVIDIA renamed several of these between DLSS plugin releases, and the game's
@@ -3020,12 +3043,24 @@ namespace Camera
         // Both writes in the same tick would very likely collapse into one no-op.
         constexpr ULONGLONG DlssRebuildRestoreMs = 120;
 
+        // How long the first nudge is watched before its verdict is written out. Long enough
+        // for the plugin to have rebuilt (the restore is done after 120 ms), short enough to
+        // be unambiguous about what caused the counters to move.
+        constexpr ULONGLONG DlssRebuildProbeMs = 1000;
+
         bool      NgxSurveyDone = false;
-        bool      DlssRebuildUsable = false;      // the variable exists
+        bool      DlssRebuildUsable = false;      // one of the candidates exists
         bool      DlssRebuildRefused = false;     // ...but a write to it did not take
         bool      DlssRebuildRestorePending = false;
         int32_t   DlssRebuildRestoreValue = 0;
         ULONGLONG DlssRebuildNudgeTime = 0;
+
+        // One-shot measurement of what the very first nudge achieved, see the delta log in
+        // UpdateDlssFeatureRebuild.
+        bool      DlssRebuildProbePending = false;
+        bool      DlssRebuildProbeTaken = false;
+        uint64_t  DlssRebuildProbeCallbacks = 0;
+        uint64_t  DlssRebuildProbeFeatures = 0;
 
         // Every name above is ASCII by construction, so widening is a cast per character.
         std::string NarrowAscii(const wchar_t* text)
@@ -3102,7 +3137,16 @@ namespace Camera
             }
 
             bridge.found = found;
-            DlssRebuildUsable = ConsoleVariableExists(DlssRebuildVariable);
+
+            // First candidate that this build registers wins; the survey above already
+            // proved the existence test itself is meaningful (negative control).
+            for (const wchar_t* candidate : DlssRebuildCandidates) {
+                if (!ConsoleVariableExists(candidate))
+                    continue;
+                DlssRebuildVariable = candidate;
+                break;
+            }
+            DlssRebuildUsable = DlssRebuildVariable != nullptr;
             bridge.available = DlssRebuildUsable;
             if (DlssRebuildUsable)
                 bridge.variable = NarrowAscii(DlssRebuildVariable);
@@ -3111,13 +3155,27 @@ namespace Camera
 
             LOG_INFO("Upscaler: r.NGX.* survey found [{}].", found.empty() ? "nothing" : found);
             if (DlssRebuildUsable) {
-                LOG_INFO("Upscaler: {} is registered - quality and preset changes can ask the DLSS plugin for a rebuild "
-                         "and therefore apply immediately.", NarrowAscii(DlssRebuildVariable));
+                // Deliberately worded around the mechanism rather than around the variable's
+                // name: nudging it re-creates the DLSS feature, and our CreateFeature hook
+                // rides that creation with preset AND quality hint. So the preset applies
+                // live; the quality mode only does if the engine re-asks for optimal settings
+                // during the same rebuild, which the delta log after the first nudge answers.
+                LOG_INFO("Upscaler: {} is registered - nudging it makes the DLSS plugin re-create its feature, and our "
+                         "CreateFeature/OptimalSettings hooks inject preset and quality hint into that creation. A "
+                         "render-preset change therefore applies live; a quality-mode change is a different render "
+                         "resolution and additionally needs the engine to re-query the optimal settings.",
+                         NarrowAscii(DlssRebuildVariable));
             }
             else {
-                LOG_INFO("Upscaler: {} is not registered on this build. Quality and preset changes keep applying at the "
-                         "game's next upscaler reconfiguration (resolution change, DLSS-mode change, restart).",
-                         NarrowAscii(DlssRebuildVariable));
+                std::string candidates;
+                for (const wchar_t* candidate : DlssRebuildCandidates) {
+                    if (!candidates.empty())
+                        candidates += ", ";
+                    candidates += NarrowAscii(candidate);
+                }
+                LOG_INFO("Upscaler: none of [{}] is registered on this build. Quality and preset changes keep applying "
+                         "at the game's next upscaler reconfiguration (resolution change, DLSS-mode change, restart).",
+                         candidates);
             }
         }
 
@@ -3134,6 +3192,35 @@ namespace Camera
                 SurveyNgxConsoleVariables();
 
             const ULONGLONG now = GetTickCount64();
+
+            // The verdict on what the first nudge actually caused. Both counters are raised
+            // by our own NGX detours, so this measures the plugin's reaction rather than our
+            // intent: featuresCreated > 0 means the DLSS feature really was re-created (the
+            // preset landed), callbackCalls > 0 means the engine additionally re-asked for
+            // the optimal settings in the same rebuild - which is the only way a quality-mode
+            // change (a different render resolution) can take effect without a resolution or
+            // DLSS-mode change. Logged exactly once; after that the numbers are in the
+            // overlay anyway.
+            if (DlssRebuildProbePending && now - DlssRebuildNudgeTime >= DlssRebuildProbeMs) {
+                DlssRebuildProbePending = false;
+
+                const DlssUpgrade::Status after = DlssUpgrade::GetStatus();
+                const uint64_t callbackDelta = after.callbackCalls - DlssRebuildProbeCallbacks;
+                const uint64_t featureDelta = after.featuresCreated - DlssRebuildProbeFeatures;
+
+                const char* verdict =
+                    featureDelta == 0
+                        ? "the plugin did NOT rebuild - neither preset nor quality applies live on this build."
+                    : callbackDelta == 0
+                        ? "the feature was rebuilt but the engine did not re-query the optimal settings: a PRESET "
+                          "change applies live, a QUALITY change still needs a resolution or DLSS-mode change."
+                        : "the engine re-queried the optimal settings AND the feature was rebuilt: preset and "
+                          "quality both apply live on this build.";
+
+                LOG_INFO("Upscaler: one second after the first {} nudge: {} optimal-settings callback(s), {} DLSS "
+                         "feature(s) created - {}",
+                         NarrowAscii(DlssRebuildVariable), callbackDelta, featureDelta, verdict);
+            }
 
             // Second half of a nudge that is already under way. Restoring takes priority over
             // starting another one, so a burst of overlay changes cannot leave the plugin's
@@ -3160,8 +3247,19 @@ namespace Camera
             const int32_t original = SDK::UKismetSystemLibrary::GetConsoleVariableIntValue(variable);
 
             // Any different value does the job - it is restored either way - so the two that
-            // are valid under every DLSS plugin numbering are the safe choice.
+            // are valid under every DLSS plugin numbering (and under every preset numbering)
+            // are the safe choice. Nothing here has to mean anything to the plugin: the
+            // preset and quality that get rendered are the ones our NGX hooks write.
             const int32_t nudged = (original == 0) ? 1 : 0;
+
+            // Baseline BEFORE the write - the plugin may well rebuild synchronously inside
+            // the console command.
+            if (!DlssRebuildProbeTaken) {
+                const DlssUpgrade::Status before = DlssUpgrade::GetStatus();
+                DlssRebuildProbeCallbacks = before.callbackCalls;
+                DlssRebuildProbeFeatures = before.featuresCreated;
+            }
+
             SetConsoleVariable(world, DlssRebuildVariable, nudged);
 
             // Proof, not hope. A shipping build refuses cheat-flagged variables and a console
@@ -3185,6 +3283,13 @@ namespace Camera
             DlssRebuildRestoreValue = original;
             DlssRebuildRestorePending = true;
             DlssRebuildNudgeTime = now;
+
+            // Only the first nudge is measured; later ones happen while the counters are
+            // already moving for other reasons and would prove nothing.
+            if (!DlssRebuildProbeTaken) {
+                DlssRebuildProbeTaken = true;
+                DlssRebuildProbePending = true;
+            }
         }
 
         bool HandleHotkeys(bool gameWindowForeground)
