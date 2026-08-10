@@ -1800,6 +1800,28 @@ Client-Slack vom Reflex-JIT-Sleep aufgefangen wird (post/sleep steigt 4,2–6,9 
 8,4–9,7 ms). Empfehlung: `TagHudLess = true` bleibt Default (HUD-Qualität bei der
 Interpolation); der Schalter ist als dokumentierter Perf-Trade-off (~2–6 %) erledigt.
 
+### 23.4b Validierungslauf des d7710ca-Builds (Session 17:44, Log archiviert)
+
+**UltraPerformance-Fix BESTÄTIGT.** Beim Umschalten auf UP (+54,9 s) feuert der Clamp
+(„UltraPerformance would drive 33% … clamped to 50"), unmittelbar danach entstehen
+DLSS-Features #2/#3 mit `quality UltraPerformance` bei 2560×720 (50 %) — und im
+UP-Fenster laufen **56–60 Evaluates/s** mit vollem Tag/Constants/Options-Fluss
+(`[FG-time] n=60 eval=60`), wo der 15:36-Lauf `eval=0` und nur Marker-only zeigte.
+DLSS SR und FG überleben UltraPerformance jetzt.
+
+**Limiter-Pacer: deployt, sauber inaktiv bei Cap 0, Feld-Test mit gesetztem Cap steht
+noch aus.** Die Session lief ohne FPS-Limit; `pace[0]` in jeder [FG-time]-Zeile und
+keine ENGAGED-Zeile belegen, dass der Pacer ohne Cap nichts anfasst. Post-Present-Sleep
+7,2–9,6 ms (Reflex-JIT mit Boost, GPU-bound), 51–58 gerendert — gesundes Limit-0-Bild
+wie in 23.1. Der Beweis, dass ein gesetzter Cap jetzt gehalten wird (pace[N] statt
+13–16-ms-sleep, presented ≈ Cap), braucht eine Session mit aktiviertem Limit.
+
+Deploy-Prozess seit diesem Abend: keine Hardlinks mehr — die ASI wird als normale Kopie
+direkt als `…\WinGDK\dxgi.dll` deployt (User-Entscheid nach mehreren
+Misch-Zuständen der Hardlink-Ära; ein zeitgleich aufgetretener Flicker-Bug verschwand
+mit dem Aufräumen, Confounder: dabei flogen auch ReShade+renodx raus und
+`r.ParallelShadowsNonWholeScene=1` stand als Engine-Eingriff in der INI).
+
 ### 23.4 Neubewertung der Rangliste aus 22.3
 
 1. ~~Kandidat 4 (Reflex-Limiter)~~ → **BESTÄTIGTE URSACHE** des Ursprungssymptoms.
